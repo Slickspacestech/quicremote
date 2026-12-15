@@ -6,13 +6,27 @@ param(
     [string]$OutputDir=(Join-Path (Split-Path $PSScriptRoot -Parent) 'dist'),
     [string]$SignThumbprint=$env:SIGN_THUMBPRINT,
     [string]$SignTimestampServer=$(if ($env:SIGN_TIMESTAMP_SERVER) { $env:SIGN_TIMESTAMP_SERVER } else { 'http://timestamp.sectigo.com' }),
+    # QuicRemote: Azure Artifact Signing, the same account the go-agent signs with.
+    # Its dlib + metadata.json live in the go-agent checkout (never in this public repo);
+    # run `az login` first. -ArtifactSign uses ..\go-agent\signing next to this checkout.
+    [switch]$ArtifactSign,
+    [string]$ArtifactSigningDir=$(if ($env:QUICREMOTE_SIGNING_DIR) { $env:QUICREMOTE_SIGNING_DIR } else { Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) 'go-agent\signing' }),
     [switch]$SkipBuild
 )
 $ErrorActionPreference='Stop'
 $root=Split-Path $PSScriptRoot -Parent
 
 $signToolPath=$null
-if ($SignThumbprint) {
+$artifactDlib=$null
+$artifactMeta=$null
+if ($ArtifactSign) {
+    $artifactDlib=Join-Path $ArtifactSigningDir 'Azure.CodeSigning.Dlib.dll'
+    $artifactMeta=Join-Path $ArtifactSigningDir 'metadata.json'
+    foreach ($f in @($artifactDlib, $artifactMeta)) {
+        if (-not (Test-Path -LiteralPath $f)) { throw "Artifact Signing file not found: $f (see go-agent signing/README.md)" }
+    }
+}
+if ($SignThumbprint -or $ArtifactSign) {
     $cmd=Get-Command signtool.exe -ErrorAction SilentlyContinue
     if ($cmd) {
         $signToolPath=$cmd.Source
@@ -24,14 +38,18 @@ if ($SignThumbprint) {
         if ($sdkTool) { $signToolPath=$sdkTool.FullName }
     }
     if (-not $signToolPath) {
-        throw "SignThumbprint was provided, but signtool.exe was not found in PATH or Windows 10 SDK."
+        throw "Signing was requested, but signtool.exe was not found in PATH or Windows 10 SDK."
     }
 }
 
 function Invoke-CodeSign([string]$FilePath) {
-    if (-not $SignThumbprint) { return }
+    if (-not $SignThumbprint -and -not $ArtifactSign) { return }
     Write-Host "Signing $FilePath..."
-    & $signToolPath sign /v /as /fd sha256 /sha1 $SignThumbprint /tr $SignTimestampServer /td sha256 $FilePath
+    if ($ArtifactSign) {
+        & $signToolPath sign /v /fd SHA256 /tr http://timestamp.acs.microsoft.com /td SHA256 /dlib $artifactDlib /dmdf $artifactMeta $FilePath
+    } else {
+        & $signToolPath sign /v /as /fd sha256 /sha1 $SignThumbprint /tr $SignTimestampServer /td sha256 $FilePath
+    }
     if ($LASTEXITCODE -ne 0) {
         throw "signtool sign failed for $FilePath (exit $LASTEXITCODE)"
     }
