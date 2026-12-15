@@ -33,6 +33,10 @@ struct SessionHandler {
     virtual void OnControl(Session &, const qr_msg &) {}
     // A complete video frame (its stream reached FIN). payload excludes the header.
     virtual void OnFrame(Session &, const qr_frame_header &, const uint8_t * /*payload*/, size_t /*len*/) {}
+    // Host side: an outbound frame's stream is done. delivered = the viewer acknowledged every
+    // byte (and the FIN); false = it was reset or the connection ended first. sentUs is when
+    // SendFrame queued it (NowUs clock). Runs on an msquic worker: keep it short.
+    virtual void OnFrameAcked(Session &, uint64_t /*seq*/, uint64_t /*sentUs*/, size_t /*bytes*/, bool /*delivered*/) {}
     // Connection is gone. transportStatus is nonzero when the transport ended it
     // (handshake failure, pin mismatch, idle timeout); appError is the peer's or ours.
     // A server frees the Session soon after this returns unless it is held (Session::Retain).
@@ -43,8 +47,36 @@ struct TransportSettings {
     uint64_t idleTimeoutMs = 30000;
     uint32_t keepAliveMs = 10000;
     uint16_t maxFramesInFlight = 64; // peer unidirectional streams the viewer allows
-    bool bbr = false;                // congestion control: BBR instead of CUBIC
+    // Congestion control: CUBIC unless set. msquic's BBR (v1) shrinks its window to 4 packets
+    // for 200 ms+ every 10 s on a stable path (ProbeRTT: its minimum RTT only refreshes on a
+    // strictly lower sample), a visible stall whenever the picture is moving. It does carry
+    // far more under heavy random loss (5% at 40 ms: CUBIC ~1.5 Mbit/s), which is rare at the
+    // IP layer since Wi-Fi and cellular retransmit below it. docs/quicremote/measurements.md.
+    bool bbr = false;
+    // Acknowledge within 1 ms instead of msquic's 25: a frame of one packet would otherwise
+    // wait up to 25 ms for its ACK, which the sender would read as a queue on the path.
+    uint32_t maxAckDelayMs = 1;
     size_t maxFrameBytes = 16u << 20;
+};
+
+// Microseconds on the system-wide performance counter: comparable between processes on one
+// machine, so a host and a viewer on the same PC can measure one-way delay directly.
+uint64_t NowUs();
+
+// A snapshot of the connection, from msquic's statistics.
+struct LinkStats {
+    uint32_t rttUs = 0, minRttUs = 0, rttVarUs = 0;
+    uint32_t cwnd = 0; // congestion window, bytes
+    uint16_t mtu = 0;
+    uint64_t sentPackets = 0, lostPackets = 0, sentBytes = 0, recvBytes = 0;
+    uint32_t congestionEvents = 0;
+};
+
+// Frames the host has queued that the viewer has not fully acknowledged yet.
+struct Outbound {
+    int frames = 0;
+    size_t bytes = 0;
+    uint64_t oldestSentUs = 0; // 0 when none
 };
 
 // Process-wide msquic API + registration. Call once; safe to call again.
@@ -60,6 +92,10 @@ public:
     bool SendFrame(const qr_frame_header &h, const uint8_t *data, size_t len);
     // Starts a graceful shutdown; OnClosed follows. Safe from any thread or callback.
     void Close(uint64_t appError = 0);
+    // Backpressure: what the host has sent that is not acknowledged yet. Thread-safe.
+    Outbound Pending();
+    // msquic's view of the path. Thread-safe; false once the connection is gone.
+    bool Stats(LinkStats &out);
 
     // Server side: a thread that uses the Session outside the handler's callbacks holds it,
     // so it is not freed under that thread once the connection ends. Retain inside a callback,

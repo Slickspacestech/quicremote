@@ -3,6 +3,7 @@
 
 #include <ws2tcpip.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 
@@ -44,6 +45,8 @@ QUIC_SETTINGS make_settings(const TransportSettings &s, bool server) {
         q.PeerUnidiStreamCount = s.maxFramesInFlight;
         q.IsSet.PeerUnidiStreamCount = 1;
     }
+    q.MaxAckDelayMs = s.maxAckDelayMs;
+    q.IsSet.MaxAckDelayMs = 1;
     if (s.bbr) {
         q.CongestionControlAlgorithm = QUIC_CONGESTION_CONTROL_ALGORITHM_BBR;
         q.IsSet.CongestionControlAlgorithm = 1;
@@ -88,6 +91,17 @@ void QuicShutdown() {
 
 const QUIC_API_TABLE *QuicApi() { return g_api; }
 
+uint64_t NowUs() {
+    static const int64_t freq = [] {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        return f.QuadPart;
+    }();
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    return (uint64_t)(c.QuadPart / freq * 1000000 + c.QuadPart % freq * 1000000 / freq);
+}
+
 // ------------------------------------------------------------------ session
 
 struct Session::StreamState {
@@ -98,6 +112,11 @@ struct Session::StreamState {
     bool overflow = false;
     bool closedByOwner = false; // ~Session closes this handle, not the SHUTDOWN_COMPLETE handler
     std::vector<uint8_t> buf;
+    // Outbound video frame (host side): reported once, through OnFrameAcked.
+    bool outFrame = false;
+    bool reported = false;
+    uint64_t seq = 0, sentUs = 0;
+    size_t bytes = 0;
 };
 
 static QUIC_STATUS QUIC_API ConnCb(HQUIC, void *ctx, QUIC_CONNECTION_EVENT *ev) {
@@ -218,6 +237,10 @@ bool Session::SendFrame(const qr_frame_header &h, const uint8_t *data, size_t le
     if (len) memcpy(bytes.data() + w.len, data, len);
 
     auto *st = new StreamState{this, nullptr, false, false};
+    st->outFrame = true;
+    st->seq = h.seq;
+    st->sentUs = NowUs();
+    st->bytes = bytes.size();
     HQUIC s = nullptr;
     if (QUIC_FAILED(g_api->StreamOpen(conn_, QUIC_STREAM_OPEN_FLAG_UNIDIRECTIONAL, StreamCb, st, &s))) {
         delete st;
@@ -233,6 +256,37 @@ bool Session::SendFrame(const qr_frame_header &h, const uint8_t *data, size_t le
         g_api->StreamShutdown(s, QUIC_STREAM_SHUTDOWN_FLAG_ABORT, 0);
         return false;
     }
+    return true;
+}
+
+Outbound Session::Pending() {
+    Outbound o;
+    std::lock_guard lock(mu_);
+    for (auto *st : streams_) {
+        if (!st->outFrame || st->reported) continue;
+        o.frames++;
+        o.bytes += st->bytes;
+        if (!o.oldestSentUs || st->sentUs < o.oldestSentUs) o.oldestSentUs = st->sentUs;
+    }
+    return o;
+}
+
+bool Session::Stats(LinkStats &out) {
+    if (closed_ || !conn_) return false;
+    QUIC_STATISTICS_V2 q;
+    memset(&q, 0, sizeof q);
+    uint32_t len = sizeof q;
+    if (QUIC_FAILED(g_api->GetParam(conn_, QUIC_PARAM_CONN_STATISTICS_V2, &len, &q))) return false;
+    out.rttUs = q.Rtt;
+    out.minRttUs = q.MinRtt;
+    out.rttVarUs = q.RttVariance;
+    out.cwnd = q.SendCongestionWindow;
+    out.mtu = q.SendPathMtu;
+    out.sentPackets = q.SendTotalPackets;
+    out.lostPackets = q.SendSuspectedLostPackets - std::min(q.SendSuspectedLostPackets, q.SendSpuriousLostPackets);
+    out.sentBytes = q.SendTotalBytes;
+    out.recvBytes = q.RecvTotalBytes;
+    out.congestionEvents = q.SendCongestionCount;
     return true;
 }
 
@@ -284,6 +338,23 @@ QUIC_STATUS Session::OnStreamEvent(HQUIC stream, QUIC_STREAM_EVENT *ev) {
     case QUIC_STREAM_EVENT_SEND_COMPLETE:
         delete static_cast<SendBuf *>(ev->SEND_COMPLETE.ClientContext);
         break;
+    case QUIC_STREAM_EVENT_SEND_SHUTDOWN_COMPLETE: {
+        // Graceful = the FIN, and so every byte before it, was acknowledged.
+        bool report = false;
+        uint64_t seq = 0, sentUs = 0;
+        size_t bytes = 0;
+        {
+            std::lock_guard lock(mu_);
+            if (st && st->outFrame && !st->reported) {
+                st->reported = report = true;
+                seq = st->seq;
+                sentUs = st->sentUs;
+                bytes = st->bytes;
+            }
+        }
+        if (report) handler_->OnFrameAcked(*this, seq, sentUs, bytes, ev->SEND_SHUTDOWN_COMPLETE.Graceful != 0);
+        break;
+    }
     case QUIC_STREAM_EVENT_RECEIVE:
         if (!st) break;
         for (uint32_t i = 0; i < ev->RECEIVE.BufferCount; i++) {
@@ -314,11 +385,20 @@ QUIC_STATUS Session::OnStreamEvent(HQUIC stream, QUIC_STREAM_EVENT *ev) {
         break;
     case QUIC_STREAM_EVENT_SHUTDOWN_COMPLETE: {
         bool closeHere = !ev->SHUTDOWN_COMPLETE.AppCloseInProgress;
+        bool report = false;
+        uint64_t seq = 0, sentUs = 0;
+        size_t bytes = 0;
         {
             std::lock_guard lock(mu_);
             for (size_t i = 0; i < streams_.size(); i++) {
                 if (streams_[i]->h == stream) {
                     if (streams_[i]->closedByOwner) closeHere = false;
+                    if (streams_[i]->outFrame && !streams_[i]->reported && !streams_[i]->closedByOwner) {
+                        report = true; // ended without SEND_SHUTDOWN_COMPLETE: not delivered
+                        seq = streams_[i]->seq;
+                        sentUs = streams_[i]->sentUs;
+                        bytes = streams_[i]->bytes;
+                    }
                     delete streams_[i];
                     streams_.erase(streams_.begin() + (ptrdiff_t)i);
                     break;
@@ -326,6 +406,7 @@ QUIC_STATUS Session::OnStreamEvent(HQUIC stream, QUIC_STREAM_EVENT *ev) {
             }
             if (control_ == stream) control_ = nullptr;
         }
+        if (report) handler_->OnFrameAcked(*this, seq, sentUs, bytes, false);
         if (closeHere) g_api->StreamClose(stream);
         break;
     }

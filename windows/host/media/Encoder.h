@@ -79,10 +79,19 @@ private:
     bool software_ = false;
     bool vbrRateControl_ = false;
     bool nvencVbr_ = false;
+    int vbvFrames_ = 0;
     bool providesSamples_ = false;
     bool pendingNeedInput_ = false;
     bool mfStarted_ = false;
 };
+
+// QuicRemote: frames between periodic H.264 keyframes, for encoders opened after this call
+// (0 keeps fps * 4). A client that asks for keyframes when it needs one wants few others.
+void setH264GopFrames(int frames);
+// QuicRemote: the rate control buffer in frames at the current bitrate (0 keeps bitrate / 2,
+// half a second). A small one keeps every frame near its share, so none takes several frame
+// intervals to cross the link.
+void setVbvFrames(int frames);
 
 std::vector<std::string> encoders(UINT vendor, VideoCodec codec = VideoCodec::H264);
 std::unique_ptr<Encoder> selectEncoder(ID3D11Texture2D* sample, UINT vendor, VideoCodec codec, int fps, int bitrate,

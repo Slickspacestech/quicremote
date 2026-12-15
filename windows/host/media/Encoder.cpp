@@ -9,10 +9,14 @@
 #include <strmif.h>
 #include <wmcodecdsp.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 
 namespace tv {
 namespace {
+
+std::atomic<int> g_h264GopFrames{0};
+std::atomic<int> g_vbvFrames{0};
 
 bool requireHr(HRESULT hr, const char* op, std::string* err) {
     if (SUCCEEDED(hr)) return true;
@@ -65,6 +69,9 @@ bool adapterInfo(ID3D11Device* device, LUID& outLuid, UINT& outVendorId, std::st
 }
 
 } // namespace
+
+void setH264GopFrames(int frames) { g_h264GopFrames.store(frames); }
+void setVbvFrames(int frames) { g_vbvFrames.store(frames); }
 
 std::vector<std::string> encoders(UINT /*vendor*/, VideoCodec codec) {
     return {codec == VideoCodec::H265 ? "hevc_mf" : "h264_mf"};
@@ -253,10 +260,13 @@ bool Encoder::open(ID3D11Device* device, const std::string& backend, int w, int 
     } else {
         setU32(codecApi_.Get(), CODECAPI_AVEncCommonBufferSize, static_cast<UINT32>(std::max(1, bitrate / 2)));
     }
+    vbvFrames_ = g_vbvFrames.load();
     applyBitrate(targetBitrate_);
     setBool(codecApi_.Get(), CODECAPI_AVLowLatencyMode, true);
     setU32(codecApi_.Get(), CODECAPI_AVEncMPVDefaultBPictureCount, 0);
-    setU32(codecApi_.Get(), CODECAPI_AVEncMPVGOPSize, static_cast<UINT32>(hevc ? std::min(7200, fps_ * 240) : fps_ * 4));
+    const int h264Gop = g_h264GopFrames.load();
+    setU32(codecApi_.Get(), CODECAPI_AVEncMPVGOPSize,
+           static_cast<UINT32>(hevc ? std::min(7200, fps_ * 240) : (h264Gop > 0 ? h264Gop : fps_ * 4)));
     setU32(codecApi_.Get(), CODECAPI_AVEncCommonQualityVsSpeed, 50);
 
     ComPtr<IMFMediaType> outType;
@@ -338,6 +348,10 @@ void Encoder::applyBitrate(int bitrate) {
     setU32(codecApi_.Get(), CODECAPI_AVEncCommonMeanBitRate, static_cast<UINT32>(bitrate));
     if (!vbrRateControl_) {
         setU32(codecApi_.Get(), CODECAPI_AVEncCommonMaxBitRate, static_cast<UINT32>(bitrate));
+    }
+    if (vbvFrames_ > 0) {
+        setU32(codecApi_.Get(), CODECAPI_AVEncCommonBufferSize,
+               static_cast<UINT32>(std::max<int64_t>(1, static_cast<int64_t>(bitrate) * vbvFrames_ / std::max(1, fps_))));
     }
 }
 

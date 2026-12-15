@@ -119,6 +119,15 @@ static int body_err(int rc) { return rc == QR_E_TRUNCATED ? QR_E_INVALID : rc; }
 
 static int rd_u(qr_reader *r, uint64_t *v) { return body_err(qr_read_varint(r, v)); }
 
+/* A field appended after v0's first release: absent in an older sender's message, so 0. */
+static int rd_u_opt(qr_reader *r, uint64_t *v) {
+    if (r->off == r->n) {
+        *v = 0;
+        return QR_OK;
+    }
+    return rd_u(r, v);
+}
+
 static int rd_u_max(qr_reader *r, uint64_t *v, uint64_t max) {
     TRY(rd_u(r, v));
     return *v > max ? QR_E_TOO_BIG : QR_OK;
@@ -207,7 +216,8 @@ static int decode_body(uint64_t type, qr_reader *r, qr_msg *m) {
         return rd_u(r, &m->u.bye.reason);
     case QR_MSG_PING:
     case QR_MSG_PONG:
-        return rd_u(r, &m->u.ping.timestamp_us);
+        TRY(rd_u(r, &m->u.ping.timestamp_us));
+        return rd_u_opt(r, &m->u.ping.peer_us);
     case QR_MSG_FRAME: {
         qr_frame_header *f = &m->u.frame;
         TRY(rd_u(r, &f->display_id));
@@ -301,6 +311,7 @@ static void encode_body(qr_writer *w, const qr_msg *m) {
     case QR_MSG_PING:
     case QR_MSG_PONG:
         qr_write_varint(w, m->u.ping.timestamp_us);
+        qr_write_varint(w, m->u.ping.peer_us);
         break;
     case QR_MSG_FRAME:
         qr_write_varint(w, m->u.frame.display_id);

@@ -72,7 +72,11 @@ enum {
 };
 
 enum { QR_CODEC_H264 = 1, QR_CODEC_HEVC = 2, QR_CODEC_AV1 = 3 };
-enum { QR_FRAME_KEY = 1u << 0 };
+enum {
+    QR_FRAME_KEY = 1u << 0,
+    QR_FRAME_REPEAT = 1u << 1 /* no new picture since the previous frame (a still resend):
+                                 capture_us is the picture's, so leave it out of delay stats */
+};
 
 enum {
     QR_ERR_PROTOCOL = 1,
@@ -132,8 +136,10 @@ typedef struct {
 } qr_bye;
 
 typedef struct {
-    uint64_t timestamp_us;
-} qr_ping; /* also PONG, which echoes the PING's timestamp */
+    uint64_t timestamp_us; /* sender's clock; a PONG echoes the PING's */
+    uint64_t peer_us;      /* PONG only: the answering side's clock when it answered (0 if unknown).
+                              With the round trip it gives the offset between the two clocks. */
+} qr_ping; /* also PONG */
 
 typedef struct {
     uint64_t display_id;

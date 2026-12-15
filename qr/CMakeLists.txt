@@ -25,7 +25,8 @@ if(MSVC)
   foreach(_flag_var CMAKE_CXX_FLAGS CMAKE_CXX_FLAGS_DEBUG CMAKE_CXX_FLAGS_RELEASE CMAKE_CXX_FLAGS_RELWITHDEBINFO)
     string(REGEX REPLACE "(^| )[/-]EH[ascr-]+" "" ${_flag_var} "${${_flag_var}}")
   endforeach()
-  add_compile_options(/W4 /utf-8 /permissive- $<$<COMPILE_LANGUAGE:CXX>:/GR-> $<$<COMPILE_LANGUAGE:CXX>:/EHs-c->)
+  add_compile_options(/utf-8 /permissive- $<$<COMPILE_LANGUAGE:CXX>:/GR-> $<$<COMPILE_LANGUAGE:CXX>:/EHs-c->)
+  set(QR_WARNINGS /W4)
   add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE _WIN32_WINNT=0x0A00
                           $<$<COMPILE_LANGUAGE:CXX>:_HAS_EXCEPTIONS=0>)
   if(QR_ASAN)
@@ -33,16 +34,27 @@ if(MSVC)
     add_link_options(/INCREMENTAL:NO /DEBUG)
   endif()
 else()
-  add_compile_options(-Wall -Wextra)
+  set(QR_WARNINGS -Wall -Wextra)
   if(QR_ASAN)
     add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
     add_link_options(-fsanitize=address,undefined)
   endif()
 endif()
 
+# Our own targets get strict warnings; upstream's sources (qr_upstream_media) keep their defaults.
+function(qr_strict target)
+  target_compile_options(${target} PRIVATE ${QR_WARNINGS})
+endfunction()
+
 # ---- protocol core (portable C, no allocation) ----
-add_library(qr_protocol STATIC protocol/qr_wire.c protocol/qr_relay.c)
+add_library(qr_protocol STATIC protocol/qr_wire.c protocol/qr_relay.c protocol/qr_h264.c)
 target_include_directories(qr_protocol PUBLIC protocol)
+qr_strict(qr_protocol)
+
+# ---- timestamp barcode for latency measurement (portable C) ----
+add_library(qr_bench STATIC bench/qr_stamp.c)
+target_include_directories(qr_bench PUBLIC bench)
+qr_strict(qr_bench)
 
 # ---- QUIC transport (Windows, msquic) ----
 if(QR_TRANSPORT AND WIN32)
@@ -101,29 +113,99 @@ if(QR_TRANSPORT AND WIN32)
   # BBR congestion control is a preview feature of the msquic API.
   target_compile_definitions(qr_transport PUBLIC QUIC_API_ENABLE_PREVIEW_FEATURES)
   target_link_libraries(qr_transport PUBLIC qr_protocol msquic ws2_32 crypt32 bcrypt ncrypt)
+  qr_strict(qr_transport)
+
+  # Every program that loads msquic gets the DLL next to it.
+  function(qr_with_msquic target)
+    add_custom_command(TARGET ${target} POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different "${QR_MSQUIC_DIR}/bin/x64/msquic.dll" "$<TARGET_FILE_DIR:${target}>")
+  endfunction()
 
   add_executable(qr_spike tools/qr_spike.cpp)
   target_link_libraries(qr_spike PRIVATE qr_transport)
-  add_custom_command(TARGET qr_spike POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${QR_MSQUIC_DIR}/bin/x64/msquic.dll" "$<TARGET_FILE_DIR:qr_spike>")
+  qr_strict(qr_spike)
+  qr_with_msquic(qr_spike)
+
+  # ---- upstream's capture and encoder, compiled unchanged (windows/host/media) ----
+  set(QR_UPSTREAM_HOST "${CMAKE_CURRENT_SOURCE_DIR}/../windows/host")
+  add_library(qr_upstream_media STATIC
+    ${QR_UPSTREAM_HOST}/media/WgcTrayBridge.cpp
+    ${QR_UPSTREAM_HOST}/media/Desktop.cpp
+    ${QR_UPSTREAM_HOST}/media/DesktopCapture.cpp
+    ${QR_UPSTREAM_HOST}/media/DesktopColor.cpp
+    ${QR_UPSTREAM_HOST}/media/DesktopGdi.cpp
+    ${QR_UPSTREAM_HOST}/media/Encoder.cpp
+    ${QR_UPSTREAM_HOST}/media/EncoderSelection.cpp)
+  # Not NoEhStubs.cpp: it only trims the C++ EH runtime out of upstream's release binaries, and
+  # its __CxxFrameHandler4 clashes with libvcruntime once anything else pulls that runtime in.
+  target_include_directories(qr_upstream_media PUBLIC ${QR_UPSTREAM_HOST})
+  target_compile_definitions(qr_upstream_media PUBLIC _HAS_STATIC_RTTI=0)
+  target_link_libraries(qr_upstream_media PUBLIC advapi32 d3d11 d3dcompiler dxgi shcore windowsapp mfplat mfuuid ole32 oleaut32 user32 gdi32)
+
+  # ---- host: frame sources, the capture -> encode -> QUIC sender, qr_host ----
+  add_library(qr_host_core STATIC host/qr_source.cpp host/qr_sender.cpp)
+  target_include_directories(qr_host_core PUBLIC host)
+  target_link_libraries(qr_host_core PUBLIC qr_transport qr_upstream_media qr_bench d2d1 dwrite)
+  qr_strict(qr_host_core)
+
+  add_executable(qr_host host/qr_host_main.cpp)
+  target_link_libraries(qr_host PRIVATE qr_host_core)
+  qr_strict(qr_host)
+  qr_with_msquic(qr_host)
+
+  # ---- viewer: decoder, renderer, session, QuicRemoteViewer ----
+  add_library(qr_viewer_core STATIC viewer/qr_decoder.cpp viewer/qr_render.cpp viewer/qr_receiver.cpp)
+  target_include_directories(qr_viewer_core PUBLIC viewer)
+  target_link_libraries(qr_viewer_core PUBLIC qr_transport qr_bench d3d11 dxgi mfplat mfuuid wmcodecdspuuid ole32)
+  qr_strict(qr_viewer_core)
+
+  add_executable(QuicRemoteViewer viewer/qr_viewer_main.cpp)
+  target_link_libraries(QuicRemoteViewer PRIVATE qr_viewer_core user32 shcore)
+  qr_strict(QuicRemoteViewer)
+  qr_with_msquic(QuicRemoteViewer)
+
+  # ---- measurement tools: network impairment proxy, glass-to-glass stamp + reader ----
+  add_executable(qr_impair tools/qr_impair.cpp)
+  target_link_libraries(qr_impair PRIVATE ws2_32 winmm)
+  qr_strict(qr_impair)
+
+  add_executable(qr_stampwin tools/qr_stampwin.cpp)
+  target_link_libraries(qr_stampwin PRIVATE qr_bench ws2_32 d3d11 dxgi user32 shcore)
+  qr_strict(qr_stampwin)
+
+  add_executable(qr_glass tools/qr_glass.cpp)
+  target_link_libraries(qr_glass PRIVATE qr_bench ws2_32 d3d11 dxgi user32 shcore)
+  qr_strict(qr_glass)
 endif()
 
 if(QR_BUILD_TESTS)
   enable_testing()
   add_executable(test_protocol tests/test_protocol.c)
   target_link_libraries(test_protocol PRIVATE qr_protocol)
+  qr_strict(test_protocol)
   add_test(NAME test_protocol COMMAND test_protocol)
+
+  add_executable(test_h264 tests/test_h264.c)
+  target_link_libraries(test_h264 PRIVATE qr_protocol)
+  qr_strict(test_h264)
+  add_test(NAME test_h264 COMMAND test_h264)
+
+  add_executable(test_stamp tests/test_stamp.c)
+  target_link_libraries(test_stamp PRIVATE qr_bench)
+  qr_strict(test_stamp)
+  add_test(NAME test_stamp COMMAND test_stamp)
 
   add_executable(fuzz_protocol_smoke tests/fuzz_protocol.c)
   target_compile_definitions(fuzz_protocol_smoke PRIVATE QR_FUZZ_STANDALONE)
   target_link_libraries(fuzz_protocol_smoke PRIVATE qr_protocol)
+  qr_strict(fuzz_protocol_smoke)
   add_test(NAME fuzz_protocol_smoke COMMAND fuzz_protocol_smoke 200000)
 
   if(TARGET qr_transport)
     add_executable(test_transport tests/test_transport.cpp)
     target_link_libraries(test_transport PRIVATE qr_transport)
-    add_custom_command(TARGET test_transport POST_BUILD
-      COMMAND ${CMAKE_COMMAND} -E copy_if_different "${QR_MSQUIC_DIR}/bin/x64/msquic.dll" "$<TARGET_FILE_DIR:test_transport>")
+    qr_strict(test_transport)
+    qr_with_msquic(test_transport)
     add_test(NAME test_transport COMMAND test_transport)
   endif()
 endif()

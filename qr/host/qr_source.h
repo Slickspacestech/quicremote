@@ -1,0 +1,56 @@
+// Frame sources for the QuicRemote host. SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// A source hands the sender NV12 frames on a D3D11 device, with the time each was taken:
+//   - DesktopSource: one monitor, through upstream's capture (windows/host/media).
+//   - SyntheticSource: an office-work scene (typing, scrolling, idle) drawn with Direct2D,
+//     with the timestamp barcode in a corner. Repeatable, needs no desktop, and lets the
+//     viewer measure capture-to-screen delay from the picture itself.
+#pragma once
+#include "media/Desktop.h"
+
+#include <cstdint>
+#include <memory>
+#include <string>
+
+namespace qr {
+
+struct SourceFrame {
+    ID3D11Texture2D *nv12 = nullptr;     // GPU frame, or
+    const uint8_t *nv12Data = nullptr;   // a software-captured one (width * height * 3 / 2 bytes)
+    uint64_t captureUs = 0;              // NowUs() when the picture was taken
+};
+
+enum class SourceResult { Frame, NoChange, Recreate, Error };
+
+class FrameSource {
+public:
+    virtual ~FrameSource() = default;
+    virtual ID3D11Device *Device() const = 0;
+    virtual UINT Vendor() const = 0;
+    virtual int Width() const = 0;
+    virtual int Height() const = 0;
+    virtual const char *Name() const = 0;
+    // Waits up to timeoutMs. Frame: out holds a new picture. NoChange: out still holds the last
+    // one (re-encoding it is fine). Recreate: open the source again (mode change, desktop switch).
+    virtual SourceResult Next(unsigned timeoutMs, SourceFrame &out, std::string &err) = 0;
+};
+
+struct DisplayInfo {
+    uint64_t id = 0; // 1-based index into tv::displays()
+    tv::Display display;
+};
+
+// Monitors, in tv::displays() order, numbered from 1.
+bool ListDisplays(std::vector<DisplayInfo> &out, std::string &err);
+
+std::unique_ptr<FrameSource> OpenDesktopSource(const tv::Display &display, std::string &err);
+
+struct SyntheticOptions {
+    int width = 1920, height = 1080;
+    int fps = 60;          // how often the scene is redrawn
+    bool stamp = true;     // timestamp barcode bottom-left (it changes every frame)
+    int stampCell = 12;
+};
+std::unique_ptr<FrameSource> OpenSyntheticSource(const SyntheticOptions &o, std::string &err);
+
+} // namespace qr

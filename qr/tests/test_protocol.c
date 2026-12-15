@@ -159,7 +159,10 @@ static void test_small_messages(void) {
         case QR_MSG_KEYFRAME_REQUEST: m.u.keyframe_request.display_id = 9; break;
         case QR_MSG_BYE: m.u.bye.reason = 3; break;
         case QR_MSG_PING:
-        case QR_MSG_PONG: m.u.ping.timestamp_us = 1734240000123456ull; break;
+        case QR_MSG_PONG:
+            m.u.ping.timestamp_us = 1734240000123456ull;
+            m.u.ping.peer_us = types[i] == QR_MSG_PONG ? 987654321ull : 0;
+            break;
         case QR_MSG_FRAME:
             m.u.frame.display_id = 1;
             m.u.frame.seq = 123456;
@@ -180,6 +183,7 @@ static void test_small_messages(void) {
         if (m.type == QR_MSG_SUBSCRIBE) CHECK(memcmp(&d.u.subscribe, &m.u.subscribe, sizeof m.u.subscribe) == 0);
         if (m.type == QR_MSG_FRAME) CHECK(memcmp(&d.u.frame, &m.u.frame, sizeof m.u.frame) == 0);
         if (m.type == QR_MSG_PING) CHECK(d.u.ping.timestamp_us == 1734240000123456ull);
+        if (m.type == QR_MSG_PONG) CHECK(d.u.ping.peer_us == 987654321ull);
         if (m.type == QR_MSG_ERROR) CHECK(d.u.error.code == QR_ERR_GRANT && bytes_eq(d.u.error.message, "grant expired"));
     }
 }
@@ -230,6 +234,10 @@ static void test_forward_compat_and_errors(void) {
     qr_write_varint(&w, QR_MSG_PING);
     qr_write_varint(&w, QR_MAX_MESSAGE + 1);
     CHECK(qr_msg_peek(buf, w.len, &total) == QR_E_TOO_BIG);
+
+    /* A PONG from before peer_us existed: the field reads as 0. */
+    const uint8_t old_pong[] = {QR_MSG_PONG, 0x01, 0x07};
+    CHECK(qr_msg_decode(old_pong, sizeof old_pong, &d) == QR_OK && d.u.ping.timestamp_us == 7 && d.u.ping.peer_us == 0);
 
     /* Size mismatch between peek and decode input. */
     const uint8_t ping[] = {QR_MSG_PING, 0x01, 0x07, 0x00};

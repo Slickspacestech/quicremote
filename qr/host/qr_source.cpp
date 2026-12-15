@@ -1,0 +1,405 @@
+// Frame sources for the QuicRemote host. SPDX-License-Identifier: AGPL-3.0-or-later
+#include "qr_source.h"
+
+#include "qr_quic.h"
+#include "qr_stamp.h"
+
+#include <d2d1.h>
+#include <d3d10.h>
+#include <d3d11_1.h>
+#include <dwrite.h>
+#include <dxgi1_6.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cwchar>
+#include <cwctype>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace qr {
+using Microsoft::WRL::ComPtr;
+
+static std::string hr_text(const char *what, HRESULT hr) {
+    char buf[128];
+    wsprintfA(buf, "%s failed (0x%08lx)", what, (unsigned long)hr);
+    return buf;
+}
+
+bool ListDisplays(std::vector<DisplayInfo> &out, std::string &err) {
+    out.clear();
+    auto list = tv::displays(&err);
+    for (size_t i = 0; i < list.size(); i++) out.push_back({(uint64_t)i + 1, list[i]});
+    return !out.empty() || err.empty();
+}
+
+// ------------------------------------------------------------------ desktop
+
+namespace {
+class DesktopSource final : public FrameSource {
+public:
+    std::unique_ptr<tv::Desktop> desk;
+    UINT vendor = 0;
+    SourceFrame last;
+
+    ID3D11Device *Device() const override { return desk->device(); }
+    UINT Vendor() const override { return vendor; }
+    int Width() const override { return desk->width(); }
+    int Height() const override { return desk->height(); }
+    const char *Name() const override { return desk->captureMode(); }
+
+    SourceResult Next(unsigned timeoutMs, SourceFrame &out, std::string &err) override {
+        switch (desk->captureFrame(timeoutMs, true, &err)) {
+        case tv::CaptureResult::Frame:
+            last.nv12 = desk->texture();
+            last.nv12Data = desk->nv12Data();
+            last.captureUs = NowUs();
+            out = last;
+            return SourceResult::Frame;
+        case tv::CaptureResult::Timeout:
+            out = last;
+            return SourceResult::NoChange;
+        case tv::CaptureResult::Recreate:
+        case tv::CaptureResult::DesktopSwitch:
+            return SourceResult::Recreate;
+        default:
+            if (err.empty()) err = "capture failed";
+            return SourceResult::Error;
+        }
+    }
+};
+} // namespace
+
+std::unique_ptr<FrameSource> OpenDesktopSource(const tv::Display &display, std::string &err) {
+    auto s = std::make_unique<DesktopSource>();
+    s->desk = tv::Desktop::create(display, &err);
+    if (!s->desk) return nullptr;
+    s->vendor = display.vendor;
+    return s;
+}
+
+// ---------------------------------------------------------------- synthetic
+
+namespace {
+
+// Deterministic pseudo-text, so every run draws the same pages.
+struct Lcg {
+    uint32_t s;
+    uint32_t next() {
+        s = s * 1664525u + 1013904223u;
+        return s >> 8;
+    }
+};
+
+std::vector<std::wstring> make_document() {
+    static const wchar_t *words[] = {L"the", L"quarterly", L"report", L"shows", L"steady", L"growth", L"across", L"all",
+                                     L"regions", L"and", L"our", L"team", L"will", L"review", L"budget", L"projects",
+                                     L"client", L"support", L"network", L"upgrade", L"schedule", L"for", L"next", L"month",
+                                     L"including", L"invoices", L"meeting", L"notes", L"with", L"action", L"items", L"server",
+                                     L"backup", L"licensing", L"renewal", L"security", L"training", L"is", L"on", L"track"};
+    Lcg r{2026};
+    std::vector<std::wstring> lines;
+    while (lines.size() < 600) {
+        int paraLines = 3 + (int)(r.next() % 6);
+        for (int l = 0; l < paraLines; l++) {
+            std::wstring line;
+            int target = l == paraLines - 1 ? 30 + (int)(r.next() % 40) : 88 + (int)(r.next() % 8);
+            bool first = true;
+            while ((int)line.size() < target) {
+                std::wstring w = words[r.next() % (sizeof words / sizeof *words)];
+                if (first && l == 0) w[0] = (wchar_t)towupper(w[0]);
+                line += (first ? L"" : L" ") + w;
+                first = false;
+            }
+            if (l == paraLines - 1) line += L".";
+            lines.push_back(line);
+        }
+        lines.push_back(L"");
+    }
+    return lines;
+}
+
+const wchar_t kTyped[] = L"Following up on the network upgrade: the new firewall goes in on Saturday morning.";
+
+class SyntheticSource final : public FrameSource {
+public:
+    SyntheticOptions o;
+    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11DeviceContext> ctx;
+    UINT vendor = 0;
+    ComPtr<ID3D11Texture2D> bgra, nv12;
+    ComPtr<ID2D1Factory> d2d;
+    ComPtr<ID2D1RenderTarget> rt;
+    ComPtr<IDWriteFactory> dw;
+    ComPtr<IDWriteTextFormat> body, ui, title;
+    ComPtr<ID2D1SolidColorBrush> brush;
+    ComPtr<ID3D11VideoDevice> vdev;
+    ComPtr<ID3D11VideoContext> vctx;
+    ComPtr<ID3D11VideoProcessorEnumerator> venum;
+    ComPtr<ID3D11VideoProcessor> vp;
+    ComPtr<ID3D11VideoProcessorInputView> vin;
+    ComPtr<ID3D11VideoProcessorOutputView> vout;
+    std::vector<std::wstring> doc = make_document();
+    uint64_t startUs = 0, nextUs = 0;
+    uint64_t lastKey = ~0ull;
+    SourceFrame last;
+
+    ID3D11Device *Device() const override { return dev.Get(); }
+    UINT Vendor() const override { return vendor; }
+    int Width() const override { return o.width; }
+    int Height() const override { return o.height; }
+    const char *Name() const override { return "synthetic"; }
+
+    bool init(std::string &err) {
+        ComPtr<IDXGIFactory1> factory;
+        HRESULT hr = CreateDXGIFactory1(IID_PPV_ARGS(&factory));
+        if (FAILED(hr)) return err = hr_text("CreateDXGIFactory1", hr), false;
+        ComPtr<IDXGIAdapter1> adapter;
+        for (UINT i = 0; factory->EnumAdapters1(i, &adapter) == S_OK; i++) {
+            DXGI_ADAPTER_DESC1 d{};
+            adapter->GetDesc1(&d);
+            if (!(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+                vendor = d.VendorId;
+                break;
+            }
+            adapter.Reset();
+        }
+        const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+        hr = adapter ? D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags, nullptr, 0, D3D11_SDK_VERSION, &dev,
+                                         nullptr, &ctx)
+                     : D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags, nullptr, 0, D3D11_SDK_VERSION, &dev, nullptr, &ctx);
+        if (FAILED(hr)) return err = hr_text("D3D11CreateDevice", hr), false;
+        ComPtr<ID3D10Multithread> mt;
+        if (SUCCEEDED(dev.As(&mt))) mt->SetMultithreadProtected(TRUE);
+
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = (UINT)o.width;
+        td.Height = (UINT)o.height;
+        td.MipLevels = td.ArraySize = td.SampleDesc.Count = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(hr = dev->CreateTexture2D(&td, nullptr, &bgra))) return err = hr_text("CreateTexture2D(BGRA)", hr), false;
+        td.Format = DXGI_FORMAT_NV12;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET;
+        if (FAILED(hr = dev->CreateTexture2D(&td, nullptr, &nv12))) return err = hr_text("CreateTexture2D(NV12)", hr), false;
+
+        if (FAILED(hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2d.GetAddressOf())))
+            return err = hr_text("D2D1CreateFactory", hr), false;
+        ComPtr<IDXGISurface> surface;
+        bgra.As(&surface);
+        auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                                                  D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+        if (FAILED(hr = d2d->CreateDxgiSurfaceRenderTarget(surface.Get(), &props, &rt)))
+            return err = hr_text("CreateDxgiSurfaceRenderTarget", hr), false;
+        rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+        rt->CreateSolidColorBrush(D2D1::ColorF(0), &brush);
+        if (FAILED(hr = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                            reinterpret_cast<IUnknown **>(dw.GetAddressOf()))))
+            return err = hr_text("DWriteCreateFactory", hr), false;
+        float s = scale();
+        dw->CreateTextFormat(L"Calibri", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                             15.f * s, L"en-us", &body);
+        dw->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                             12.f * s, L"en-us", &ui);
+        dw->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                             13.f * s, L"en-us", &title);
+        if (!body || !ui || !title) return err = "CreateTextFormat failed", false;
+        for (auto *f : {body.Get(), ui.Get(), title.Get()}) f->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+
+        // BGRA -> NV12, BT.709 studio range: the same conversion upstream's capture does.
+        if (FAILED(hr = dev.As(&vdev)) || FAILED(hr = ctx.As(&vctx))) return err = hr_text("video device", hr), false;
+        D3D11_VIDEO_PROCESSOR_CONTENT_DESC cd{};
+        cd.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+        cd.InputWidth = cd.OutputWidth = (UINT)o.width;
+        cd.InputHeight = cd.OutputHeight = (UINT)o.height;
+        cd.InputFrameRate = cd.OutputFrameRate = {(UINT)o.fps, 1};
+        cd.Usage = D3D11_VIDEO_USAGE_OPTIMAL_SPEED;
+        if (FAILED(hr = vdev->CreateVideoProcessorEnumerator(&cd, &venum))) return err = hr_text("CreateVideoProcessorEnumerator", hr), false;
+        if (FAILED(hr = vdev->CreateVideoProcessor(venum.Get(), 0, &vp))) return err = hr_text("CreateVideoProcessor", hr), false;
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC iv{};
+        iv.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+        if (FAILED(hr = vdev->CreateVideoProcessorInputView(bgra.Get(), venum.Get(), &iv, &vin)))
+            return err = hr_text("CreateVideoProcessorInputView", hr), false;
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ov{};
+        ov.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+        if (FAILED(hr = vdev->CreateVideoProcessorOutputView(nv12.Get(), venum.Get(), &ov, &vout)))
+            return err = hr_text("CreateVideoProcessorOutputView", hr), false;
+        ComPtr<ID3D11VideoContext1> vctx1;
+        if (SUCCEEDED(vctx.As(&vctx1))) {
+            vctx1->VideoProcessorSetStreamColorSpace1(vp.Get(), 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+            vctx1->VideoProcessorSetOutputColorSpace1(vp.Get(), DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+        } else {
+            D3D11_VIDEO_PROCESSOR_COLOR_SPACE rgb{}, yuv{};
+            rgb.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
+            yuv.YCbCr_Matrix = 1;
+            yuv.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+            vctx->VideoProcessorSetStreamColorSpace(vp.Get(), 0, &rgb);
+            vctx->VideoProcessorSetOutputColorSpace(vp.Get(), &yuv);
+        }
+        vctx->VideoProcessorSetStreamAutoProcessingMode(vp.Get(), 0, FALSE);
+        startUs = nextUs = NowUs();
+        return true;
+    }
+
+    float scale() const { return (float)o.height / 1080.f; }
+
+    void color(uint32_t rgb, float a = 1.f) { brush->SetColor(D2D1::ColorF(rgb, a)); }
+    void rect(float x, float y, float w, float h, uint32_t rgb) {
+        color(rgb);
+        rt->FillRectangle(D2D1::RectF(x, y, x + w, y + h), brush.Get());
+    }
+    void text(IDWriteTextFormat *f, const wchar_t *s, size_t n, float x, float y, float w, float h, uint32_t rgb) {
+        color(rgb);
+        rt->DrawText(s, (UINT32)n, f, D2D1::RectF(x, y, x + w, y + h), brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    }
+
+    // The scene at time t (seconds). A 12 s cycle: type for 6 s, scroll 360 px in 1.2 s, idle.
+    struct State {
+        int scroll = 0, typed = 0;
+        bool caret = true, toast = false;
+        uint64_t key() const { return (uint64_t)scroll << 24 | (uint64_t)typed << 4 | (uint64_t)caret << 1 | (uint64_t)toast; }
+    };
+    State state(double t) const {
+        State s;
+        double cycle = 12.0, ph = std::fmod(t, cycle);
+        int k = (int)(t / cycle);
+        double sc = 0;
+        if (ph >= 7.2) sc = 1;
+        else if (ph > 6.0) {
+            double u = (ph - 6.0) / 1.2;
+            sc = u * u * (3 - 2 * u);
+        }
+        s.scroll = (int)((k + sc) * 360.0 * scale());
+        s.typed = std::min((int)(sizeof kTyped / sizeof *kTyped) - 1, (int)(std::min(ph, 6.0) * 14.0));
+        s.caret = ph < 6.0 || std::fmod(ph, 1.06) < 0.53;
+        s.toast = std::fmod(t, 20.0) >= 14.0 && std::fmod(t, 20.0) < 18.0;
+        return s;
+    }
+
+    void draw(const State &st, uint32_t stamp) {
+        const float s = scale(), W = (float)o.width, H = (float)o.height;
+        const float task = 40 * s, winW = std::floor(W * 0.74f);
+        rt->BeginDraw();
+        rt->Clear(D2D1::ColorF(0x2D5F8B));
+        // Document window.
+        rect(0, 0, winW, 32 * s, 0x2B579A);
+        text(title.Get(), L"Quarterly report.docx - Word", 28, 14 * s, 7 * s, 400 * s, 20 * s, 0xFFFFFF);
+        rect(0, 32 * s, winW, 92 * s, 0xF3F3F3);
+        static const uint32_t icons[] = {0x2B579A, 0xD24726, 0x217346, 0x7719AA, 0xE8A33D, 0x0078D4, 0x5C2D91};
+        static const wchar_t *labels[] = {L"Paste", L"Font", L"Paragraph", L"Styles", L"Editing", L"Dictate", L"Editor"};
+        for (int i = 0; i < 14; i++) {
+            float x = 16 * s + i * 62 * s;
+            rect(x + 14 * s, 44 * s, 28 * s, 28 * s, icons[i % 7]);
+            text(ui.Get(), labels[i % 7], wcslen(labels[i % 7]), x, 80 * s, 60 * s, 18 * s, 0x333333);
+        }
+        const float docTop = 124 * s, docH = H - task - docTop;
+        rect(0, docTop, winW, docH, 0xE6E6E6);
+        const float pageW = std::min(winW - 40 * s, 816 * s), pageX = std::floor((winW - pageW) / 2);
+        rect(pageX, docTop, pageW, docH, 0xFFFFFF);
+        const float lineH = 22 * s;
+        const int first = (int)(st.scroll / lineH);
+        const float off = std::fmod((float)st.scroll, lineH);
+        rt->PushAxisAlignedClip(D2D1::RectF(pageX, docTop, pageX + pageW, docTop + docH), D2D1_ANTIALIAS_MODE_ALIASED);
+        int typedRow = (int)(docH * 0.6f / lineH);
+        for (int i = 0; docTop + 24 * s + i * lineH - off < docTop + docH; i++) {
+            float y = docTop + 24 * s + i * lineH - off;
+            if (i == typedRow) {
+                text(body.Get(), kTyped, (size_t)st.typed, pageX + 72 * s, y, pageW - 144 * s, lineH, 0x000000);
+                if (st.caret) {
+                    ComPtr<IDWriteTextLayout> lay;
+                    dw->CreateTextLayout(kTyped, (UINT32)st.typed, body.Get(), 2000.f, lineH, &lay);
+                    DWRITE_TEXT_METRICS m{};
+                    if (lay) lay->GetMetrics(&m);
+                    rect(pageX + 72 * s + m.widthIncludingTrailingWhitespace, y + 2 * s, std::max(1.f, s), lineH - 4 * s, 0x000000);
+                }
+                continue;
+            }
+            const std::wstring &l = doc[(size_t)(first + i) % doc.size()];
+            text(body.Get(), l.c_str(), l.size(), pageX + 72 * s, y, pageW - 144 * s, lineH, 0x1E1E1E);
+        }
+        rt->PopAxisAlignedClip();
+        // Chat window on the right: static, except the toast.
+        const float cx = winW + 8 * s, cw = W - cx;
+        rect(cx, 0, cw, H - task, 0xFFFFFF);
+        rect(cx, 0, cw, 32 * s, 0x464775);
+        text(title.Get(), L"Chat", 4, cx + 12 * s, 7 * s, 200 * s, 20 * s, 0xFFFFFF);
+        static const wchar_t *names[] = {L"Accounts team", L"Project Falcon", L"Help desk", L"Site visit Thursday", L"Ops channel",
+                                         L"Vendor quotes", L"Weekly sync", L"Planning"};
+        for (int i = 0; i < 16; i++) {
+            float y = 44 * s + i * 58 * s;
+            if (y + 50 * s > H - task) break;
+            color(icons[i % 7]);
+            rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + 30 * s, y + 22 * s), 16 * s, 16 * s), brush.Get());
+            text(title.Get(), names[i % 8], wcslen(names[i % 8]), cx + 56 * s, y + 4 * s, cw - 70 * s, 20 * s, 0x222222);
+            text(ui.Get(), L"Sounds good, I'll send the numbers after lunch", 46, cx + 56 * s, y + 24 * s, cw - 70 * s, 18 * s,
+                 0x666666);
+        }
+        if (st.toast) {
+            float tw = 360 * s, th = 96 * s, tx = W - tw - 12 * s, ty = H - task - th - 12 * s;
+            rect(tx, ty, tw, th, 0x1F1F1F);
+            text(title.Get(), L"New message", 11, tx + 16 * s, ty + 14 * s, tw - 32 * s, 20 * s, 0xFFFFFF);
+            text(ui.Get(), L"Can you check the printer on the second floor?", 46, tx + 16 * s, ty + 44 * s, tw - 32 * s, 20 * s,
+                 0xDDDDDD);
+        }
+        // Taskbar.
+        rect(0, H - task, W, task, 0x202020);
+        for (int i = 0; i < 8; i++) rect(W / 2 - 160 * s + i * 40 * s, H - task + 8 * s, 24 * s, 24 * s, icons[i % 7]);
+        text(ui.Get(), L"10:42 AM", 8, W - 90 * s, H - task + 11 * s, 80 * s, 18 * s, 0xFFFFFF);
+        // Timestamp barcode, bottom-left above the taskbar, quiet zone included.
+        if (o.stamp) {
+            uint8_t cells[QR_STAMP_CELLS];
+            qr_stamp_cells(stamp, cells);
+            const float c = (float)o.stampCell, x0 = 8 * s, y0 = H - task - (QR_STAMP_HEIGHT_CELLS + 2) * c - 8 * s;
+            rect(x0, y0, (QR_STAMP_CELLS + 2) * c, (QR_STAMP_HEIGHT_CELLS + 2) * c, 0xFFFFFF);
+            for (int i = 0; i < QR_STAMP_CELLS; i++)
+                if (cells[i]) rect(x0 + (i + 1) * c, y0 + c, c, QR_STAMP_HEIGHT_CELLS * c, 0x000000);
+        }
+        rt->EndDraw();
+        D3D11_VIDEO_PROCESSOR_STREAM stream{};
+        stream.Enable = TRUE;
+        stream.pInputSurface = vin.Get();
+        vctx->VideoProcessorBlt(vp.Get(), vout.Get(), 0, 1, &stream);
+    }
+
+    SourceResult Next(unsigned timeoutMs, SourceFrame &out, std::string &) override {
+        uint64_t now = NowUs();
+        if (now < nextUs) {
+            uint64_t waitUs = std::min<uint64_t>(nextUs - now, (uint64_t)timeoutMs * 1000);
+            if (waitUs) std::this_thread::sleep_for(std::chrono::microseconds(waitUs));
+            now = NowUs();
+            if (now < nextUs) {
+                out = last;
+                return SourceResult::NoChange;
+            }
+        }
+        const uint64_t period = 1000000u / (uint64_t)std::max(1, o.fps);
+        nextUs += period;
+        if (nextUs < now) nextUs = now + period; // fell behind: don't burst
+        State st = state((double)(now - startUs) / 1e6);
+        uint64_t key = st.key();
+        if (!o.stamp && key == lastKey && last.nv12) {
+            out = last;
+            return SourceResult::NoChange;
+        }
+        lastKey = key;
+        last.captureUs = NowUs();
+        draw(st, qr_stamp_value(last.captureUs));
+        last.nv12 = nv12.Get();
+        out = last;
+        return SourceResult::Frame;
+    }
+};
+} // namespace
+
+std::unique_ptr<FrameSource> OpenSyntheticSource(const SyntheticOptions &o, std::string &err) {
+    auto s = std::make_unique<SyntheticSource>();
+    s->o = o;
+    s->o.width &= ~1;
+    s->o.height &= ~1;
+    if (!s->init(err)) return nullptr;
+    return s;
+}
+
+} // namespace qr

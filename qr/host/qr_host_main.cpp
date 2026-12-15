@@ -1,0 +1,365 @@
+// qr_host: the QuicRemote host as a console program, for phase 2 measurements. It runs in
+// the signed-in user's session (no service yet) and serves one viewer at a time.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+//   qr_host [--source desktop|synthetic] [--port N | --relay H:P --token HEX]
+//           [--fps 60] [--bitrate 6000000] [--fixed-bitrate] [--size 1920x1080] [--no-stamp]
+//           [--max-bitrate 20000000] [--vbv-frames 1]
+//           [--once] [--seconds N] [--bbr] [--log-adapt]
+//
+// Prints the certificate fingerprint (the viewer's --pin), then stats every 2 s: frames,
+// bitrate, encode and acknowledgement delay, and this process's CPU use.
+#include "qr_relay_bind.h"
+#include "qr_sender.h"
+
+#include <shellscalingapi.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+
+using namespace qr;
+
+namespace {
+struct Args {
+    std::string source = "desktop", relay, token;
+    int port = 0, fps = 60, bitrate = 6000000, maxBitrate = 20000000, vbvFrames = 1, seconds = 0, width = 1920, height = 1080;
+    bool fixed = false, stamp = true, once = false, bbr = false, logAdapt = false;
+};
+
+bool parse(int argc, char **argv, Args &a) {
+    for (int i = 1; i < argc; i++) {
+        std::string k = argv[i];
+        auto val = [&](std::string &out) {
+            if (i + 1 >= argc) return false;
+            out = argv[++i];
+            return true;
+        };
+        std::string v;
+        if (k == "--fixed-bitrate") a.fixed = true;
+        else if (k == "--no-stamp") a.stamp = false;
+        else if (k == "--once") a.once = true;
+        else if (k == "--bbr") a.bbr = true;
+        else if (k == "--log-adapt") a.logAdapt = true;
+        else if (!val(v)) return false;
+        else if (k == "--source") a.source = v;
+        else if (k == "--relay") a.relay = v;
+        else if (k == "--token") a.token = v;
+        else if (k == "--port") a.port = atoi(v.c_str());
+        else if (k == "--fps") a.fps = atoi(v.c_str());
+        else if (k == "--bitrate") a.bitrate = atoi(v.c_str());
+        else if (k == "--max-bitrate") a.maxBitrate = atoi(v.c_str());
+        else if (k == "--vbv-frames") a.vbvFrames = atoi(v.c_str());
+        else if (k == "--seconds") a.seconds = atoi(v.c_str());
+        else if (k == "--size") {
+            if (sscanf_s(v.c_str(), "%dx%d", &a.width, &a.height) != 2) return false;
+        } else return false;
+    }
+    return (a.source == "desktop" || a.source == "synthetic") && a.fps > 0 && a.fps <= 240;
+}
+
+// CPU use of this process since the last call: total = share of the whole machine (what Task
+// Manager shows), core = share of one core.
+struct CpuMeter {
+    uint64_t lastWall = 0, lastCpu = 0;
+    void sample(double &total, double &core) {
+        FILETIME c, e, k, u;
+        GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u);
+        auto ft = [](FILETIME f) { return ((uint64_t)f.dwHighDateTime << 32 | f.dwLowDateTime) / 10; };
+        uint64_t cpu = ft(k) + ft(u), wall = NowUs();
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        if (lastWall && wall > lastWall) {
+            core = 100.0 * (double)(cpu - lastCpu) / (double)(wall - lastWall);
+            total = core / std::max<DWORD>(1, si.dwNumberOfProcessors);
+        } else {
+            total = core = 0;
+        }
+        lastWall = wall;
+        lastCpu = cpu;
+    }
+};
+
+struct Host : SessionHandler {
+    Args a;
+    std::vector<DisplayInfo> displays;
+    std::mutex mu;
+    struct Entry {
+        Session *s;
+        std::shared_ptr<VideoSender> sender;
+    };
+    std::vector<Entry> sessions; // each held (Retain) until main drops it
+    std::atomic<int> connections{0}, closedCount{0};
+
+    std::shared_ptr<VideoSender> senderFor(Session &s) {
+        std::lock_guard lock(mu);
+        for (auto &e : sessions)
+            if (e.s == &s) return e.sender;
+        return nullptr;
+    }
+
+    void OnConnected(Session &s) override {
+        connections++;
+        s.Retain(); // main releases it once the session is closed and its sender stopped
+        std::lock_guard lock(mu);
+        sessions.push_back({&s, nullptr});
+        std::printf("viewer connected\n");
+        std::fflush(stdout);
+    }
+
+    void OnControl(Session &s, const qr_msg &m) override {
+        qr_msg r;
+        memset(&r, 0, sizeof r);
+        switch (m.type) {
+        case QR_MSG_HELLO: {
+            std::printf("HELLO from %.*s\n", (int)m.u.hello.viewer_name.n, (const char *)m.u.hello.viewer_name.p);
+            r.type = QR_MSG_WELCOME;
+            r.u.welcome.permissions = QR_PERM_VIEW;
+            if (a.source == "synthetic") {
+                r.u.welcome.display_count = 1;
+                auto &d = r.u.welcome.displays[0];
+                d.id = 1;
+                d.width = (uint64_t)a.width;
+                d.height = (uint64_t)a.height;
+                d.dpi = 96;
+                d.primary = 1;
+            } else {
+                for (const auto &di : displays) {
+                    if (r.u.welcome.display_count >= QR_MAX_DISPLAYS) break;
+                    auto &d = r.u.welcome.displays[r.u.welcome.display_count++];
+                    d.id = di.id;
+                    d.x = di.display.bounds.left;
+                    d.y = di.display.bounds.top;
+                    d.width = (uint64_t)(di.display.bounds.right - di.display.bounds.left);
+                    d.height = (uint64_t)(di.display.bounds.bottom - di.display.bounds.top);
+                    d.dpi = di.display.dpi;
+                    d.primary = di.display.primary ? 1 : 0;
+                }
+            }
+            s.SendControl(r);
+            break;
+        }
+        case QR_MSG_SUBSCRIBE: {
+            uint64_t id = m.u.subscribe.display_id;
+            VideoSender::OpenSource open;
+            if (a.source == "synthetic") {
+                SyntheticOptions so;
+                so.width = a.width;
+                so.height = a.height;
+                so.fps = a.fps;
+                so.stamp = a.stamp;
+                open = [so](std::string &err) { return OpenSyntheticSource(so, err); };
+            } else {
+                const DisplayInfo *pick = nullptr;
+                for (const auto &d : displays)
+                    if (d.id == id) pick = &d;
+                if (!pick) {
+                    r.type = QR_MSG_ERROR;
+                    r.u.error.code = QR_ERR_PROTOCOL;
+                    static const char msg[] = "no such display";
+                    r.u.error.message = {(const uint8_t *)msg, sizeof msg - 1};
+                    s.SendControl(r);
+                    break;
+                }
+                tv::Display d = pick->display;
+                open = [d](std::string &err) { return OpenDesktopSource(d, err); };
+            }
+            SenderConfig cfg;
+            cfg.fps = a.fps;
+            cfg.bitrate = a.bitrate;
+            cfg.adapt = !a.fixed;
+            cfg.maxBitrate = std::max(a.maxBitrate, a.bitrate);
+            cfg.vbvFrames = a.vbvFrames;
+            cfg.logAdapt = a.logAdapt;
+            // Phase 2: one display per viewer. A second SUBSCRIBE replaces the first; the old
+            // sender is stopped by main, never here (its thread can't be joined in a callback).
+            auto sender = std::make_shared<VideoSender>(s, id, open, cfg);
+            std::lock_guard lock(mu);
+            for (auto &e : sessions)
+                if (e.s == &s) {
+                    if (e.sender) retired.push_back(e.sender);
+                    e.sender = sender;
+                }
+            break;
+        }
+        case QR_MSG_KEYFRAME_REQUEST:
+            if (auto snd = senderFor(s)) snd->RequestKeyframe();
+            break;
+        case QR_MSG_PING:
+            r.type = QR_MSG_PONG;
+            r.u.ping.timestamp_us = m.u.ping.timestamp_us;
+            r.u.ping.peer_us = NowUs();
+            s.SendControl(r);
+            break;
+        default:
+            break;
+        }
+    }
+
+    void OnFrameAcked(Session &s, uint64_t seq, uint64_t sentUs, size_t bytes, bool delivered) override {
+        if (auto snd = senderFor(s)) snd->OnAcked(seq, sentUs, bytes, delivered);
+    }
+
+    void OnClosed(Session &, QUIC_STATUS st, uint64_t app) override {
+        std::printf("viewer gone (transport 0x%08lx, app %llu)\n", (unsigned long)st, (unsigned long long)app);
+        std::fflush(stdout);
+        closedCount++;
+    }
+
+    std::vector<std::shared_ptr<VideoSender>> retired;
+
+    // Main thread: stop senders of closed sessions, then let the sessions go.
+    void reap() {
+        std::vector<Entry> done;
+        std::vector<std::shared_ptr<VideoSender>> old;
+        {
+            std::lock_guard lock(mu);
+            old.swap(retired);
+            for (size_t i = 0; i < sessions.size();) {
+                if (sessions[i].s->closed()) {
+                    done.push_back(sessions[i]);
+                    sessions.erase(sessions.begin() + (ptrdiff_t)i);
+                } else {
+                    i++;
+                }
+            }
+        }
+        old.clear();
+        for (auto &e : done) {
+            e.sender.reset(); // joins its thread
+            e.s->Release();
+        }
+    }
+
+    void printStats(CpuMeter &cpu) {
+        double total, core;
+        cpu.sample(total, core);
+        std::shared_ptr<VideoSender> snd;
+        {
+            std::lock_guard lock(mu);
+            if (!sessions.empty()) snd = sessions.front().sender;
+        }
+        if (!snd) {
+            std::printf("cpu %.1f%% (%.0f%% of a core), waiting for a viewer\n", total, core);
+        } else {
+            SenderStats st = snd->Stats();
+            std::printf("%s %dx%d via %s | %.0f fps %.2f Mbit/s (target %.1f) | encode p50 %.1f p95 %.1f ms | ack p50 %.1f p95 %.1f ms | "
+                        "skipped %llu | cpu %.1f%% (%.0f%% of a core)%s%s\n",
+                        st.source.c_str(), st.width, st.height, st.encoder.empty() ? "-" : st.encoder.c_str(), st.fps, st.mbps,
+                        st.bitrate / 1e6, st.encodeMsP50, st.encodeMsP95, st.ackMsP50, st.ackMsP95, (unsigned long long)st.skipped,
+                        total, core, st.error.empty() ? "" : " | ", st.error.c_str());
+        }
+        std::fflush(stdout);
+    }
+};
+} // namespace
+
+int main(int argc, char **argv) {
+    Args a;
+    if (!parse(argc, argv, a)) {
+        std::fprintf(stderr, "usage: qr_host [--source desktop|synthetic] [--port N | --relay H:P --token HEX] [--fps 60]\n"
+                             "               [--bitrate 6000000] [--fixed-bitrate] [--size 1920x1080] [--no-stamp] [--once]\n"
+                             "               [--seconds N] [--bbr] [--log-adapt] [--max-bitrate 20000000]\n"
+                             "               [--vbv-frames 1]\n");
+        return 2;
+    }
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    std::string err;
+    Host host;
+    host.a = a;
+    if (a.source == "desktop" && (!ListDisplays(host.displays, err) || host.displays.empty())) {
+        std::fprintf(stderr, "no displays: %s\n", err.c_str());
+        return 1;
+    }
+    if (!QuicInit(err)) {
+        std::fprintf(stderr, "QuicInit: %s\n", err.c_str());
+        return 1;
+    }
+    HostCert cert;
+    if (!MakeHostCert(cert, 13, err)) {
+        std::fprintf(stderr, "cert: %s\n", err.c_str());
+        return 1;
+    }
+    std::printf("fingerprint %s\n", Hex(cert.sha256.data(), 32).c_str());
+    uint16_t port = (uint16_t)a.port;
+    if (!a.relay.empty()) {
+        std::vector<uint8_t> token;
+        Endpoint ep;
+        RelayBindResult r;
+        if (!ParseHex(a.token, token) || !ResolveEndpoint(a.relay, ep, err) || !RelayBind(ep, token.data(), token.size(), 0, r, err)) {
+            std::fprintf(stderr, "relay bind failed: %s\n", err.empty() ? "bad --token" : err.c_str());
+            return 1;
+        }
+        port = r.local_port;
+        std::printf("relay: bound from local port %u\n", port);
+    }
+    Server server;
+    TransportSettings ts;
+    ts.bbr = a.bbr;
+    if (!server.Start(cert, port, &host, ts, err)) {
+        std::fprintf(stderr, "server: %s\n", err.c_str());
+        return 1;
+    }
+    std::printf("listening on UDP %u\n", server.Port());
+    std::fflush(stdout);
+
+    CpuMeter cpu;
+    double t, c;
+    cpu.sample(t, c);
+    const auto start = std::chrono::steady_clock::now();
+    auto lastStats = start;
+    int rc = 0;
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        host.reap();
+        auto now = std::chrono::steady_clock::now();
+        if (now - lastStats >= std::chrono::seconds(2)) {
+            host.printStats(cpu);
+            lastStats = now;
+        }
+        if (a.once && host.closedCount > 0) break;
+        if (a.seconds && now - start >= std::chrono::seconds(a.seconds)) break;
+        // The relay forgets a registration after 60 s without traffic, and msquic now owns the
+        // port, so a relayed host that nobody reached gives up well before that.
+        if (!a.relay.empty() && host.connections == 0 && now - start >= std::chrono::seconds(45)) {
+            std::fprintf(stderr, "no viewer arrived through the relay within 45 s\n");
+            rc = 3;
+            break;
+        }
+    }
+    {
+        std::lock_guard lock(host.mu);
+        for (auto &e : host.sessions) e.s->Close(0);
+    }
+    for (int i = 0; i < 30; i++) { // let the closes land, then stop senders and release
+        host.reap();
+        {
+            std::lock_guard lock(host.mu);
+            if (host.sessions.empty()) break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    {
+        // Anything still open: stop its sender and release it so Stop doesn't wait on our hold.
+        std::vector<Host::Entry> left;
+        {
+            std::lock_guard lock(host.mu);
+            left.swap(host.sessions);
+            host.retired.clear();
+        }
+        for (auto &e : left) {
+            e.sender.reset();
+            e.s->Release();
+        }
+    }
+    server.Stop();
+    QuicShutdown();
+    return rc;
+}

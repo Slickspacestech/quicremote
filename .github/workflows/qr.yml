@@ -1,17 +1,21 @@
 name: QuicRemote core
 
-# qr/: the QUIC protocol, transport and spike. Release build + tests, and the same
-# tests under AddressSanitizer (the transport is mostly lifetime and threading code).
+# qr/: the QUIC protocol, transport, host, viewer and measurement tools (they also build
+# upstream's windows/host/media). Release build + tests, and the same tests under
+# AddressSanitizer (the transport is mostly lifetime and threading code). Nothing here
+# needs a GPU: the media code is only built, not run.
 
 on:
   push:
     branches: [main]
     paths:
       - 'qr/**'
+      - 'windows/host/media/**'
       - '.github/workflows/qr.yml'
   pull_request:
     paths:
       - 'qr/**'
+      - 'windows/host/media/**'
       - '.github/workflows/qr.yml'
   workflow_dispatch:
 

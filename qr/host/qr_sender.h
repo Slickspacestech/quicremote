@@ -1,0 +1,81 @@
+// Capture -> encode -> QUIC, one display, for the QuicRemote host. SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// One thread per subscribed display. It never queues stale pictures: when the link is behind
+// (frames not acknowledged in time) it skips capturing and later sends the newest picture, and
+// it lowers the bitrate. Encoded frames are never dropped, so the decoder never loses a
+// reference; the viewer asks for a keyframe if it ever has to skip.
+#pragma once
+#include "qr_quic.h"
+#include "qr_source.h"
+
+#include <atomic>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace qr {
+
+struct SenderConfig {
+    int fps = 60;
+    int bitrate = 6000000; // starting bitrate, bits/s
+    int minBitrate = 400000;
+    int maxBitrate = 20000000;
+    bool adapt = true; // follow the link (off = fixed bitrate, for measurements)
+    // Encoder rate-control buffer, in frames. 1 keeps every frame near bitrate / fps, so a
+    // burst of motion costs quality, not a frame that takes several intervals to arrive
+    // (at 40 ms RTT the slowest 5% of frames dropped from 70 to 42 ms). 0 = upstream's half second.
+    int vbvFrames = 1;
+    bool logAdapt = false; // print each bitrate change and why, to stderr
+};
+
+struct SenderStats {
+    std::string source, encoder, error;
+    int width = 0, height = 0, bitrate = 0;
+    uint64_t encoded = 0, repeats = 0, keyframes = 0, skipped = 0, bytes = 0;
+    uint64_t delivered = 0, undelivered = 0;
+    // Over the last stats window (about 1 s):
+    double encodeMsP50 = 0, encodeMsP95 = 0; // capture -> packet out of the encoder
+    double ackMsP50 = 0, ackMsP95 = 0;       // SendFrame -> viewer acknowledged every byte
+    double fps = 0, mbps = 0;
+};
+
+class VideoSender {
+public:
+    using OpenSource = std::function<std::unique_ptr<FrameSource>(std::string &err)>;
+    // s must be held (Session::Retain) for as long as this object lives; the destructor stops
+    // the thread. Never destroy it from an msquic callback.
+    VideoSender(Session &s, uint64_t displayId, OpenSource open, const SenderConfig &cfg);
+    ~VideoSender();
+    VideoSender(const VideoSender &) = delete;
+
+    void RequestKeyframe() { keyPending_ = true; }
+    // From SessionHandler::OnFrameAcked.
+    void OnAcked(uint64_t seq, uint64_t sentUs, size_t bytes, bool delivered);
+    SenderStats Stats();
+    bool Done() const { return done_; }
+
+private:
+    void run();
+    void adapt(uint64_t nowUs, void *encoder);
+
+    Session &s_;
+    uint64_t displayId_;
+    OpenSource open_;
+    SenderConfig cfg_;
+    std::atomic<bool> stop_{false}, done_{false}, keyPending_{true};
+    std::thread thread_;
+
+    std::mutex mu_;
+    SenderStats stats_;
+    std::vector<double> encodeMs_, ackMs_;
+    uint64_t windowStartUs_ = 0, windowFrames_ = 0, windowBytes_ = 0;
+    // Rate control state, sender thread only (plus acked bytes under mu_).
+    int bitrate_ = 0;
+    uint64_t minAckUs_ = UINT64_MAX, ackedFrames_ = 0; // since the last adapt step
+    uint64_t lastAdaptUs_ = 0, lastDecreaseUs_ = 0, adaptBytes_ = 0, skippedAtAdapt_ = 0, lostAtAdapt_ = 0, sentPktsAtAdapt_ = 0;
+};
+
+} // namespace qr

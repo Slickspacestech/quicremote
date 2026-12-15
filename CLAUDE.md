@@ -28,11 +28,14 @@ QuicRemote is a public AGPL-3.0 fork of [TailRemote](https://github.com/LewisOrt
 | `web/` | Browser viewer (WebRTC) | upstream, rebranded |
 | `macos/`, `linux/` | Not built, not rebranded. macOS comes back in phase 7; Linux is not planned | upstream |
 | `scripts/quicremote/` | `rebrand.py`, `sync-upstream.ps1` | ours |
-| `qr/protocol/` | C protocol core shared by host and viewer, no allocation: varints, message framing and types (`qr_wire`), relay BIND/BOUND/REJECT (`qr_relay`) | ours |
+| `qr/protocol/` | C protocol core shared by host and viewer, no allocation: varints, message framing and types (`qr_wire`), relay BIND/BOUND/REJECT (`qr_relay`), H.264 filler stripping (`qr_h264`) | ours |
 | `qr/transport/` | msquic transport (`qr_quic`), the host certificate (`qr_cert`), relay BIND from a UDP socket (`qr_relay_bind`) | ours |
-| `qr/tools/qr_spike.cpp` | Spike: a host that sends synthetic frames, a viewer that measures them, direct or through the relay | ours |
-| `qr/tests/` | Protocol tests, a fuzz smoke test, loopback transport tests | ours |
-| `viewer/` (planned) | `QuicRemoteViewer.exe`, the native C++ Windows viewer | ours |
+| `qr/host/` | Frame sources (`qr_source`: a monitor through upstream's `tv::Desktop`, or a synthetic office scene with the timestamp barcode), capture → encode → QUIC with rate control (`qr_sender`), `qr_host` (console host for measurements) | ours |
+| `qr/viewer/` | Media Foundation H.264 decoder (`qr_decoder`), D3D11 renderer (`qr_render`), the session (`qr_receiver`), `QuicRemoteViewer` | ours |
+| `qr/bench/` | Timestamp barcode (`qr_stamp`): drawn into a picture, read back for glass-to-glass delay | ours |
+| `qr/tools/` | `qr_spike` (phase 1), `qr_impair` (UDP proxy: delay, jitter, loss, bandwidth), `qr_stampwin` + `qr_glass` (glass-to-glass on two PCs, any viewer) | ours |
+| `qr/tests/` | Protocol, H.264 and barcode tests, a fuzz smoke test, loopback transport tests | ours |
+| `docs/quicremote/` | Measurements and how to run them | ours |
 
 ## Build and test (Windows)
 
@@ -69,6 +72,15 @@ Transport facts that each cost a debugging session:
 - **A stream started just before its connection ends can miss its own SHUTDOWN_COMPLETE.** Its open handle keeps the connection, and with it `RegistrationClose`, alive forever. `~Session` closes whatever streams are left (`closedByOwner`).
 - **Server sessions are freed by a reaper thread** once closed. A thread that uses a Session outside the callbacks must `Retain()` it inside a callback and `Release()` when done. Don't join such a thread from a callback: `StreamStart` from another thread waits on the connection's worker.
 - **Relay handoff.** Each end sends BIND from its own UDP socket, closes it, and msquic takes the same port: the host's listener, or the viewer's `QUIC_PARAM_CONN_LOCAL_ADDRESS`. The relay routes raw QUIC by source address and never sees inside it. It forgets a session after `-rd-idle` (60 s) with no traffic, so a host gives up a relayed listen well before that if no viewer arrives.
+
+Media facts from phase 2 (numbers in `docs/quicremote/measurements.md`):
+
+- **Strip H.264 filler.** Media Foundation's CBR encoders (AMD's at least) pad every frame with filler NAL units (type 12) up to the bitrate. Microsoft's decoder MFT then holds a frame that ends in filler until the next one arrives: a whole frame of added delay, and most of the bytes on a still screen. Both ends strip it (`qr_h264_strip_filler`). Polling the decoder, `CODECAPI_AVLowLatencyMode` through `ICodecAPI` and `AVDecNumWorkerThreads` (E_INVALIDARG) did nothing; `MFT_MESSAGE_COMMAND_DRAIN` releases the frame but the decoder then wants a keyframe.
+- **One frame of rate-control buffer.** Upstream sets the encoder's VBV to half a second, so motion makes frames several times the average, and each one takes several frame intervals to cross the link. `tv::setVbvFrames(1)` (an opt-in hook in upstream's `Encoder.cpp`, default unchanged) took the 95th percentile at 40 ms RTT from 70 to 42 ms. Below ~3 Mbit/s at 1080p60 the encoder overshoots anyway (it runs out of quality to give).
+- **Long GOP.** The viewer asks for a keyframe when it loses its place, so periodic ones are only bursts: `tv::setH264GopFrames(fps * 120)`.
+- **Rate control watches a standing queue, not loss.** Congestion = the quickest frame of a 250 ms window (`SendFrame` to fully acknowledged) waits well past the path's minimum RTT, or a capture was skipped, or loss over 10%. The smoothed RTT rises with every big frame and read a 5 Mbit/s link as full at 2. The viewer acknowledges within 1 ms (`maxAckDelayMs`), or one-packet frames look queued.
+- **CUBIC, not BBR, by default.** msquic's BBR is v1: ProbeRTT every 10 s on a stable path (its minimum RTT refreshes only on a strictly lower sample) caps the window at 4 packets for 200 ms+, a visible stall. BBR only wins under heavy random loss. `--bbr` on both tools.
+- **Measure per picture.** The decoder can hand a picture back a call late, so the viewer keys each picture's header by its sample time (= seq). `--csv` writes a line per picture.
 
 ## Signing
 
