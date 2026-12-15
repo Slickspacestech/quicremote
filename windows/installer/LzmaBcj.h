@@ -1,5 +1,5 @@
-#ifndef TAILREMOTE_LZMA_BCJ_H
-#define TAILREMOTE_LZMA_BCJ_H
+#ifndef QUICREMOTE_LZMA_BCJ_H
+#define QUICREMOTE_LZMA_BCJ_H
 
 #include <stddef.h>
 #include <stdint.h>
@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 /*
- * TailRemote embedded payload container ("TRL1"):
+ * QuicRemote embedded payload container ("TRL1"):
  *   [0..3]   Magic "TRL1"
  *   [4]      LZMA1 properties byte (lc + lp * 9 + pb * 45)
  *   [5..8]   dictSize (uint32 LE)

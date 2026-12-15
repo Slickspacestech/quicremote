@@ -281,7 +281,7 @@ bool extractProtectedPayloadFromSetupExe(const std::wstring &setupExePath,
     std::wstring stageDir;
     bool created = false;
     for (uint64_t attempt = 0; attempt < 32; ++attempt) {
-        stageDir = fs::join(tmp, L"TailRemote-elev-" + std::to_wstring(nonce + attempt * 0x9E3779B97F4A7C15ULL));
+        stageDir = fs::join(tmp, L"QuicRemote-elev-" + std::to_wstring(nonce + attempt * 0x9E3779B97F4A7C15ULL));
         if (CreateDirectoryW(stageDir.c_str(), nullptr)) {
             created = true;
             break;

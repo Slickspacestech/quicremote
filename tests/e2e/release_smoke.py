@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Cross-platform pre-release E2E smoke gate for TailRemote.
+"""Cross-platform pre-release E2E smoke gate for QuicRemote.
 
-Verifies release-blocking invariants against a running TailRemote host
+Verifies release-blocking invariants against a running QuicRemote host
 using Headless Chrome over CDP (zero third-party Python dependencies):
 
   1. Page & Assets  - 0 JS console.error / pageerror and 0 HTTP >= 400 responses
@@ -12,7 +12,7 @@ using Headless Chrome over CDP (zero third-party Python dependencies):
                       AnalyserNode FFT peak within 440 Hz +/- 35 Hz
   4. Binary Input   - DataChannel opens and sends a 10-byte 0x01 mouse-move frame
                       cleanly without DataChannel error or session drop
-  5. CLI 0-JSON     - `tailremote status` exits 0 with human-readable output
+  5. CLI 0-JSON     - `quicremote status` exits 0 with human-readable output
                       (local host or `--cli <path>`)
   6. Clipboard      - Optional (`--clipboard`): `/api/clipboard` text + live
                       paste-sync preservation (plus native HTML & PNG on local hosts)
@@ -284,7 +284,7 @@ def launch_chrome(chrome_path: str, profile_dir: Path, headed: bool) -> tuple[su
 
 def run_smoke(args: argparse.Namespace) -> list[CheckResult]:
     chrome_path = find_chrome(args.chrome)
-    profile_dir = Path(tempfile.mkdtemp(prefix="tailremote-smoke-"))
+    profile_dir = Path(tempfile.mkdtemp(prefix="quicremote-smoke-"))
     temp_wav = profile_dir / "tone_440hz.wav"
     chrome_proc: subprocess.Popen[bytes] | None = None
     cdp: CDPClient | None = None
@@ -515,7 +515,7 @@ def run_smoke(args: argparse.Namespace) -> list[CheckResult]:
 
 
 def run_cli_smoke(args: argparse.Namespace) -> CheckResult:
-    """Verify `tailremote status` outputs human-readable text (never raw JSON)."""
+    """Verify `quicremote status` outputs human-readable text (never raw JSON)."""
     if not args.cli and not is_loopback_url(args.url):
         return CheckResult(
             "5. CLI 0-JSON",
@@ -525,9 +525,9 @@ def run_cli_smoke(args: argparse.Namespace) -> CheckResult:
             status_label="SKIP",
         )
 
-    cli_path = args.cli or shutil.which("tailremote")
+    cli_path = args.cli or shutil.which("quicremote")
     if not cli_path:
-        return CheckResult("5. CLI 0-JSON", False, "tailremote binary not found on PATH (pass --cli)")
+        return CheckResult("5. CLI 0-JSON", False, "quicremote binary not found on PATH (pass --cli)")
 
     try:
         proc = subprocess.run(
@@ -563,7 +563,7 @@ def run_cli_smoke(args: argparse.Namespace) -> CheckResult:
 
 def print_summary(url: str, results: list[CheckResult], elapsed_s: float, expected_checks: int) -> None:
     print()
-    print(f"TailRemote Pre-Release E2E Smoke Gate ({url}) [{elapsed_s:.2f}s]")
+    print(f"QuicRemote Pre-Release E2E Smoke Gate ({url}) [{elapsed_s:.2f}s]")
     print("-" * 92)
     print(f"{'CHECK':<22} {'STATUS':<8} DETAILS")
     print("-" * 92)
@@ -582,12 +582,12 @@ def print_summary(url: str, results: list[CheckResult], elapsed_s: float, expect
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="TailRemote pre-release E2E smoke gate")
+    parser = argparse.ArgumentParser(description="QuicRemote pre-release E2E smoke gate")
     parser.add_argument("--url", required=True, help="Viewer URL (e.g. http://127.0.0.1:17581 or https://<host>.ts.net:7443)")
     parser.add_argument("--skip-audio-tone", action="store_true", help="Skip playing the 440Hz tone (e.g. remote host without audio playback)")
     parser.add_argument("--clipboard", action="store_true", help="Run optional Check 6 (/api/clipboard roundtrip and preservation; mutates host clipboard)")
     parser.add_argument("--tone-cmd", default=None, help="Custom shell command to play a 440Hz tone on the host (e.g. over SSH)")
-    parser.add_argument("--cli", default=None, help="Explicit path to tailremote CLI binary for Check 5")
+    parser.add_argument("--cli", default=None, help="Explicit path to quicremote CLI binary for Check 5")
     parser.add_argument("--chrome", default=None, help="Explicit path to Chrome/Chromium executable")
     parser.add_argument("--timeout", type=float, default=20.0, help="Connection/page timeout in seconds (default: 20)")
     parser.add_argument("--headed", action="store_true", help="Run Chrome with a visible window for debugging")

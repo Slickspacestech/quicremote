@@ -64,7 +64,7 @@ ShareTab loadShareTab() {
         return ShareTab::Tailscale;
     wchar_t buf[32]{};
     DWORD sz = sizeof buf;
-    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\TailRemote", L"ShareTab", RRF_RT_REG_SZ, nullptr, buf, &sz) ==
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\QuicRemote", L"ShareTab", RRF_RT_REG_SZ, nullptr, buf, &sz) ==
             ERROR_SUCCESS &&
         _wcsicmp(buf, L"direct") == 0)
         return ShareTab::Direct;
@@ -75,7 +75,7 @@ void saveShareTab(ShareTab tab) {
     if (panel::isIsolated())
         return;
     const wchar_t *val = tab == ShareTab::Direct ? L"direct" : L"tailscale";
-    RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\TailRemote", L"ShareTab", REG_SZ, val,
+    RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\QuicRemote", L"ShareTab", REG_SZ, val,
                     DWORD((wcslen(val) + 1) * sizeof(wchar_t)));
 }
 

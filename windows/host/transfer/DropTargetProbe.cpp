@@ -156,7 +156,7 @@ bool isOwnWindow(HWND root) {
     DWORD pid = 0;
     GetWindowThreadProcessId(root, &pid);
     if (pid == GetCurrentProcessId()) return true;
-    if (windowClassName(root) == L"TailRemote.NativePanel") return true;
+    if (windowClassName(root) == L"QuicRemote.NativePanel") return true;
     if (pid != 0) {
         const auto& selfPath = currentProcessImagePath();
         if (!selfPath.empty()) {

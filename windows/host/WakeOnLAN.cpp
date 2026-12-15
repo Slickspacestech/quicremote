@@ -91,7 +91,7 @@ bool relayWakeHttp(const std::string& dns, std::string_view mac, std::string_vie
         errOut = "Invalid relay host name.";
         return false;
     }
-    WinHttpHandle session{WinHttpOpen(L"TailRemote", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0)};
+    WinHttpHandle session{WinHttpOpen(L"QuicRemote", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0)};
     if (!session) { errOut = "Could not open WinHTTP session."; return false; }
     WinHttpSetTimeouts(session, 2000, 2000, 3000, 5000);
     std::wstring hostW(dns.begin(), dns.end());
@@ -456,7 +456,7 @@ WakeResult wakeInterfaces(const std::vector<LanInterface>& interfaces, std::stri
         if (i > 0) subnets += ", ";
         subnets += !interfaces[i].subnet.empty() ? interfaces[i].subnet : interfaces[i].ip;
     }
-    return {false, false, {}, {}, "Not on " + subnets + " and no online TailRemote peer on that LAN is available to relay Wake-on-LAN.", 409};
+    return {false, false, {}, {}, "Not on " + subnets + " and no online QuicRemote peer on that LAN is available to relay Wake-on-LAN.", 409};
 }
 
 #endif

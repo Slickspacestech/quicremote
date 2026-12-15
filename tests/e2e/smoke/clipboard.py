@@ -301,12 +301,12 @@ def run_clipboard_smoke(cdp: CDPClient, session_id: str, url: str) -> CheckResul
         )
 
     nonce = os.urandom(4).hex()
-    text_marker = f"tailremote-smoke-text-{nonce}"
-    html_text = f"tailremote-smoke-html-{nonce}"
+    text_marker = f"quicremote-smoke-text-{nonce}"
+    html_text = f"quicremote-smoke-html-{nonce}"
     html_marker = f"<b>{html_text}</b>"
-    preserve_marker = f"tailremote-smoke-preserve-{nonce}"
-    stale_local = f"tailremote-smoke-stale-local-{nonce}"
-    fresh_local = f"tailremote-smoke-fresh-local-{nonce}"
+    preserve_marker = f"quicremote-smoke-preserve-{nonce}"
+    stale_local = f"quicremote-smoke-stale-local-{nonce}"
+    fresh_local = f"quicremote-smoke-fresh-local-{nonce}"
     png_filename = f"smoke-clip-{nonce}.png"
     transfer_id = f"tr-smoke-{nonce}"
     expected_png = base64.b64decode(_SMOKE_PNG_B64)
@@ -536,12 +536,12 @@ def run_clipboard_smoke(cdp: CDPClient, session_id: str, url: str) -> CheckResul
         if not restore_ok:
             print("WARNING: Failed to restore host clipboard after Check 6", file=sys.stderr)
 
-        cleanup_dirs = [Path(tempfile.gettempdir()) / "TailRemoteClipboard" / transfer_id]
+        cleanup_dirs = [Path(tempfile.gettempdir()) / "QuicRemoteClipboard" / transfer_id]
         local_appdata = os.environ.get("LOCALAPPDATA")
         if local_appdata:
-            cleanup_dirs.append(Path(local_appdata) / "Temp" / "TailRemoteClipboard" / transfer_id)
+            cleanup_dirs.append(Path(local_appdata) / "Temp" / "QuicRemoteClipboard" / transfer_id)
         if hasattr(os, "getuid"):
-            cleanup_dirs.append(Path(f"/tmp/tailremote-clipboard-{os.getuid()}") / transfer_id)
+            cleanup_dirs.append(Path(f"/tmp/quicremote-clipboard-{os.getuid()}") / transfer_id)
         for p in uploaded_local_paths:
             try:
                 p.unlink(missing_ok=True)

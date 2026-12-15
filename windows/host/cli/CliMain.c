@@ -39,7 +39,7 @@ void mainCRTStartup(void) {
     size_t len = 0;
     appendStr(cmdBuf, 32768, &len, L"\"");
     appendStr(cmdBuf, 32768, &len, exePath);
-    appendStr(cmdBuf, 32768, &len, L"TailRemote.exe\"");
+    appendStr(cmdBuf, 32768, &len, L"QuicRemote.exe\"");
     if (hasArgs) {
         appendStr(cmdBuf, 32768, &len, L" ");
         appendStr(cmdBuf, 32768, &len, rest);

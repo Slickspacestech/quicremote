@@ -163,7 +163,7 @@ public:
             setBstrVariant(pRetVal, T(tv::i18n::Key::AppTitle));
             break;
         case UIA_AutomationIdPropertyId:
-            setBstrVariant(pRetVal, L"TailRemotePanel");
+            setBstrVariant(pRetVal, L"QuicRemotePanel");
             break;
         case UIA_IsKeyboardFocusablePropertyId:
             pRetVal->vt = VT_BOOL;

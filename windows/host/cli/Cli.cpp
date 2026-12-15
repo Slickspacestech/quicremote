@@ -58,7 +58,7 @@ bool isHostNotRunningError(DWORD err) {
 
 HttpResult localApi(const wchar_t* method, const wchar_t* path, const std::string& body = {}, int receiveTimeoutMs = 3000) {
     HttpResult res;
-    Internet http{WinHttpOpen(L"TailRemote", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0)};
+    Internet http{WinHttpOpen(L"QuicRemote", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0)};
     if (!http) { res.winHttpError = GetLastError(); return res; }
     WinHttpSetTimeouts(http, 1500, 1500, 2000, receiveTimeoutMs);
     Internet conn{WinHttpConnect(http, L"127.0.0.1", 17581, 0)};
@@ -91,25 +91,25 @@ HttpResult localApi(const wchar_t* method, const wchar_t* path, const std::strin
 
 void printHelp() {
     std::fputs(
-        "TailRemote - Remote desktop over Tailscale\n"
+        "QuicRemote - Remote desktop over Tailscale\n"
         "\n"
         "Usage:\n"
-        "  tailremote                         Open the TailRemote desktop window\n"
-        "  tailremote start [--headless]      Launch host in background and wait until ready\n"
-        "  tailremote stop                    Stop the running TailRemote host\n"
-        "  tailremote status                  Show host status, URL, displays, and online peers\n"
-        "  tailremote url                     Print this device's HTTPS remote desktop URL\n"
-        "  tailremote update                  Check for updates and install if available\n"
-        "  tailremote direct on [--port N]    Enable Direct Network (LAN / VPN) listener\n"
-        "  tailremote direct off              Disable Direct Network listener\n"
-        "  tailremote direct rotate-token     Generate a new Direct Network passcode\n"
-        "  tailremote display add [--width W] [--height H] [--hidpi]\n"
+        "  quicremote                         Open the QuicRemote desktop window\n"
+        "  quicremote start [--headless]      Launch host in background and wait until ready\n"
+        "  quicremote stop                    Stop the running QuicRemote host\n"
+        "  quicremote status                  Show host status, URL, displays, and online peers\n"
+        "  quicremote url                     Print this device's HTTPS remote desktop URL\n"
+        "  quicremote update                  Check for updates and install if available\n"
+        "  quicremote direct on [--port N]    Enable Direct Network (LAN / VPN) listener\n"
+        "  quicremote direct off              Disable Direct Network listener\n"
+        "  quicremote direct rotate-token     Generate a new Direct Network passcode\n"
+        "  quicremote display add [--width W] [--height H] [--hidpi]\n"
         "                                     Create or resize the virtual display\n"
-        "  tailremote display remove          Remove the virtual display\n"
-        "  tailremote wake <peer|mac>         Send Wake-on-LAN packet to an offline peer or MAC\n"
-        "  tailremote --help                  Show this help message\n"
+        "  quicremote display remove          Remove the virtual display\n"
+        "  quicremote wake <peer|mac>         Send Wake-on-LAN packet to an offline peer or MAC\n"
+        "  quicremote --help                  Show this help message\n"
         "\n"
-        "Troubleshooting & agent guide: https://tailremote.com/SKILL.md\n",
+        "Troubleshooting & agent guide: https://github.com/Slickspacestech/quicremote/blob/main/SKILL.md\n",
         stdout);
     std::fflush(stdout);
 }
@@ -117,7 +117,7 @@ void printHelp() {
 int runUrl() {
     auto status = fetchStatus();
     if (!status) {
-        return fail("TailRemote is not running. Run `tailremote start` first.");
+        return fail("QuicRemote is not running. Run `quicremote start` first.");
     }
     auto url = status->root().str("url");
     if (url.empty()) {
@@ -133,11 +133,11 @@ int runUpdate() {
     auto checkRes = localApi(L"POST", L"/api/update/check", R"({"manual":true})", 15000);
     if (checkRes.status == 0) {
         if (isHostNotRunningError(checkRes.winHttpError)) {
-            return fail("TailRemote is not running. Run `tailremote start` first.");
+            return fail("QuicRemote is not running. Run `quicremote start` first.");
         }
         return fail(checkRes.winHttpError == ERROR_WINHTTP_TIMEOUT
-                        ? "Timed out waiting for TailRemote host to check for updates."
-                        : ("Could not communicate with TailRemote host (WinHTTP error " +
+                        ? "Timed out waiting for QuicRemote host to check for updates."
+                        : ("Could not communicate with QuicRemote host (WinHTTP error " +
                            std::to_string(checkRes.winHttpError) + ")."));
     }
     auto checkDoc = JsonDoc::parse(checkRes.body);
@@ -168,11 +168,11 @@ int runUpdate() {
     auto installRes = localApi(L"POST", L"/api/update/install", {}, 15000);
     if (installRes.status == 0) {
         if (isHostNotRunningError(installRes.winHttpError)) {
-            return fail("TailRemote is not running. Run `tailremote start` first.");
+            return fail("QuicRemote is not running. Run `quicremote start` first.");
         }
         return fail(installRes.winHttpError == ERROR_WINHTTP_TIMEOUT
-                        ? "Timed out waiting for TailRemote host to start update."
-                        : ("Could not communicate with TailRemote host (WinHTTP error " +
+                        ? "Timed out waiting for QuicRemote host to start update."
+                        : ("Could not communicate with QuicRemote host (WinHTTP error " +
                            std::to_string(installRes.winHttpError) + ")."));
     }
     auto installDoc = JsonDoc::parse(installRes.body);
@@ -204,7 +204,7 @@ std::optional<int> intFlag(const std::string& name, const std::vector<std::strin
 
 int runDirect(const std::vector<std::string>& args) {
     if (args.size() < 3) {
-        return fail("Usage: tailremote direct on [--port N] | off | rotate-token");
+        return fail("Usage: quicremote direct on [--port N] | off | rotate-token");
     }
     const std::string& action = args[2];
     auto payloadDoc = MutJsonDoc::object();
@@ -232,8 +232,8 @@ int runDirect(const std::vector<std::string>& args) {
     if (res.status == 0) {
         if (!isHostNotRunningError(res.winHttpError)) {
             return fail(res.winHttpError == ERROR_WINHTTP_TIMEOUT
-                            ? "Timed out waiting for TailRemote host to update Direct Network settings."
-                            : ("Could not communicate with TailRemote host (WinHTTP error " +
+                            ? "Timed out waiting for QuicRemote host to update Direct Network settings."
+                            : ("Could not communicate with QuicRemote host (WinHTTP error " +
                                std::to_string(res.winHttpError) + ")."));
         }
         DirectConfig cfg = loadDirectConfig();
@@ -252,7 +252,7 @@ int runDirect(const std::vector<std::string>& args) {
         if (!saveDirectConfig(cfg, &saveErr)) {
             return fail(saveErr.empty() ? "Could not save Direct Network settings." : saveErr);
         }
-        std::fprintf(stdout, "Direct:   %s (port %d; starts on next `tailremote start`)\n",
+        std::fprintf(stdout, "Direct:   %s (port %d; starts on next `quicremote start`)\n",
                      cfg.enabled ? "enabled" : "disabled", cfg.port);
         if (cfg.enabled && !cfg.token.empty()) {
             auto ifaces = listDirectInterfaces();
@@ -288,13 +288,13 @@ int runDirect(const std::vector<std::string>& args) {
 
 int runDisplay(const std::vector<std::string>& args) {
     if (args.size() < 3) {
-        return fail("Usage: tailremote display <add|remove> [--width W] [--height H] [--hidpi]");
+        return fail("Usage: quicremote display <add|remove> [--width W] [--height H] [--hidpi]");
     }
     const auto& action = args[2];
     if (action == "remove") {
         auto res = localApi(L"DELETE", L"/api/displays/virtual", {}, 15000);
         if (res.status == 0) {
-            return fail("TailRemote is not running. Run `tailremote start` first.");
+            return fail("QuicRemote is not running. Run `quicremote start` first.");
         }
         auto parsed = JsonDoc::parse(res.body);
         if (res.status != 200) {
@@ -329,7 +329,7 @@ int runDisplay(const std::vector<std::string>& args) {
     payloadDoc.root().set("width", width).set("height", height).set("hiDPI", hiDPI);
     auto res = localApi(L"POST", L"/api/displays", payloadDoc.dump(), 15000);
     if (res.status == 0) {
-        return fail("TailRemote is not running. Run `tailremote start` first.");
+        return fail("QuicRemote is not running. Run `quicremote start` first.");
     }
     auto parsed = JsonDoc::parse(res.body);
     if (res.status != 200 || !parsed.isObject()) {
@@ -352,7 +352,7 @@ int runWake(const std::vector<std::string>& args) {
             if (i + 1 >= args.size()) return fail("Missing IPv4 address after --broadcast.");
             broadcastOverride = args[++i];
         } else if (arg == "--help" || arg == "-h") {
-            std::fputs("Usage: tailremote wake <peer|mac> [--broadcast <ip>]\n", stdout);
+            std::fputs("Usage: quicremote wake <peer|mac> [--broadcast <ip>]\n", stdout);
             std::fflush(stdout);
             return 0;
         } else if (!arg.empty() && arg[0] == '-') {
@@ -364,7 +364,7 @@ int runWake(const std::vector<std::string>& args) {
         }
     }
     if (target.empty()) {
-        return fail("Usage: tailremote wake <peer|mac> [--broadcast <ip>]");
+        return fail("Usage: quicremote wake <peer|mac> [--broadcast <ip>]");
     }
     if (!broadcastOverride.empty() && !wol::isValidBroadcastIPv4(broadcastOverride)) {
         return fail("Invalid broadcast IPv4 address: " + broadcastOverride);
@@ -384,7 +384,7 @@ int runWake(const std::vector<std::string>& args) {
             return 0;
         }
         return fail("No cached MAC address found for '" + target +
-                    "'. Run `tailremote status` while the peer is online first, or pass a MAC address (XX:XX:XX:XX:XX:XX).");
+                    "'. Run `quicremote status` while the peer is online first, or pass a MAC address (XX:XX:XX:XX:XX:XX).");
     }
 
     std::vector<TailnetPeer> onlinePeers;

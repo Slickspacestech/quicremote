@@ -202,7 +202,7 @@ static void testVersionCapacityBoundaries() {
     }
 }
 
-static void testTailRemoteUrlsAndUtf8() {
+static void testQuicRemoteUrlsAndUtf8() {
     const std::vector<std::string> urls = {
         "https://desktop.tail1a2b3c.ts.net:7443",
         "http://192.168.100.254:7444/?token=0123456789abcdef0123456789abcdef",
@@ -260,7 +260,7 @@ int main() {
     static_assert(MINIQR_BUF_LEN == 408, "V10 packed QR buffer must be 408 bytes");
     testGoldenMatrices();
     testVersionCapacityBoundaries();
-    testTailRemoteUrlsAndUtf8();
+    testQuicRemoteUrlsAndUtf8();
     testOverflowAndErrorHandling();
     std::printf("PASS test_miniqr (%d checks)\n", g_checks);
     return 0;

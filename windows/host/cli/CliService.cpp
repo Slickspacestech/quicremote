@@ -11,7 +11,7 @@ namespace {
 
 bool launchAppDetached(const wchar_t* arg) {
     auto dir = executableDirectory();
-    auto exe = fs::join(dir, L"TailRemote.exe");
+    auto exe = fs::join(dir, L"QuicRemote.exe");
     if (!fs::exists(exe)) return false;
     std::wstring cmd = L"\"" + exe + L"\"";
     if (arg && *arg) {
@@ -37,8 +37,8 @@ bool launchTrayDetached() {
 }
 
 void ensureTrayRunning() {
-    if (FindWindowW(L"TailRemoteHost", nullptr)) return;
-    if (HANDLE m = OpenMutexW(SYNCHRONIZE, FALSE, L"Local\\TailRemote.Tray")) {
+    if (FindWindowW(L"QuicRemoteHost", nullptr)) return;
+    if (HANDLE m = OpenMutexW(SYNCHRONIZE, FALSE, L"Local\\QuicRemote.Tray")) {
         CloseHandle(m);
         return;
     }
@@ -48,9 +48,9 @@ void ensureTrayRunning() {
 bool stopWindowsServiceIfRunning(bool& attempted, std::string& errOut) {
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!scm) return false;
-    SC_HANDLE svc = OpenServiceW(scm, L"TailRemote", SERVICE_QUERY_STATUS | SERVICE_STOP);
+    SC_HANDLE svc = OpenServiceW(scm, L"QuicRemote", SERVICE_QUERY_STATUS | SERVICE_STOP);
     bool canStop = (svc != nullptr);
-    if (!svc) svc = OpenServiceW(scm, L"TailRemote", SERVICE_QUERY_STATUS);
+    if (!svc) svc = OpenServiceW(scm, L"QuicRemote", SERVICE_QUERY_STATUS);
     if (!svc) {
         CloseServiceHandle(scm);
         return false;
@@ -79,7 +79,7 @@ bool stopWindowsServiceIfRunning(bool& attempted, std::string& errOut) {
         sei.fMask = SEE_MASK_NOCLOSEPROCESS;
         sei.lpVerb = L"runas";
         sei.lpFile = scExe.c_str();
-        sei.lpParameters = L"stop TailRemote";
+        sei.lpParameters = L"stop QuicRemote";
         sei.nShow = SW_HIDE;
         if (ShellExecuteExW(&sei)) {
             if (sei.hProcess) {
@@ -88,7 +88,7 @@ bool stopWindowsServiceIfRunning(bool& attempted, std::string& errOut) {
             }
             stopRequested = true;
         } else {
-            errOut = "TailRemote is running as a Windows service. Run from an elevated terminal or approve UAC to stop it.";
+            errOut = "QuicRemote is running as a Windows service. Run from an elevated terminal or approve UAC to stop it.";
         }
     }
     bool stopped = false;
@@ -103,7 +103,7 @@ bool stopWindowsServiceIfRunning(bool& attempted, std::string& errOut) {
             Sleep(200);
         }
         if (!stopped && errOut.empty())
-            errOut = "Timed out waiting for TailRemote Windows service to stop.";
+            errOut = "Timed out waiting for QuicRemote Windows service to stop.";
     }
     CloseServiceHandle(svc);
     CloseServiceHandle(scm);
@@ -118,18 +118,18 @@ int runStart() {
         return emitStatus(*status, false);
     }
 
-    auto exe = fs::join(executableDirectory(), L"TailRemote.exe");
+    auto exe = fs::join(executableDirectory(), L"QuicRemote.exe");
     if (!fs::exists(exe)) {
-        return fail("Could not locate TailRemote.exe");
+        return fail("Could not locate QuicRemote.exe");
     }
     if (serviceManaged()) {
         auto sr = ensureServiceRunning(true);
         if (sr.status == ServiceStartStatus::Cancelled || sr.status == ServiceStartStatus::Failed) {
-            return fail(sr.error.empty() ? "Could not start the TailRemote service." : sr.error);
+            return fail(sr.error.empty() ? "Could not start the QuicRemote service." : sr.error);
         }
     }
     if (!launchTrayDetached()) {
-        return fail("Could not launch TailRemote.exe");
+        return fail("Could not launch QuicRemote.exe");
     }
 
     std::optional<JsonDoc> lastStatus;
@@ -142,7 +142,7 @@ int runStart() {
         Sleep(250);
     }
     if (lastStatus) return emitStatus(*lastStatus, false);
-    return fail("Timed out waiting for TailRemote host on 127.0.0.1:17581.");
+    return fail("Timed out waiting for QuicRemote host on 127.0.0.1:17581.");
 }
 
 int runStop() {
@@ -154,7 +154,7 @@ int runStop() {
     } else if (serviceAttempted && !serviceErr.empty()) {
         return fail(serviceErr);
     }
-    if (HWND wnd = FindWindowW(L"TailRemoteHost", nullptr)) {
+    if (HWND wnd = FindWindowW(L"QuicRemoteHost", nullptr)) {
         DWORD pid = 0;
         GetWindowThreadProcessId(wnd, &pid);
         HANDLE proc = pid ? OpenProcess(SYNCHRONIZE, FALSE, pid) : nullptr;
@@ -167,7 +167,7 @@ int runStop() {
         }
         stopped = 1;
     }
-    std::fputs(stopped > 0 ? "Stopped TailRemote.\n" : "TailRemote is not running.\n", stdout);
+    std::fputs(stopped > 0 ? "Stopped QuicRemote.\n" : "QuicRemote is not running.\n", stdout);
     std::fflush(stdout);
     return 0;
 }

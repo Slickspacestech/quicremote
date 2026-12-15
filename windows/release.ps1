@@ -2,7 +2,7 @@
 param(
     [ValidateSet('x64')][string]$Architecture='x64',
     [string]$Version='2.0.0',
-    [string]$Cache=(Join-Path $env:LOCALAPPDATA 'TailRemoteBuild'),
+    [string]$Cache=(Join-Path $env:LOCALAPPDATA 'QuicRemoteBuild'),
     [string]$OutputDir=(Join-Path (Split-Path $PSScriptRoot -Parent) 'dist'),
     [string]$SignThumbprint=$env:SIGN_THUMBPRINT,
     [string]$SignTimestampServer=$(if ($env:SIGN_TIMESTAMP_SERVER) { $env:SIGN_TIMESTAMP_SERVER } else { 'http://timestamp.sectigo.com' }),
@@ -47,7 +47,7 @@ if ($SkipBuild) {
     $buildArgs=@{ Architecture=$Architecture; Version=$Version; Cache=$Cache }
     $out=(& "$PSScriptRoot/build.ps1" @buildArgs | Select-Object -Last 1)
 }
-$exePath=Join-Path $out 'TailRemote.exe'
+$exePath=Join-Path $out 'QuicRemote.exe'
 if (!(Test-Path -LiteralPath $exePath)) {
     throw "Release binaries not found in $out"
 }
@@ -56,16 +56,16 @@ if ($expectedVer -match '^(\d+\.\d+\.\d+)') {
     $numericVer=$Matches[1]
     $actualVer=(Get-Item -LiteralPath $exePath).VersionInfo.FileVersion
     if (-not $actualVer -or ($actualVer -ne $numericVer -and -not $actualVer.StartsWith("$numericVer."))) {
-        throw "TailRemote.exe FileVersion mismatch: expected $numericVer, got '$actualVer'"
+        throw "QuicRemote.exe FileVersion mismatch: expected $numericVer, got '$actualVer'"
     }
 }
 
 New-Item -ItemType Directory -Force $OutputDir | Out-Null
-$stage=Join-Path ([System.IO.Path]::GetTempPath()) ("TailRemote-stage-" + [System.Guid]::NewGuid().ToString('N'))
-$bundle=Join-Path $stage 'TailRemote'
+$stage=Join-Path ([System.IO.Path]::GetTempPath()) ("QuicRemote-stage-" + [System.Guid]::NewGuid().ToString('N'))
+$bundle=Join-Path $stage 'QuicRemote'
 New-Item -ItemType Directory -Force $bundle | Out-Null
 try {
-    $required=@('TailRemote.exe','tailremote.com')
+    $required=@('QuicRemote.exe','quicremote.com')
     foreach($name in $required){
         $src=Join-Path $out $name
         if(!(Test-Path -LiteralPath $src)){ throw "Missing required release file: $src" }
@@ -108,7 +108,7 @@ try {
         $src=Join-Path $root $doc
         if(Test-Path -LiteralPath $src){ Copy-Item -LiteralPath $src -Destination $bundle -Force }
     }
-    $zipPath=Join-Path (Resolve-Path $OutputDir).Path "TailRemote-$Version-windows-$Architecture.zip"
+    $zipPath=Join-Path (Resolve-Path $OutputDir).Path "QuicRemote-$Version-windows-$Architecture.zip"
     if(Test-Path -LiteralPath $zipPath){ Remove-Item -LiteralPath $zipPath -Force }
     if ($pythonExe) {
         $zipScript = @'
@@ -182,16 +182,16 @@ else:
     }
     Write-Output $zipPath
 
-    $setupSrc=Join-Path $out 'TailRemote.Setup.exe'
+    $setupSrc=Join-Path $out 'QuicRemote.Setup.exe'
     if(Test-Path -LiteralPath $setupSrc){
-        $setupPath=Join-Path (Resolve-Path $OutputDir).Path "TailRemote-$Version-windows-$Architecture-setup.exe"
+        $setupPath=Join-Path (Resolve-Path $OutputDir).Path "QuicRemote-$Version-windows-$Architecture-setup.exe"
         $setupStage=Join-Path $stage 'setup.exe'
         Copy-Item -LiteralPath $setupSrc -Destination $setupStage -Force
-        if (-not ('TailRemoteResEmbed' -as [type])) {
+        if (-not ('QuicRemoteResEmbed' -as [type])) {
             Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
-public static class TailRemoteResEmbed {
+public static class QuicRemoteResEmbed {
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     public static extern IntPtr BeginUpdateResourceW(string pFileName, bool bDeleteExistingResources);
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
@@ -266,16 +266,16 @@ with open(dst_path, "wb") as f:
             throw "Failed to build and compress solid tar payload with BCJ x86 + LZMA1"
         }
         $payloadBytes=[System.IO.File]::ReadAllBytes($lzmaPath)
-        $hUpd=[TailRemoteResEmbed]::BeginUpdateResourceW($setupStage, $false)
+        $hUpd=[QuicRemoteResEmbed]::BeginUpdateResourceW($setupStage, $false)
         if ($hUpd -eq [IntPtr]::Zero) {
             throw "BeginUpdateResourceW failed for $setupStage (err=$([System.Runtime.InteropServices.Marshal]::GetLastWin32Error()))"
         }
-        $ok=[TailRemoteResEmbed]::UpdateResourceW($hUpd, [IntPtr]10, [IntPtr]201, 0, $payloadBytes, [uint32]$payloadBytes.Length)
+        $ok=[QuicRemoteResEmbed]::UpdateResourceW($hUpd, [IntPtr]10, [IntPtr]201, 0, $payloadBytes, [uint32]$payloadBytes.Length)
         if (-not $ok) {
-            [void][TailRemoteResEmbed]::EndUpdateResourceW($hUpd, $true)
+            [void][QuicRemoteResEmbed]::EndUpdateResourceW($hUpd, $true)
             throw "UpdateResourceW failed for $setupStage (err=$([System.Runtime.InteropServices.Marshal]::GetLastWin32Error()))"
         }
-        if (-not [TailRemoteResEmbed]::EndUpdateResourceW($hUpd, $false)) {
+        if (-not [QuicRemoteResEmbed]::EndUpdateResourceW($hUpd, $false)) {
             throw "EndUpdateResourceW failed for $setupStage (err=$([System.Runtime.InteropServices.Marshal]::GetLastWin32Error()))"
         }
         Invoke-CodeSign $setupStage
@@ -283,7 +283,7 @@ with open(dst_path, "wb") as f:
         Write-Output $setupPath
     }
 
-    $binBytes = (Get-Item -LiteralPath (Join-Path $bundle 'TailRemote.exe')).Length
+    $binBytes = (Get-Item -LiteralPath (Join-Path $bundle 'QuicRemote.exe')).Length
     $webBytes = ((Get-ChildItem -LiteralPath (Join-Path $bundle 'Web') -File -Recurse | Measure-Object -Property Length -Sum).Sum)
     if ($null -eq $webBytes) { $webBytes = 0 }
     $installerBytes = if ($setupPath -and (Test-Path -LiteralPath $setupPath)) { (Get-Item -LiteralPath $setupPath).Length } else { 0 }
@@ -299,8 +299,8 @@ with open(dst_path, "wb") as f:
     Write-Host ("  Installer (setup.exe): {0} B ({1:F1} KB)" -f $installerBytes, ($installerBytes / 1000.0))
     Write-Host ("  Budget (< 500 KB):     {0}" -f $budgetStatus)
     if ($installerBytes -ge $budgetLimit) {
-        if ($env:TAILREMOTE_ALLOW_OVER_500KB -eq '1') {
-            Write-Host "::warning::Windows setup.exe is $installerBytes bytes (>= $budgetLimit B budget; allowed via TAILREMOTE_ALLOW_OVER_500KB=1)."
+        if ($env:QUICREMOTE_ALLOW_OVER_500KB -eq '1') {
+            Write-Host "::warning::Windows setup.exe is $installerBytes bytes (>= $budgetLimit B budget; allowed via QUICREMOTE_ALLOW_OVER_500KB=1)."
         } else {
             Write-Host "::error::Windows setup.exe is $installerBytes bytes (>= $budgetLimit B budget)."
             exit 1

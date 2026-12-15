@@ -118,7 +118,7 @@ static void testLatestJsonUnicodeAndEscapes() {
     const std::string utf8Json =
         "{\"version\":\"1.2.3\",\"notes\":\"\xE6\x9B\xB4\xE6\x96\xB0\xE6\x97\xA5\xE5\xBF\x97: "
         "\xF0\x9F\x9A\x80 \xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E \xED\x95\x9C\xEA\xB5\xAD\xEC\x96\xB4\\n"
-        "Line 2 \\\"quoted\\\" C:\\\\Program Files\\\\TailRemote\\/bin\\t\\b\\f\\r\","
+        "Line 2 \\\"quoted\\\" C:\\\\Program Files\\\\QuicRemote\\/bin\\t\\b\\f\\r\","
         "\"surrogate\":\"\\uD83D\\uDE80\\u4E2D\\u6587\","
         "\"urls\":[\"https://example.com/a\",\"https://example.com/b\"]}";
 
@@ -127,7 +127,7 @@ static void testLatestJsonUnicodeAndEscapes() {
     CHECK(doc["version"].str() == "1.2.3");
     CHECK(doc["surrogate"].str() == "\xF0\x9F\x9A\x80\xE4\xB8\xAD\xE6\x96\x87");
     CHECK(doc["notes"].str().find("\"quoted\"") != std::string::npos);
-    CHECK(doc["notes"].str().find("C:\\Program Files\\TailRemote/bin\t\b\f\r") != std::string::npos);
+    CHECK(doc["notes"].str().find("C:\\Program Files\\QuicRemote/bin\t\b\f\r") != std::string::npos);
 
     // Re-parse dumped UTF-8 JSON and verify exact UTF-8 equality
     auto reparsed = JsonDoc::parse(doc.dump(false));

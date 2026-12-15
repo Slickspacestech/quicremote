@@ -2,7 +2,7 @@
 param(
     [ValidateSet('x64')][string]$Architecture='x64',
     [string]$Version='2.0.0',
-    [string]$Cache=(Join-Path $env:LOCALAPPDATA 'TailRemoteBuild'),
+    [string]$Cache=(Join-Path $env:LOCALAPPDATA 'QuicRemoteBuild'),
     [switch]$Tests,
     [switch]$UnitTests,
     [switch]$HttpTests
@@ -19,9 +19,9 @@ $platform='x64'
 $buildUnitTests=if($Tests -or $UnitTests){'ON'}else{'OFF'}
 $buildHttpTests=if($HttpTests){'ON'}else{'OFF'}
 & cmake -S "$root/windows" -B $build -A $platform `
-    "-DTAILREMOTE_BUILD_TESTS=$buildUnitTests" `
-    "-DTAILREMOTE_HTTP_TESTS=$buildHttpTests" `
-    "-DTAILREMOTE_VERSION=$Version" | Out-Host
+    "-DQUICREMOTE_BUILD_TESTS=$buildUnitTests" `
+    "-DQUICREMOTE_HTTP_TESTS=$buildHttpTests" `
+    "-DQUICREMOTE_VERSION=$Version" | Out-Host
 if($LASTEXITCODE -ne 0){throw 'CMake configure failed'}
 & cmake --build $build --config Release --parallel | Out-Host
 if($LASTEXITCODE -ne 0){throw 'Windows build failed'}

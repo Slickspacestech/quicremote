@@ -10,7 +10,7 @@
 namespace tv {
 namespace {
 constexpr auto run = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-constexpr auto appUserKey = L"Software\\TailRemote";
+constexpr auto appUserKey = L"Software\\QuicRemote";
 constexpr auto configuredLoginVal = L"ConfiguredLoginItem";
 
 struct UserHive {
@@ -64,7 +64,7 @@ bool removeValue(const wchar_t* path, const wchar_t* field) {
 std::wstring loginCommand() {
     auto dir = executableDirectory();
     if (dir.empty()) return {};
-    return L"\"" + fs::join(dir, L"TailRemote.exe") + L"\" --tray";
+    return L"\"" + fs::join(dir, L"QuicRemote.exe") + L"\" --tray";
 }
 void markLoginItemConfigured() {
     auto hive = openActiveUserHive(KEY_SET_VALUE | KEY_CREATE_SUB_KEY);
@@ -74,7 +74,7 @@ void markLoginItemConfigured() {
 }
 bool launchAtLogin() {
     auto cmd = loginCommand();
-    return !cmd.empty() && _wcsicmp(read(run, L"TailRemote").c_str(), cmd.c_str()) == 0;
+    return !cmd.empty() && _wcsicmp(read(run, L"QuicRemote").c_str(), cmd.c_str()) == 0;
 }
 void ensureDefaultLaunchAtLogin() {
     auto hive = openActiveUserHive(KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_CREATE_SUB_KEY);
@@ -85,7 +85,7 @@ void ensureDefaultLaunchAtLogin() {
     }
     auto cmd = loginCommand();
     if (cmd.empty()) return;
-    if (launchAtLogin() || save(run, L"TailRemote", cmd)) {
+    if (launchAtLogin() || save(run, L"QuicRemote", cmd)) {
         DWORD one = 1;
         RegSetKeyValueW(hive.key, appUserKey, configuredLoginVal, REG_DWORD, &one, sizeof(one));
     }
@@ -124,8 +124,8 @@ bool saveSettings(JsonVal settings, std::string* err) {
                 if (err) *err = "Cannot resolve executable directory";
                 return false;
             }
-            if (!save(run, L"TailRemote", cmd, err)) return false;
-        } else if (!removeValue(run, L"TailRemote")) {
+            if (!save(run, L"QuicRemote", cmd, err)) return false;
+        } else if (!removeValue(run, L"QuicRemote")) {
             if (err) *err = "Could not disable login startup";
             return false;
         }

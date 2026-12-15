@@ -47,7 +47,7 @@ struct Snapshot {
 inline INTERNET_PORT apiPort() {
     static const INTERNET_PORT cached = []() -> INTERNET_PORT {
         wchar_t buf[16]{};
-        DWORD n = GetEnvironmentVariableW(L"TAILREMOTE_PANEL_PORT", buf, ARRAYSIZE(buf));
+        DWORD n = GetEnvironmentVariableW(L"QUICREMOTE_PANEL_PORT", buf, ARRAYSIZE(buf));
         if (n > 0 && n < ARRAYSIZE(buf)) {
             wchar_t *end = nullptr;
             unsigned long v = wcstoul(buf, &end, 10);
@@ -75,7 +75,7 @@ inline bool serviceInstalled() {
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!scm)
         return false;
-    SC_HANDLE svc = OpenServiceW(scm, L"TailRemote", SERVICE_QUERY_STATUS);
+    SC_HANDLE svc = OpenServiceW(scm, L"QuicRemote", SERVICE_QUERY_STATUS);
     bool ok = false;
     if (svc) {
         SERVICE_STATUS_PROCESS ssp{};
@@ -128,7 +128,7 @@ inline Snapshot fetch(std::optional<bool> setting) {
     Snapshot s;
     s.writeFailed = setting.has_value();
     s.remoteUnlock = serviceInstalled();
-    Internet http(WinHttpOpen(L"TailRemote", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0),
+    Internet http(WinHttpOpen(L"QuicRemote", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0),
                   WinHttpCloseHandle);
     if (!http)
         return s;
@@ -191,7 +191,7 @@ inline Snapshot fetch(std::optional<bool> setting) {
     return s;
 }
 inline bool postSettings(const std::string &payload) {
-    Internet http(WinHttpOpen(L"TailRemote", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0),
+    Internet http(WinHttpOpen(L"QuicRemote", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0),
                   WinHttpCloseHandle);
     if (!http)
         return false;
@@ -202,7 +202,7 @@ inline bool postSettings(const std::string &payload) {
     return static_cast<bool>(request(conn.get(), L"/api/settings", payload));
 }
 inline std::optional<std::wstring> createVirtualDisplay(int width = 1920, int height = 1080, bool hiDPI = false) {
-    Internet http(WinHttpOpen(L"TailRemote", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0),
+    Internet http(WinHttpOpen(L"QuicRemote", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0),
                   WinHttpCloseHandle);
     if (!http) return L"Host unavailable";
     WinHttpSetTimeouts(http.get(), 2000, 2000, 5000, 15000);
@@ -216,7 +216,7 @@ inline std::optional<std::wstring> createVirtualDisplay(int width = 1920, int he
     return std::nullopt;
 }
 inline std::optional<std::wstring> removeVirtualDisplay(const std::string &id = "virtual") {
-    Internet http(WinHttpOpen(L"TailRemote", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0),
+    Internet http(WinHttpOpen(L"QuicRemote", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0),
                   WinHttpCloseHandle);
     if (!http) return L"Host unavailable";
     WinHttpSetTimeouts(http.get(), 2000, 2000, 5000, 15000);
@@ -239,7 +239,7 @@ inline std::optional<std::wstring> removeVirtualDisplay(const std::string &id = 
     return std::nullopt;
 }
 inline std::optional<std::wstring> updateDirect(const std::string &payload) {
-    Internet http(WinHttpOpen(L"TailRemote", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0),
+    Internet http(WinHttpOpen(L"QuicRemote", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0),
                   WinHttpCloseHandle);
     if (!http)
         return L"Host unavailable";
@@ -253,7 +253,7 @@ inline std::optional<std::wstring> updateDirect(const std::string &payload) {
     return std::nullopt;
 }
 inline std::optional<tv::JsonDoc> fetchHostUpdateState() {
-    Internet http(WinHttpOpen(L"TailRemote", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0),
+    Internet http(WinHttpOpen(L"QuicRemote", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0),
                   WinHttpCloseHandle);
     if (!http) return std::nullopt;
     WinHttpSetTimeouts(http.get(), 1500, 1500, 1500, 3000);
@@ -265,7 +265,7 @@ inline std::optional<tv::JsonDoc> fetchHostUpdateState() {
 }
 inline std::optional<tv::JsonDoc> requestHostUpdateCheck(bool manual, bool &hostReachable) {
     hostReachable = false;
-    Internet http(WinHttpOpen(L"TailRemote", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0),
+    Internet http(WinHttpOpen(L"QuicRemote", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0),
                   WinHttpCloseHandle);
     if (!http) return std::nullopt;
     WinHttpSetTimeouts(http.get(), 2000, 2000, 5000, 20000);
@@ -284,7 +284,7 @@ inline std::optional<tv::JsonDoc> requestHostUpdateCheck(bool manual, bool &host
 }
 inline std::optional<tv::JsonDoc> startHostUpdateInstall(bool relaunchPanel, DWORD panelPid, bool &hostReachable) {
     hostReachable = false;
-    Internet http(WinHttpOpen(L"TailRemote", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0),
+    Internet http(WinHttpOpen(L"QuicRemote", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0),
                   WinHttpCloseHandle);
     if (!http) return std::nullopt;
     WinHttpSetTimeouts(http.get(), 2000, 2000, 5000, 20000);
@@ -309,7 +309,7 @@ struct DiscoverResult {
     bool complete = true;
 };
 inline std::optional<DiscoverResult> discover(bool progressive = false, size_t seen = 0) {
-    Internet http(WinHttpOpen(L"TailRemote", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0),
+    Internet http(WinHttpOpen(L"QuicRemote", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0),
                   WinHttpCloseHandle);
     if (!http)
         return {};
@@ -382,7 +382,7 @@ struct WakeCallResult {
 };
 inline WakeCallResult wakePeer(const std::string &peerKey) {
     WakeCallResult res;
-    Internet http(WinHttpOpen(L"TailRemote", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0),
+    Internet http(WinHttpOpen(L"QuicRemote", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0),
                   WinHttpCloseHandle);
     if (!http) {
         res.error = "Could not open HTTP session.";
@@ -391,7 +391,7 @@ inline WakeCallResult wakePeer(const std::string &peerKey) {
     WinHttpSetTimeouts(http.get(), 2000, 2000, 3000, 12000);
     Internet conn(WinHttpConnect(http.get(), L"127.0.0.1", apiPort(), 0), WinHttpCloseHandle);
     if (!conn) {
-        res.error = "Could not connect to TailRemote host.";
+        res.error = "Could not connect to QuicRemote host.";
         return res;
     }
     auto bodyDoc = tv::MutJsonDoc::object();
@@ -405,7 +405,7 @@ inline WakeCallResult wakePeer(const std::string &peerKey) {
     if (!req || !WinHttpSetOption(req.get(), WINHTTP_OPTION_REDIRECT_POLICY, &redirects, sizeof redirects) ||
         !WinHttpSendRequest(req.get(), headers, -1, body.data(), DWORD(body.size()), DWORD(body.size()), 0) ||
         !WinHttpReceiveResponse(req.get(), nullptr)) {
-        res.error = "TailRemote host did not respond.";
+        res.error = "QuicRemote host did not respond.";
         return res;
     }
     DWORD status = 0, sz = sizeof status;

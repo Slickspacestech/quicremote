@@ -29,14 +29,14 @@ function sha256File(filePath) {
 const args = parseArgs(process.argv);
 const version = String(args.version || '').replace(/^v/, '');
 const tag = args.tag || `v${version}`;
-const repo = args.repo || process.env.GITHUB_REPOSITORY || 'tailremote/tailremote';
+const repo = args.repo || process.env.GITHUB_REPOSITORY || 'quicremote/quicremote';
 const artifactsDir = args['artifacts-dir'] || 'release-artifacts';
-const r2Base = (args['r2-base'] || 'https://dl.tailremote.com/releases').replace(/\/+$/, '');
+const r2Base = (args['r2-base'] || 'https://quicremote.invalid/releases').replace(/\/+$/, '');
 const outputPath = args.output || 'latest.json';
 const notes = (typeof args.notes === 'string' && args.notes.trim()) ||
   (typeof args['notes-file'] === 'string' && existsSync(args['notes-file'])
     ? readFileSync(args['notes-file'], 'utf8').trim() : '') ||
-  `TailRemote ${version}`;
+  `QuicRemote ${version}`;
 
 if (!version) {
   console.error('Usage: generate-latest-json.mjs --version <x.y.z> --artifacts-dir <dir> [--repo <owner/repo>] [--output <path>]');
@@ -46,15 +46,15 @@ if (!version) {
 const files = existsSync(artifactsDir) ? readdirSync(artifactsDir) : [];
 
 const matchers = [
-  ['macos-arm64', (f) => f === `TailRemote-${version}-arm64.zip`],
-  ['macos-x86_64', (f) => f === `TailRemote-${version}-x86_64.zip`],
-  ['windows-x64-setup', (f) => f === `TailRemote-${version}-windows-x64-setup.exe`],
-  ['windows-x64', (f) => f === `TailRemote-${version}-windows-x64.zip`],
-  ['linux-arch-x86_64', (f) => /^tailremote-.*\.pkg\.tar\.zst$/.test(f)],
+  ['macos-arm64', (f) => f === `QuicRemote-${version}-arm64.zip`],
+  ['macos-x86_64', (f) => f === `QuicRemote-${version}-x86_64.zip`],
+  ['windows-x64-setup', (f) => f === `QuicRemote-${version}-windows-x64-setup.exe`],
+  ['windows-x64', (f) => f === `QuicRemote-${version}-windows-x64.zip`],
+  ['linux-arch-x86_64', (f) => /^quicremote-.*\.pkg\.tar\.zst$/.test(f)],
 ];
 
-const required = [`TailRemote-${version}-arm64.zip`, `TailRemote-${version}-arm64.dmg`,
-  `TailRemote-${version}-windows-x64.zip`, `TailRemote-${version}-windows-x64-setup.exe`];
+const required = [`QuicRemote-${version}-arm64.zip`, `QuicRemote-${version}-arm64.dmg`,
+  `QuicRemote-${version}-windows-x64.zip`, `QuicRemote-${version}-windows-x64-setup.exe`];
 const missing = required.filter(name => !files.includes(name));
 if (missing.length) throw new Error('Missing release artifacts: ' + missing.join(', '));
 const platforms = {};

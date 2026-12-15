@@ -1,7 +1,7 @@
 {
   "id": "/",
-  "name": "TailRemote",
-  "short_name": "TailRemote",
+  "name": "QuicRemote",
+  "short_name": "QuicRemote",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

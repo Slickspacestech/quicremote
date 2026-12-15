@@ -180,7 +180,7 @@ UINT showPopupMenu(HWND owner, int screenX, int screenY, const std::vector<Popup
     ensureD2D();
 
     static bool registered = false;
-    constexpr wchar_t kPopupClass[] = L"TailRemote.PopupMenu";
+    constexpr wchar_t kPopupClass[] = L"QuicRemote.PopupMenu";
     if (!registered) {
         WNDCLASSEXW wc{sizeof wc};
         wc.style = 0;

@@ -7,7 +7,7 @@
 
 namespace tv::updater {
 
-inline constexpr const wchar_t* kManifestUrl = L"https://updates.tailremote.com/latest.json";
+inline constexpr const wchar_t* kManifestUrl = L"https://quicremote.invalid/latest.json";
 
 struct UpdateInfo {
     std::string version;
@@ -102,7 +102,7 @@ std::string computeFileSha256(const std::wstring& filePath);
 // Checks whether a PE file has a valid Authenticode signature via WinVerifyTrust.
 bool isAuthenticodeSigned(const std::wstring& filePath);
 
-// Checks https://updates.tailremote.com/latest.json for an update.
+// Checks https://quicremote.invalid/latest.json for an update.
 CheckResult checkForUpdates(const std::string& resolvedLang, bool manual,
                             const std::string& skippedVersion,
                             const std::wstring& manifestUrlOverride = L"");
@@ -115,7 +115,7 @@ ApplyResult downloadAndApplyUpdate(const UpdateInfo& info,
                                    const std::function<void(ApplyStage)>& onStage = nullptr,
                                    const std::function<void(double)>& onProgress = nullptr);
 
-// Entry point for `TailRemote.exe --apply-update <sourceDir> <targetDir> <relaunchPanel> <panelPid>`.
+// Entry point for `QuicRemote.exe --apply-update <sourceDir> <targetDir> <relaunchPanel> <panelPid>`.
 int runApplyUpdate(const std::vector<std::wstring>& args);
 
 } // namespace tv::updater

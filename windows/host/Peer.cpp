@@ -14,7 +14,7 @@ namespace {
 struct Internet { HINTERNET value; ~Internet(){if(value) WinHttpCloseHandle(value);} };
 HINTERNET sharedSession() {
     static HINTERNET session = [] {
-        HINTERNET h = WinHttpOpen(L"TailRemote", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
+        HINTERNET h = WinHttpOpen(L"QuicRemote", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
         if (h) WinHttpSetTimeouts(h, 1500, 1500, 2000, 2000);
         return h;
     }();
@@ -95,7 +95,7 @@ std::vector<TailnetPeer> availableDesktops(
         if (!connect.value) return std::nullopt;
         const auto started = std::chrono::steady_clock::now();
         auto response = requestOnConnection(connect.value, name, L"/api/device", false);
-        if (response.isObject() && response.root().str("service") == "tailremote") {
+        if (response.isObject() && response.root().str("service") == "quicremote") {
             double elapsedMs = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - started).count();
             bool viewing = response.root().boolean("viewing", false);
@@ -103,7 +103,7 @@ std::vector<TailnetPeer> availableDesktops(
             if (elapsedMs > 100.0 && !streaming) {
                 const auto warmStarted = std::chrono::steady_clock::now();
                 auto warm = requestOnConnection(connect.value, name, L"/api/device", false);
-                if (warm.isObject() && warm.root().str("service") == "tailremote") {
+                if (warm.isObject() && warm.root().str("service") == "quicremote") {
                     elapsedMs = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - warmStarted).count();
                     viewing = warm.root().boolean("viewing", viewing);

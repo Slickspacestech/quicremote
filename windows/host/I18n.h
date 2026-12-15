@@ -69,7 +69,7 @@ enum class Key {
     UpdateCheckMenu,
     UpdateAvailableTitle,
     UpdateUpToDateTitle,
-    UpdateUpToDateBodyFmt, // "You're up to date! TailRemote {version} is the latest version."
+    UpdateUpToDateBodyFmt, // "You're up to date! QuicRemote {version} is the latest version."
     UpdateDownloading,
     UpdateVerifying,
     UpdateInstalling,
