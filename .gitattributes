@@ -1,0 +1,4 @@
+# Files QuicRemote owns outright. On an upstream sync, keep ours when both sides
+# changed them (sync-upstream.ps1 sets: git config merge.ours.driver true).
+README.md merge=ours
+SKILL.md merge=ours

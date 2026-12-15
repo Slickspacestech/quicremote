@@ -44,7 +44,8 @@ if ((git merge-base --is-ancestor $upstream $prev) -and $LASTEXITCODE -eq 0) {
 } else {
     git checkout --quiet --detach $upstream; Assert-Exit 'checkout upstream'
     try {
-        git checkout $prev -- scripts/quicremote; Assert-Exit 'restore tooling'
+        # Always main's tooling, so a fix to rebrand.py on main applies to the next sync.
+        git checkout main -- scripts/quicremote; Assert-Exit 'restore tooling'
         python scripts/quicremote/rebrand.py $root; Assert-Exit 'rebrand.py'
         git add -A; Assert-Exit 'git add'
         $tree = (git write-tree); Assert-Exit 'write-tree'
@@ -59,9 +60,11 @@ if ((git merge-base --is-ancestor $upstream $prev) -and $LASTEXITCODE -eq 0) {
 
 if (-not $NoMerge) {
     git checkout --quiet main; Assert-Exit 'checkout main'
+    git config merge.ours.driver true   # .gitattributes: README.md / SKILL.md stay ours
     git merge --no-ff upstream-rebranded -m "Merge upstream-rebranded ($($upstream.Substring(0, 10)))"
     if ($LASTEXITCODE -ne 0) {
         Write-Warning 'Merge stopped on conflicts. Resolve them, run the tests, then git commit.'
+        Write-Warning 'Files main deleted on purpose (upstream workflows, templates, FUNDING.yml): keep them deleted with git rm.'
         exit 1
     }
     python scripts/quicremote/rebrand.py --check $root

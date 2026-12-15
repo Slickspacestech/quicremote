@@ -1,0 +1,102 @@
+name: Windows
+
+# Builds the Windows host unsigned, runs the unit and HTTP contract tests, and
+# keeps the packages as workflow artifacts. Nothing is signed or published here:
+# signing uses Azure Artifact Signing on our own machines (windows/release.ps1
+# -ArtifactSign), so no signing secret ever goes near this public repository.
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'macos/**'
+      - 'linux/**'
+  pull_request:
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'macos/**'
+      - 'linux/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build + test (x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Mbed TLS
+        uses: actions/cache@v4
+        with:
+          path: tailrtc/.deps/mbedtls-min
+          key: mbedtls-win-x64-${{ hashFiles('tailrtc/scripts/build_mbedtls_min.ps1', 'tailrtc/third_party/mbedtls_tailrtc_config.h', 'tailrtc/third_party/cng_alt/**') }}
+
+      - name: Install esbuild (web minification in packaging)
+        shell: pwsh
+        run: |
+          npm install -g esbuild
+          $npmRoot = (npm root -g).Trim()
+          foreach ($cand in @(
+            (Join-Path $npmRoot 'esbuild\node_modules\@esbuild\win32-x64\esbuild.exe'),
+            (Join-Path $npmRoot '@esbuild\win32-x64\esbuild.exe')
+          )) {
+            if (Test-Path -LiteralPath $cand) { "ESBUILD_PATH=$cand" >> $env:GITHUB_ENV; break }
+          }
+
+      - name: Resolve version
+        id: meta
+        shell: pwsh
+        run: |
+          $cmake = Get-Content -LiteralPath 'windows/CMakeLists.txt' -Raw
+          if ($cmake -match 'set\(QUICREMOTE_VERSION\s+"([^"]+)"') { $v = $Matches[1] -replace '^[vV]', '' } else { $v = '0.0.0' }
+          "version=$v" >> $env:GITHUB_OUTPUT
+          "cache=$env:RUNNER_TEMP\QuicRemoteBuild" >> $env:GITHUB_OUTPUT
+
+      - name: Build
+        id: build
+        shell: pwsh
+        run: |
+          $out = (& ./windows/build.ps1 -Architecture x64 -Version "${{ steps.meta.outputs.version }}" -Cache "${{ steps.meta.outputs.cache }}" -UnitTests -HttpTests | Select-Object -Last 1)
+          if (-not (Test-Path -LiteralPath (Join-Path $out 'QuicRemote.exe'))) { throw "QuicRemote.exe not found in $out" }
+          "out_dir=$out" >> $env:GITHUB_OUTPUT
+          "build_dir=$(Split-Path -Parent $out)" >> $env:GITHUB_OUTPUT
+
+      - name: Unit tests
+        shell: pwsh
+        run: |
+          ctest --test-dir "${{ steps.build.outputs.build_dir }}" -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { throw 'unit tests failed' }
+
+      - name: HTTP contract tests
+        shell: pwsh
+        run: |
+          python tests/windows/test_http_contract.py --host "${{ steps.build.outputs.out_dir }}\quicremote-http-test.exe"
+          if ($LASTEXITCODE -ne 0) { throw 'HTTP contract tests failed' }
+
+      - name: Rebrand check
+        shell: pwsh
+        run: |
+          python scripts/quicremote/rebrand.py --check .
+          if ($LASTEXITCODE -ne 0) { throw 'files in rebrand scope still carry the upstream brand' }
+
+      - name: Package (unsigned)
+        shell: pwsh
+        run: ./windows/release.ps1 -Architecture x64 -Version "${{ steps.meta.outputs.version }}" -Cache "${{ steps.meta.outputs.cache }}" -SkipBuild
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: quicremote-windows-x64-unsigned
+          path: |
+            dist/QuicRemote-${{ steps.meta.outputs.version }}-windows-x64.zip
+            dist/QuicRemote-${{ steps.meta.outputs.version }}-windows-x64-setup.exe
+          if-no-files-found: error
