@@ -1,0 +1,68 @@
+name: QuicRemote core
+
+# qr/: the QUIC protocol, transport and spike. Release build + tests, and the same
+# tests under AddressSanitizer (the transport is mostly lifetime and threading code).
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'qr/**'
+      - '.github/workflows/qr.yml'
+  pull_request:
+    paths:
+      - 'qr/**'
+      - '.github/workflows/qr.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Release
+            config: Release
+            asan: 'OFF'
+          - name: ASan
+            config: Debug
+            asan: 'ON'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache msquic
+        uses: actions/cache@v4
+        with:
+          path: qr/.deps
+          key: msquic-${{ hashFiles('qr/scripts/fetch_msquic.ps1', 'qr/CMakeLists.txt') }}
+
+      - name: Put the ASan runtime on PATH
+        if: matrix.asan == 'ON'
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          $msvc = Get-ChildItem (Join-Path $vs 'VC\Tools\MSVC') | Sort-Object Name -Descending | Select-Object -First 1
+          Join-Path $msvc.FullName 'bin\Hostx64\x64' >> $env:GITHUB_PATH
+
+      - name: Configure
+        shell: pwsh
+        run: cmake -S qr -B build -A x64 -DQR_ASAN=${{ matrix.asan }} -DQR_TRANSPORT=ON
+
+      - name: Build
+        shell: pwsh
+        run: cmake --build build --config ${{ matrix.config }} --parallel
+
+      - name: Test
+        shell: pwsh
+        run: |
+          ctest --test-dir build -C ${{ matrix.config }} --output-on-failure --timeout 120
+          if ($LASTEXITCODE -ne 0) { throw 'qr tests failed' }

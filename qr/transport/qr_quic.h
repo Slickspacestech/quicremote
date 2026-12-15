@@ -1,0 +1,161 @@
+// QUIC transport for QuicRemote over msquic. SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// One Session per QUIC connection:
+//   - control: bidirectional stream 0, opened by the viewer, framed qr_msg messages;
+//   - video: one unidirectional stream per frame from the host, FRAME header then
+//     the bitstream until FIN (see qr_wire.h).
+// The viewer trusts the host ONLY through a pinned SHA-256 fingerprint of the
+// host's certificate; a connection where the pin was not checked is closed.
+//
+// Callbacks run on msquic worker threads. Handlers must be quick and thread-safe.
+#pragma once
+#include "qr_cert.h"
+#include "qr_wire.h"
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <msquic.h>
+
+namespace qr {
+
+class Session;
+
+struct SessionHandler {
+    virtual ~SessionHandler() = default;
+    virtual void OnConnected(Session &) {}
+    // A decoded control message. Unknown types are skipped before this is called.
+    virtual void OnControl(Session &, const qr_msg &) {}
+    // A complete video frame (its stream reached FIN). payload excludes the header.
+    virtual void OnFrame(Session &, const qr_frame_header &, const uint8_t * /*payload*/, size_t /*len*/) {}
+    // Connection is gone. transportStatus is nonzero when the transport ended it
+    // (handshake failure, pin mismatch, idle timeout); appError is the peer's or ours.
+    // A server frees the Session soon after this returns unless it is held (Session::Retain).
+    virtual void OnClosed(Session &, QUIC_STATUS /*transportStatus*/, uint64_t /*appError*/) {}
+};
+
+struct TransportSettings {
+    uint64_t idleTimeoutMs = 30000;
+    uint32_t keepAliveMs = 10000;
+    uint16_t maxFramesInFlight = 64; // peer unidirectional streams the viewer allows
+    bool bbr = false;                // congestion control: BBR instead of CUBIC
+    size_t maxFrameBytes = 16u << 20;
+};
+
+// Process-wide msquic API + registration. Call once; safe to call again.
+bool QuicInit(std::string &err);
+void QuicShutdown();
+const QUIC_API_TABLE *QuicApi();
+
+class Session {
+public:
+    // Control message on stream 0. Thread-safe.
+    bool SendControl(const qr_msg &m);
+    // One video frame on its own unidirectional stream (host side). Thread-safe.
+    bool SendFrame(const qr_frame_header &h, const uint8_t *data, size_t len);
+    // Starts a graceful shutdown; OnClosed follows. Safe from any thread or callback.
+    void Close(uint64_t appError = 0);
+
+    // Server side: a thread that uses the Session outside the handler's callbacks holds it,
+    // so it is not freed under that thread once the connection ends. Retain inside a callback,
+    // before handing the Session over; Release when that thread is done with it (never frees
+    // directly, so it is safe anywhere). Server::Stop waits for every hold to be released.
+    void Retain() { holds_++; }
+    void Release();
+
+    bool connected() const { return connected_.load(); }
+    bool closed() const { return closed_.load(); }
+    bool held() const { return holds_.load() > 0; }
+    bool isServer() const { return server_; }
+    void *user = nullptr; // for the handler
+
+    // ---- internals (public for the C callbacks) ----
+    Session(HQUIC conn, bool server, SessionHandler *h, const TransportSettings &s);
+    ~Session();
+    QUIC_STATUS OnConnectionEvent(QUIC_CONNECTION_EVENT *ev);
+    QUIC_STATUS OnStreamEvent(HQUIC stream, QUIC_STREAM_EVENT *ev);
+    bool OpenControlStream();
+    void SetPin(const uint8_t pin[32]);
+    void AttachConnection(HQUIC c) { conn_ = c; }
+    void MarkStarted() { started_ = true; }
+    class Server *owner = nullptr; // server side: told when the connection is gone
+
+    struct StreamState;
+
+private:
+    StreamState *stateFor(HQUIC stream);
+    void handleControlBytes(StreamState &st);
+    void finishFrameStream(StreamState &st);
+    bool sendOn(HQUIC stream, std::vector<uint8_t> &&bytes, bool fin);
+
+    HQUIC conn_;
+    bool server_;
+    SessionHandler *handler_;
+    TransportSettings settings_;
+    std::mutex mu_;
+    HQUIC control_ = nullptr;
+    std::vector<StreamState *> streams_;
+    std::atomic<bool> connected_{false};
+    std::atomic<bool> closed_{false};
+    std::condition_variable closedCv_;
+    std::atomic<int> holds_{0};
+    bool started_ = false; // ConnectionStart ran, so SHUTDOWN_COMPLETE will come
+    bool havePin_ = false;
+    bool pinChecked_ = false;
+    uint8_t pin_[32]{};
+    QUIC_STATUS transportStatus_ = 0;
+    uint64_t appError_ = 0;
+};
+
+// Host side: listens on a UDP port and accepts viewer sessions.
+class Server {
+public:
+    ~Server();
+    // port 0 = any free port. Use Port() afterwards.
+    bool Start(const HostCert &cert, uint16_t port, SessionHandler *handler, const TransportSettings &s, std::string &err);
+    uint16_t Port() const;
+    void Stop();
+
+    // internals
+    QUIC_STATUS OnListenerEvent(QUIC_LISTENER_EVENT *ev);
+    void WakeReaper();
+
+private:
+    void reapLoop();
+
+    HQUIC config_ = nullptr;
+    HQUIC listener_ = nullptr;
+    SessionHandler *handler_ = nullptr;
+    TransportSettings settings_;
+    std::mutex mu_;
+    std::vector<Session *> sessions_;
+    // Frees closed sessions outside msquic's callbacks, where ConnectionClose is always allowed.
+    std::thread reaper_;
+    std::condition_variable reapCv_;
+    bool reapPending_ = false;
+    bool stopping_ = false;
+};
+
+// Viewer side: one outbound connection.
+class Client {
+public:
+    ~Client();
+    // Connect to host:port (the relay's address when relayed), optionally from a
+    // fixed local UDP port (the one registered with the relay). pin = SHA-256 of
+    // the host certificate.
+    bool Connect(const std::string &host, uint16_t port, uint16_t localPort, const uint8_t pin[32], SessionHandler *handler,
+                 const TransportSettings &s, std::string &err);
+    Session *session() { return session_; }
+    void Close();
+
+private:
+    HQUIC config_ = nullptr;
+    Session *session_ = nullptr;
+};
+
+} // namespace qr

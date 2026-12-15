@@ -28,8 +28,10 @@ QuicRemote is a public AGPL-3.0 fork of [TailRemote](https://github.com/LewisOrt
 | `web/` | Browser viewer (WebRTC) | upstream, rebranded |
 | `macos/`, `linux/` | Not built, not rebranded. macOS comes back in phase 7; Linux is not planned | upstream |
 | `scripts/quicremote/` | `rebrand.py`, `sync-upstream.ps1` | ours |
-| `protocol/` (planned) | C protocol core shared by host and viewer: framing, message types, grant envelope | ours |
-| `transport/quic/` (planned) | msquic integration | ours |
+| `qr/protocol/` | C protocol core shared by host and viewer, no allocation: varints, message framing and types (`qr_wire`), relay BIND/BOUND/REJECT (`qr_relay`) | ours |
+| `qr/transport/` | msquic transport (`qr_quic`), the host certificate (`qr_cert`), relay BIND from a UDP socket (`qr_relay_bind`) | ours |
+| `qr/tools/qr_spike.cpp` | Spike: a host that sends synthetic frames, a viewer that measures them, direct or through the relay | ours |
+| `qr/tests/` | Protocol tests, a fuzz smoke test, loopback transport tests | ours |
 | `viewer/` (planned) | `QuicRemoteViewer.exe`, the native C++ Windows viewer | ours |
 
 ## Build and test (Windows)
@@ -47,6 +49,26 @@ Build notes:
 - **Flags.** Release builds use `/GR- /EHs-c-`, so there are no exceptions and no RTTI. That holds for our code too, in any target that links `host` or `media`.
 - **CRT.** The static CRT is used (`MultiThreaded`), and `ucrt.lib` is swapped in.
 - **Line endings.** The repo relies on `core.autocrlf=true` from the global git config. Don't set it to false in this clone, or every file shows as modified.
+
+### The QuicRemote core (`qr/`)
+
+```powershell
+cmake -S qr -B "$env:LOCALAPPDATA\QuicRemoteBuild\qr" -A x64     # fetches msquic into qr/.deps (pinned by SHA-256)
+cmake --build "$env:LOCALAPPDATA\QuicRemoteBuild\qr" --config Release
+ctest --test-dir "$env:LOCALAPPDATA\QuicRemoteBuild\qr" -C Release --output-on-failure
+# test_transport <session|wrong_pin|hold|stop_hold|relay_bind> runs one case
+```
+
+ASan: `-G "Visual Studio 17 2022" -DQR_ASAN=ON`, Debug, with that MSVC's `bin\Hostx64\x64` on `PATH` for the ASan runtime DLL. Here only the VS 2022 Build Tools carry the ASan libraries. CI runs both (`.github/workflows/qr.yml`).
+
+Transport facts that each cost a debugging session:
+
+- **msquic is the OpenSSL build**, not Schannel. Schannel QUIC needs Windows 11 or Server 2022, and hosts include Windows 10 and Server 2016/2019 terminal servers. Schannel also refuses a PKCS#12 credential. The OpenSSL build is one `msquic.dll` with OpenSSL linked in (Apache-2.0; ship `THIRD-PARTY-NOTICES`).
+- **The host certificate's PKCS#12 is built by hand** (`buildPkcs12` in `qr_cert.cpp`): key bag + certificate bag, no encryption, no MAC. `PFXExportCertStoreEx` silently leaves out an unnamed (never persisted) CNG key, even with `REPORT_NO_PRIVATE_KEY`, and a named key would be written to disk. OpenSSL accepts a MAC-less PKCS#12 when given no password and pairs key and certificate by `X509_check_private_key`.
+- **Never `ConnectionClose` a connection that is still shutting down.** It aborts silently and the CONNECTION_CLOSE frame may never leave, so the peer waits for its idle timeout. `~Session` waits for SHUTDOWN_COMPLETE first, falling back to a silent shutdown after 2 s.
+- **A stream started just before its connection ends can miss its own SHUTDOWN_COMPLETE.** Its open handle keeps the connection, and with it `RegistrationClose`, alive forever. `~Session` closes whatever streams are left (`closedByOwner`).
+- **Server sessions are freed by a reaper thread** once closed. A thread that uses a Session outside the callbacks must `Retain()` it inside a callback and `Release()` when done. Don't join such a thread from a callback: `StreamStart` from another thread waits on the connection's worker.
+- **Relay handoff.** Each end sends BIND from its own UDP socket, closes it, and msquic takes the same port: the host's listener, or the viewer's `QUIC_PARAM_CONN_LOCAL_ADDRESS`. The relay routes raw QUIC by source address and never sees inside it. It forgets a session after `-rd-idle` (60 s) with no traffic, so a host gives up a relayed listen well before that if no viewer arrives.
 
 ## Signing
 

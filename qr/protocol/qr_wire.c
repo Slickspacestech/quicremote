@@ -1,0 +1,337 @@
+/* QuicRemote wire protocol v0. SPDX-License-Identifier: AGPL-3.0-or-later */
+#include "qr_wire.h"
+
+#include <string.h>
+
+/* ---------------------------------------------------------------- varints */
+
+void qr_reader_init(qr_reader *r, const void *p, size_t n) {
+    r->p = (const uint8_t *)p;
+    r->n = n;
+    r->off = 0;
+}
+
+int qr_read_varint(qr_reader *r, uint64_t *out) {
+    if (r->off >= r->n) return QR_E_TRUNCATED;
+    uint8_t first = r->p[r->off];
+    size_t len = (size_t)1 << (first >> 6);
+    if (r->n - r->off < len) return QR_E_TRUNCATED;
+    uint64_t v = first & 0x3f;
+    for (size_t i = 1; i < len; i++) v = (v << 8) | r->p[r->off + i];
+    r->off += len;
+    *out = v;
+    return QR_OK;
+}
+
+static int read_bytes(qr_reader *r, size_t n, const uint8_t **out) {
+    if (r->n - r->off < n) return QR_E_TRUNCATED;
+    *out = r->p + r->off;
+    r->off += n;
+    return QR_OK;
+}
+
+void qr_writer_init(qr_writer *w, void *p, size_t cap) {
+    w->p = (uint8_t *)p;
+    w->cap = p ? cap : (size_t)-1;
+    w->len = 0;
+    w->err = QR_OK;
+}
+
+size_t qr_varint_len(uint64_t v) {
+    if (v <= 63) return 1;
+    if (v <= 16383) return 2;
+    if (v <= 1073741823) return 4;
+    if (v <= QR_VARINT_MAX) return 8;
+    return 0;
+}
+
+static void put(qr_writer *w, const void *src, size_t n) {
+    if (w->err) return;
+    if (w->cap - w->len < n) {
+        w->err = QR_E_NOSPACE;
+        return;
+    }
+    if (w->p && n) memcpy(w->p + w->len, src, n);
+    w->len += n;
+}
+
+void qr_write_varint(qr_writer *w, uint64_t v) {
+    size_t len = qr_varint_len(v);
+    if (!len) {
+        if (!w->err) w->err = QR_E_TOO_BIG;
+        return;
+    }
+    uint8_t buf[8];
+    for (size_t i = 0; i < len; i++) buf[len - 1 - i] = (uint8_t)(v >> (8 * i));
+    buf[0] |= (uint8_t)((len == 1 ? 0 : len == 2 ? 1 : len == 4 ? 2 : 3) << 6);
+    put(w, buf, len);
+}
+
+static uint64_t zigzag(int64_t v) { return ((uint64_t)v << 1) ^ (uint64_t)(v >> 63); }
+static int64_t unzigzag(uint64_t v) { return (int64_t)(v >> 1) ^ -(int64_t)(v & 1); }
+
+/* ------------------------------------------------------------------ UTF-8 */
+
+int qr_utf8_valid(const uint8_t *p, size_t n) {
+    size_t i = 0;
+    while (i < n) {
+        uint8_t c = p[i];
+        if (c < 0x80) {
+            i++;
+            continue;
+        }
+        size_t len;
+        uint32_t cp;
+        if ((c & 0xe0) == 0xc0) {
+            len = 2;
+            cp = c & 0x1f;
+        } else if ((c & 0xf0) == 0xe0) {
+            len = 3;
+            cp = c & 0x0f;
+        } else if ((c & 0xf8) == 0xf0) {
+            len = 4;
+            cp = c & 0x07;
+        } else {
+            return 0;
+        }
+        if (n - i < len) return 0;
+        for (size_t k = 1; k < len; k++) {
+            if ((p[i + k] & 0xc0) != 0x80) return 0;
+            cp = (cp << 6) | (p[i + k] & 0x3f);
+        }
+        if ((len == 2 && cp < 0x80) || (len == 3 && cp < 0x800) || (len == 4 && cp < 0x10000)) return 0; /* overlong */
+        if (cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return 0;
+        i += len;
+    }
+    return 1;
+}
+
+/* --------------------------------------------------------------- decoding */
+
+#define TRY(x)                \
+    do {                      \
+        int rc_ = (x);        \
+        if (rc_) return rc_;  \
+    } while (0)
+
+/* Inside a complete body a short read is malformed, not "need more bytes". */
+static int body_err(int rc) { return rc == QR_E_TRUNCATED ? QR_E_INVALID : rc; }
+
+static int rd_u(qr_reader *r, uint64_t *v) { return body_err(qr_read_varint(r, v)); }
+
+static int rd_u_max(qr_reader *r, uint64_t *v, uint64_t max) {
+    TRY(rd_u(r, v));
+    return *v > max ? QR_E_TOO_BIG : QR_OK;
+}
+
+static int rd_s(qr_reader *r, int64_t *v) {
+    uint64_t u;
+    TRY(rd_u(r, &u));
+    *v = unzigzag(u);
+    return QR_OK;
+}
+
+static int rd_blob(qr_reader *r, qr_bytes *b, size_t max) {
+    uint64_t len;
+    TRY(rd_u(r, &len));
+    if (len > max) return QR_E_TOO_BIG;
+    TRY(body_err(read_bytes(r, (size_t)len, &b->p)));
+    b->n = (size_t)len;
+    return QR_OK;
+}
+
+static int rd_str(qr_reader *r, qr_bytes *b) {
+    TRY(rd_blob(r, b, QR_MAX_STRING));
+    return qr_utf8_valid(b->p, b->n) ? QR_OK : QR_E_INVALID;
+}
+
+int qr_msg_peek(const uint8_t *buf, size_t n, size_t *total) {
+    qr_reader r;
+    uint64_t type, len;
+    qr_reader_init(&r, buf, n);
+    TRY(qr_read_varint(&r, &type));
+    TRY(qr_read_varint(&r, &len));
+    if (len > QR_MAX_MESSAGE || r.off + len > QR_MAX_MESSAGE) return QR_E_TOO_BIG;
+    if (n - r.off < len) return QR_E_TRUNCATED;
+    *total = r.off + (size_t)len;
+    return QR_OK;
+}
+
+static int decode_body(uint64_t type, qr_reader *r, qr_msg *m) {
+    switch (type) {
+    case QR_MSG_HELLO: {
+        qr_hello *h = &m->u.hello;
+        TRY(rd_u(r, &h->version));
+        TRY(rd_blob(r, &h->grant, QR_MAX_GRANT));
+        TRY(rd_str(r, &h->viewer_name));
+        TRY(rd_u(r, &h->caps));
+        return QR_OK;
+    }
+    case QR_MSG_WELCOME: {
+        qr_welcome *w = &m->u.welcome;
+        const uint8_t *sid;
+        uint64_t count;
+        TRY(rd_u(r, &w->version));
+        TRY(body_err(read_bytes(r, 16, &sid)));
+        memcpy(w->session_id, sid, 16);
+        TRY(rd_u(r, &w->permissions));
+        TRY(rd_u_max(r, &count, QR_MAX_DISPLAYS));
+        w->display_count = (uint32_t)count;
+        for (uint32_t i = 0; i < w->display_count; i++) {
+            qr_display *d = &w->displays[i];
+            TRY(rd_u(r, &d->id));
+            TRY(rd_s(r, &d->x));
+            TRY(rd_s(r, &d->y));
+            TRY(rd_u_max(r, &d->width, QR_MAX_DIMENSION));
+            TRY(rd_u_max(r, &d->height, QR_MAX_DIMENSION));
+            TRY(rd_u(r, &d->dpi));
+            TRY(rd_u_max(r, &d->primary, 1));
+            TRY(rd_str(r, &d->name));
+        }
+        return QR_OK;
+    }
+    case QR_MSG_ERROR:
+        TRY(rd_u(r, &m->u.error.code));
+        return rd_str(r, &m->u.error.message);
+    case QR_MSG_SUBSCRIBE: {
+        qr_subscribe *s = &m->u.subscribe;
+        TRY(rd_u(r, &s->display_id));
+        TRY(rd_u_max(r, &s->max_width, QR_MAX_DIMENSION));
+        TRY(rd_u_max(r, &s->max_height, QR_MAX_DIMENSION));
+        TRY(rd_u_max(r, &s->max_fps, 1000));
+        return rd_u(r, &s->codecs);
+    }
+    case QR_MSG_KEYFRAME_REQUEST:
+        return rd_u(r, &m->u.keyframe_request.display_id);
+    case QR_MSG_BYE:
+        return rd_u(r, &m->u.bye.reason);
+    case QR_MSG_PING:
+    case QR_MSG_PONG:
+        return rd_u(r, &m->u.ping.timestamp_us);
+    case QR_MSG_FRAME: {
+        qr_frame_header *f = &m->u.frame;
+        TRY(rd_u(r, &f->display_id));
+        TRY(rd_u(r, &f->seq));
+        TRY(rd_u(r, &f->capture_us));
+        TRY(rd_u(r, &f->codec));
+        TRY(rd_u(r, &f->flags));
+        TRY(rd_u_max(r, &f->width, QR_MAX_DIMENSION));
+        return rd_u_max(r, &f->height, QR_MAX_DIMENSION);
+    }
+    default:
+        return QR_E_UNKNOWN;
+    }
+}
+
+int qr_msg_decode(const uint8_t *buf, size_t n, qr_msg *out) {
+    size_t total;
+    TRY(qr_msg_peek(buf, n, &total));
+    if (total != n) return QR_E_INVALID;
+    qr_reader r;
+    uint64_t type, len;
+    qr_reader_init(&r, buf, n);
+    TRY(qr_read_varint(&r, &type));
+    TRY(qr_read_varint(&r, &len));
+    memset(out, 0, sizeof *out);
+    out->type = type;
+    qr_reader body;
+    qr_reader_init(&body, buf + r.off, (size_t)len);
+    return decode_body(type, &body, out); /* trailing body bytes are ignored on purpose */
+}
+
+/* --------------------------------------------------------------- encoding */
+
+static void wr_blob(qr_writer *w, qr_bytes b, size_t max) {
+    if (b.n > max) {
+        if (!w->err) w->err = QR_E_TOO_BIG;
+        return;
+    }
+    qr_write_varint(w, b.n);
+    put(w, b.p, b.n);
+}
+
+static void encode_body(qr_writer *w, const qr_msg *m) {
+    switch (m->type) {
+    case QR_MSG_HELLO:
+        qr_write_varint(w, m->u.hello.version);
+        wr_blob(w, m->u.hello.grant, QR_MAX_GRANT);
+        wr_blob(w, m->u.hello.viewer_name, QR_MAX_STRING);
+        qr_write_varint(w, m->u.hello.caps);
+        break;
+    case QR_MSG_WELCOME: {
+        const qr_welcome *wl = &m->u.welcome;
+        if (wl->display_count > QR_MAX_DISPLAYS) {
+            if (!w->err) w->err = QR_E_TOO_BIG;
+            return;
+        }
+        qr_write_varint(w, wl->version);
+        put(w, wl->session_id, 16);
+        qr_write_varint(w, wl->permissions);
+        qr_write_varint(w, wl->display_count);
+        for (uint32_t i = 0; i < wl->display_count; i++) {
+            const qr_display *d = &wl->displays[i];
+            qr_write_varint(w, d->id);
+            qr_write_varint(w, zigzag(d->x));
+            qr_write_varint(w, zigzag(d->y));
+            qr_write_varint(w, d->width);
+            qr_write_varint(w, d->height);
+            qr_write_varint(w, d->dpi);
+            qr_write_varint(w, d->primary);
+            wr_blob(w, d->name, QR_MAX_STRING);
+        }
+        break;
+    }
+    case QR_MSG_ERROR:
+        qr_write_varint(w, m->u.error.code);
+        wr_blob(w, m->u.error.message, QR_MAX_STRING);
+        break;
+    case QR_MSG_SUBSCRIBE:
+        qr_write_varint(w, m->u.subscribe.display_id);
+        qr_write_varint(w, m->u.subscribe.max_width);
+        qr_write_varint(w, m->u.subscribe.max_height);
+        qr_write_varint(w, m->u.subscribe.max_fps);
+        qr_write_varint(w, m->u.subscribe.codecs);
+        break;
+    case QR_MSG_KEYFRAME_REQUEST:
+        qr_write_varint(w, m->u.keyframe_request.display_id);
+        break;
+    case QR_MSG_BYE:
+        qr_write_varint(w, m->u.bye.reason);
+        break;
+    case QR_MSG_PING:
+    case QR_MSG_PONG:
+        qr_write_varint(w, m->u.ping.timestamp_us);
+        break;
+    case QR_MSG_FRAME:
+        qr_write_varint(w, m->u.frame.display_id);
+        qr_write_varint(w, m->u.frame.seq);
+        qr_write_varint(w, m->u.frame.capture_us);
+        qr_write_varint(w, m->u.frame.codec);
+        qr_write_varint(w, m->u.frame.flags);
+        qr_write_varint(w, m->u.frame.width);
+        qr_write_varint(w, m->u.frame.height);
+        break;
+    default:
+        if (!w->err) w->err = QR_E_UNKNOWN;
+        break;
+    }
+}
+
+int qr_msg_encode(qr_writer *w, const qr_msg *m) {
+    qr_writer count;
+    qr_writer_init(&count, NULL, 0);
+    encode_body(&count, m);
+    if (count.err) {
+        if (!w->err) w->err = count.err;
+        return w->err;
+    }
+    size_t total = qr_varint_len(m->type) + qr_varint_len(count.len) + count.len;
+    if (!qr_varint_len(m->type) || total > QR_MAX_MESSAGE) {
+        if (!w->err) w->err = QR_E_TOO_BIG;
+        return w->err;
+    }
+    qr_write_varint(w, m->type);
+    qr_write_varint(w, count.len);
+    encode_body(w, m);
+    return w->err;
+}

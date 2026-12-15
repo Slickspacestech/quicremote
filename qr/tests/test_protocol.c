@@ -1,0 +1,318 @@
+/* Unit tests for qr/protocol. SPDX-License-Identifier: AGPL-3.0-or-later */
+#include "qr_relay.h"
+#include "qr_wire.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int failures;
+#define CHECK(c)                                                         \
+    do {                                                                 \
+        if (!(c)) {                                                      \
+            fprintf(stderr, "%s:%d: CHECK(%s) failed\n", __FILE__, __LINE__, #c); \
+            failures++;                                                  \
+        }                                                                \
+    } while (0)
+
+static qr_bytes S(const char *s) {
+    qr_bytes b = {(const uint8_t *)s, strlen(s)};
+    return b;
+}
+
+static int bytes_eq(qr_bytes a, const char *s) { return a.n == strlen(s) && memcmp(a.p, s, a.n) == 0; }
+
+static size_t encode(const qr_msg *m, uint8_t *buf, size_t cap) {
+    qr_writer w;
+    qr_writer_init(&w, buf, cap);
+    int rc = qr_msg_encode(&w, m);
+    CHECK(rc == QR_OK);
+    return w.len;
+}
+
+/* Every strict prefix of a complete message must read as "need more bytes". */
+static void check_prefixes(const uint8_t *buf, size_t n) {
+    for (size_t k = 0; k < n; k++) {
+        size_t total = 0;
+        CHECK(qr_msg_peek(buf, k, &total) == QR_E_TRUNCATED);
+    }
+    size_t total = 0;
+    CHECK(qr_msg_peek(buf, n, &total) == QR_OK && total == n);
+}
+
+static void test_varint(void) {
+    static const struct {
+        uint64_t v;
+        size_t len;
+    } cases[] = {{0, 1}, {63, 1}, {64, 2}, {16383, 2}, {16384, 4}, {1073741823, 4}, {1073741824, 8}, {QR_VARINT_MAX, 8}};
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        uint8_t buf[8];
+        qr_writer w;
+        qr_writer_init(&w, buf, sizeof buf);
+        qr_write_varint(&w, cases[i].v);
+        CHECK(w.err == QR_OK && w.len == cases[i].len);
+        qr_reader r;
+        uint64_t back = 0;
+        qr_reader_init(&r, buf, w.len);
+        CHECK(qr_read_varint(&r, &back) == QR_OK && back == cases[i].v && r.off == w.len);
+        qr_reader_init(&r, buf, w.len - 1);
+        CHECK(qr_read_varint(&r, &back) == QR_E_TRUNCATED);
+    }
+    /* RFC 9000 appendix A.1 examples */
+    {
+        const uint8_t ex[] = {0xc2, 0x19, 0x7c, 0x5e, 0xff, 0x14, 0xe8, 0x8c};
+        qr_reader r;
+        uint64_t v;
+        qr_reader_init(&r, ex, sizeof ex);
+        CHECK(qr_read_varint(&r, &v) == QR_OK && v == 151288809941952652ull);
+        const uint8_t ex2[] = {0x9d, 0x7f, 0x3e, 0x7d};
+        qr_reader_init(&r, ex2, sizeof ex2);
+        CHECK(qr_read_varint(&r, &v) == QR_OK && v == 494878333);
+        const uint8_t ex3[] = {0x7b, 0xbd};
+        qr_reader_init(&r, ex3, sizeof ex3);
+        CHECK(qr_read_varint(&r, &v) == QR_OK && v == 15293);
+    }
+    uint8_t buf[8];
+    qr_writer w;
+    qr_writer_init(&w, buf, sizeof buf);
+    qr_write_varint(&w, QR_VARINT_MAX + 1);
+    CHECK(w.err == QR_E_TOO_BIG);
+    qr_writer_init(&w, buf, 1);
+    qr_write_varint(&w, 64);
+    CHECK(w.err == QR_E_NOSPACE);
+}
+
+static void test_utf8(void) {
+    CHECK(qr_utf8_valid((const uint8_t *)"plain", 5));
+    CHECK(qr_utf8_valid((const uint8_t *)"caf\xc3\xa9 \xe6\x97\xa5 \xf0\x9f\x98\x80", 14));
+    CHECK(!qr_utf8_valid((const uint8_t *)"\xc0\xaf", 2));         /* overlong */
+    CHECK(!qr_utf8_valid((const uint8_t *)"\xed\xa0\x80", 3));     /* surrogate */
+    CHECK(!qr_utf8_valid((const uint8_t *)"\xf4\x90\x80\x80", 4)); /* > U+10FFFF */
+    CHECK(!qr_utf8_valid((const uint8_t *)"\xe6\x97", 2));         /* truncated */
+    CHECK(!qr_utf8_valid((const uint8_t *)"\xff", 1));
+}
+
+static void test_hello_roundtrip(void) {
+    uint8_t buf[512];
+    qr_msg m;
+    memset(&m, 0, sizeof m);
+    m.type = QR_MSG_HELLO;
+    m.u.hello.version = QR_PROTO_VERSION;
+    m.u.hello.grant = S("grant-bytes");
+    m.u.hello.viewer_name = S("Sam (tech)");
+    m.u.hello.caps = 7;
+    size_t n = encode(&m, buf, sizeof buf);
+    check_prefixes(buf, n);
+    qr_msg d;
+    CHECK(qr_msg_decode(buf, n, &d) == QR_OK);
+    CHECK(d.type == QR_MSG_HELLO && d.u.hello.version == 0 && d.u.hello.caps == 7);
+    CHECK(bytes_eq(d.u.hello.grant, "grant-bytes") && bytes_eq(d.u.hello.viewer_name, "Sam (tech)"));
+}
+
+static void test_welcome_roundtrip(void) {
+    uint8_t buf[2048];
+    qr_msg m;
+    memset(&m, 0, sizeof m);
+    m.type = QR_MSG_WELCOME;
+    for (int i = 0; i < 16; i++) m.u.welcome.session_id[i] = (uint8_t)(0xa0 + i);
+    m.u.welcome.permissions = QR_PERM_VIEW | QR_PERM_KEYPASTE;
+    m.u.welcome.display_count = 3;
+    const char *names[3] = {"DELL U2720Q", "Built-in", "\xe6\x98\xbe\xe7\xa4\xba"};
+    for (uint32_t i = 0; i < 3; i++) {
+        qr_display *d = &m.u.welcome.displays[i];
+        d->id = 100 + i;
+        d->x = (int64_t)i * -2560;
+        d->y = i == 2 ? -1440 : 0;
+        d->width = 2560;
+        d->height = 1440;
+        d->dpi = 96 + 48 * i;
+        d->primary = i == 0;
+        d->name = S(names[i]);
+    }
+    size_t n = encode(&m, buf, sizeof buf);
+    check_prefixes(buf, n);
+    qr_msg d;
+    CHECK(qr_msg_decode(buf, n, &d) == QR_OK);
+    CHECK(d.type == QR_MSG_WELCOME && d.u.welcome.display_count == 3);
+    CHECK(memcmp(d.u.welcome.session_id, m.u.welcome.session_id, 16) == 0);
+    CHECK(d.u.welcome.permissions == (QR_PERM_VIEW | QR_PERM_KEYPASTE));
+    CHECK(d.u.welcome.displays[1].x == -2560 && d.u.welcome.displays[2].y == -1440);
+    CHECK(d.u.welcome.displays[2].dpi == 192 && d.u.welcome.displays[0].primary == 1);
+    CHECK(bytes_eq(d.u.welcome.displays[2].name, names[2]));
+}
+
+static void test_small_messages(void) {
+    uint8_t buf[256];
+    qr_msg m, d;
+    uint64_t types[] = {QR_MSG_SUBSCRIBE, QR_MSG_KEYFRAME_REQUEST, QR_MSG_BYE, QR_MSG_PING, QR_MSG_PONG, QR_MSG_FRAME, QR_MSG_ERROR};
+    for (size_t i = 0; i < sizeof types / sizeof types[0]; i++) {
+        memset(&m, 0, sizeof m);
+        m.type = types[i];
+        switch (m.type) {
+        case QR_MSG_SUBSCRIBE:
+            m.u.subscribe.display_id = 2;
+            m.u.subscribe.max_width = 1920;
+            m.u.subscribe.max_height = 1080;
+            m.u.subscribe.max_fps = 60;
+            m.u.subscribe.codecs = (1u << QR_CODEC_H264) | (1u << QR_CODEC_HEVC);
+            break;
+        case QR_MSG_KEYFRAME_REQUEST: m.u.keyframe_request.display_id = 9; break;
+        case QR_MSG_BYE: m.u.bye.reason = 3; break;
+        case QR_MSG_PING:
+        case QR_MSG_PONG: m.u.ping.timestamp_us = 1734240000123456ull; break;
+        case QR_MSG_FRAME:
+            m.u.frame.display_id = 1;
+            m.u.frame.seq = 123456;
+            m.u.frame.capture_us = 99;
+            m.u.frame.codec = QR_CODEC_HEVC;
+            m.u.frame.flags = QR_FRAME_KEY;
+            m.u.frame.width = 3840;
+            m.u.frame.height = 2160;
+            break;
+        case QR_MSG_ERROR:
+            m.u.error.code = QR_ERR_GRANT;
+            m.u.error.message = S("grant expired");
+            break;
+        }
+        size_t n = encode(&m, buf, sizeof buf);
+        check_prefixes(buf, n);
+        CHECK(qr_msg_decode(buf, n, &d) == QR_OK && d.type == m.type);
+        if (m.type == QR_MSG_SUBSCRIBE) CHECK(memcmp(&d.u.subscribe, &m.u.subscribe, sizeof m.u.subscribe) == 0);
+        if (m.type == QR_MSG_FRAME) CHECK(memcmp(&d.u.frame, &m.u.frame, sizeof m.u.frame) == 0);
+        if (m.type == QR_MSG_PING) CHECK(d.u.ping.timestamp_us == 1734240000123456ull);
+        if (m.type == QR_MSG_ERROR) CHECK(d.u.error.code == QR_ERR_GRANT && bytes_eq(d.u.error.message, "grant expired"));
+    }
+}
+
+static void test_stream_of_messages(void) {
+    /* Several messages back to back, consumed with peek + decode. */
+    uint8_t buf[512];
+    qr_writer w;
+    qr_writer_init(&w, buf, sizeof buf);
+    qr_msg m;
+    for (uint64_t i = 0; i < 5; i++) {
+        memset(&m, 0, sizeof m);
+        m.type = QR_MSG_PING;
+        m.u.ping.timestamp_us = i * 1000;
+        CHECK(qr_msg_encode(&w, &m) == QR_OK);
+    }
+    size_t off = 0, count = 0, total;
+    while (qr_msg_peek(buf + off, w.len - off, &total) == QR_OK) {
+        qr_msg d;
+        CHECK(qr_msg_decode(buf + off, total, &d) == QR_OK && d.u.ping.timestamp_us == count * 1000);
+        off += total;
+        count++;
+    }
+    CHECK(count == 5 && off == w.len);
+}
+
+static void test_forward_compat_and_errors(void) {
+    uint8_t buf[64];
+    qr_msg d;
+    size_t total;
+
+    /* Unknown type, well framed: skippable. */
+    const uint8_t unknown[] = {0x3f, 0x02, 0xaa, 0xbb};
+    CHECK(qr_msg_peek(unknown, sizeof unknown, &total) == QR_OK && total == 4);
+    CHECK(qr_msg_decode(unknown, sizeof unknown, &d) == QR_E_UNKNOWN);
+
+    /* Trailing body bytes after known fields are ignored (fields get appended). */
+    const uint8_t bye_plus[] = {QR_MSG_BYE, 0x03, 0x05, 0xff, 0xff};
+    CHECK(qr_msg_decode(bye_plus, sizeof bye_plus, &d) == QR_OK && d.u.bye.reason == 5);
+
+    /* Body shorter than its fields: malformed, not truncated. */
+    const uint8_t short_frame[] = {QR_MSG_FRAME, 0x02, 0x01, 0x02};
+    CHECK(qr_msg_decode(short_frame, sizeof short_frame, &d) == QR_E_INVALID);
+
+    /* Declared length over the limit. */
+    qr_writer w;
+    qr_writer_init(&w, buf, sizeof buf);
+    qr_write_varint(&w, QR_MSG_PING);
+    qr_write_varint(&w, QR_MAX_MESSAGE + 1);
+    CHECK(qr_msg_peek(buf, w.len, &total) == QR_E_TOO_BIG);
+
+    /* Size mismatch between peek and decode input. */
+    const uint8_t ping[] = {QR_MSG_PING, 0x01, 0x07, 0x00};
+    CHECK(qr_msg_decode(ping, sizeof ping, &d) == QR_E_INVALID);
+
+    /* Invalid UTF-8 in a string. */
+    const uint8_t bad_err[] = {QR_MSG_ERROR, 0x04, 0x01, 0x02, 0xc0, 0xaf};
+    CHECK(qr_msg_decode(bad_err, sizeof bad_err, &d) == QR_E_INVALID);
+
+    /* Too many displays. */
+    qr_writer_init(&w, buf, sizeof buf);
+    uint8_t body[32];
+    qr_writer bw;
+    qr_writer_init(&bw, body, sizeof body);
+    qr_write_varint(&bw, 0);
+    for (int i = 0; i < 16; i++) qr_write_varint(&bw, 0);
+    qr_write_varint(&bw, 1);
+    qr_write_varint(&bw, QR_MAX_DISPLAYS + 1);
+    qr_write_varint(&w, QR_MSG_WELCOME);
+    qr_write_varint(&w, bw.len);
+    memcpy(buf + w.len, body, bw.len);
+    CHECK(qr_msg_decode(buf, w.len + bw.len, &d) == QR_E_TOO_BIG);
+
+    /* Encoder refuses an oversized grant and unknown types. */
+    qr_msg m;
+    memset(&m, 0, sizeof m);
+    m.type = QR_MSG_HELLO;
+    static uint8_t big[QR_MAX_GRANT + 1];
+    m.u.hello.grant.p = big;
+    m.u.hello.grant.n = sizeof big;
+    qr_writer_init(&w, NULL, 0);
+    CHECK(qr_msg_encode(&w, &m) == QR_E_TOO_BIG);
+    m.type = 0x3e;
+    qr_writer_init(&w, NULL, 0);
+    CHECK(qr_msg_encode(&w, &m) == QR_E_UNKNOWN);
+}
+
+static void test_relay_framing(void) {
+    uint8_t token[QR_RELAY_TOKEN_LEN], nonce[8], out[QR_RELAY_BIND_LEN];
+    for (size_t i = 0; i < sizeof token; i++) token[i] = (uint8_t)i;
+    for (size_t i = 0; i < sizeof nonce; i++) nonce[i] = (uint8_t)(0xf0 + i);
+    CHECK(qr_relay_build_bind(out, nonce, token, sizeof token) == 0);
+    CHECK(out[0] == 0x00 && out[1] == 0x51 && out[2] == 0x52 && out[3] == 0x01);
+    CHECK(memcmp(out + 4, nonce, 8) == 0 && memcmp(out + 12, token, sizeof token) == 0);
+    _Static_assert(QR_RELAY_BIND_LEN == 70, "BIND is 70 bytes");
+    CHECK(qr_relay_build_bind(out, nonce, token, sizeof token - 1) == -1);
+    CHECK(qr_relay_is_control(out, sizeof out));
+
+    uint8_t bound[QR_RELAY_BOUND_LEN] = {0x00, 0x51, 0x52, 0x02};
+    memcpy(bound + 4, nonce, 8);
+    for (int i = 0; i < 16; i++) bound[12 + i] = (uint8_t)(0x10 + i);
+    bound[28] = QR_RELAY_ROLE_VIEWER;
+    bound[29] = 1;
+    qr_relay_reply r;
+    CHECK(qr_relay_parse_reply(bound, sizeof bound, &r) == 0);
+    CHECK(r.kind == QR_RELAY_BOUND && r.role == QR_RELAY_ROLE_VIEWER && r.peer_bound == 1);
+    CHECK(memcmp(r.nonce, nonce, 8) == 0 && r.session_id[15] == 0x1f);
+    CHECK(qr_relay_parse_reply(bound, sizeof bound - 1, &r) == -1);
+
+    const uint8_t reject[QR_RELAY_REJECT_LEN] = {0x00, 0x51, 0x52, 0x03, 1, 2, 3, 4, 5, 6, 7, 8, QR_RELAY_REJECT_EXPIRED};
+    CHECK(qr_relay_parse_reply(reject, sizeof reject, &r) == 0 && r.kind == QR_RELAY_REJECT && r.code == 2);
+
+    /* QUIC long and short headers are never control traffic. */
+    const uint8_t quic_long[] = {0xc3, 0x00, 0x00, 0x00, 0x01};
+    const uint8_t quic_short[] = {0x41, 0x51, 0x52, 0x02};
+    CHECK(!qr_relay_is_control(quic_long, sizeof quic_long));
+    CHECK(!qr_relay_is_control(quic_short, sizeof quic_short));
+    CHECK(qr_relay_parse_reply(quic_long, sizeof quic_long, &r) == -1);
+}
+
+int main(void) {
+    test_varint();
+    test_utf8();
+    test_hello_roundtrip();
+    test_welcome_roundtrip();
+    test_small_messages();
+    test_stream_of_messages();
+    test_forward_compat_and_errors();
+    test_relay_framing();
+    if (failures) {
+        fprintf(stderr, "%d check(s) failed\n", failures);
+        return 1;
+    }
+    printf("test_protocol: all checks passed\n");
+    return 0;
+}

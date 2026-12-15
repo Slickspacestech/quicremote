@@ -16,7 +16,12 @@ License version 3 (see [LICENSE](LICENSE)).
     work under the same license.
 
 Third-party components and their licences are listed in
-[THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+[THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md). The QUIC transport in `qr/` adds one more:
+
+- **msquic** (https://github.com/microsoft/msquic), Copyright (c) Microsoft Corporation, MIT
+  License, with **OpenSSL** (Apache License 2.0) linked into `msquic.dll`. It is fetched at build
+  time from NuGet (`Microsoft.Native.Quic.MsQuic.OpenSSL`, pinned by version and SHA-256) along with
+  its `LICENSE` and `THIRD-PARTY-NOTICES`, which go into any package that includes `msquic.dll`.
 
 "TailRemote" is the name of the upstream project. QuicRemote is not affiliated with or endorsed by
 its author.
