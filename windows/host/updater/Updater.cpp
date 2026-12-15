@@ -156,6 +156,10 @@ CheckResult checkForUpdates(const std::string& resolvedLang, bool manual,
 
     std::string body, err;
     const std::wstring url = manifestUrlOverride.empty() ? std::wstring(kManifestUrl) : manifestUrlOverride;
+    if (url.empty()) {
+        res.error = kManagedUpdatesMessage;
+        return res;
+    }
     if (!httpGetToString(url, body, err)) {
         res.error = err;
         return res;
@@ -298,6 +302,7 @@ void RemoteManager::checkIfStale(const std::string& resolvedLang, const std::str
 }
 
 void RemoteManager::checkAsync(const std::string& resolvedLang, const std::string& skippedVersion) {
+    if (!*kManifestUrl) return; // QuicRemote: managed updates, never a silent background check
     {
         std::lock_guard lock(impl_->mutex);
         if (impl_->checking ||

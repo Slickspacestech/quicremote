@@ -50,8 +50,9 @@ DriverSpec pinnedSpec() {
     return {
         "26.12.3",
         {
-            "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/26.12.3/VirtualDisplayDriver-x64.Driver.Only.zip",
-            "https://quicremote.invalid/drivers/vdd/26.12.3/VirtualDisplayDriver-x64.Driver.Only.zip"
+            // QuicRemote: the driver project's own release only (SHA-256 pinned below).
+            // Upstream's mirror is gone; phase 5 moves this to our R2.
+            "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/26.12.3/VirtualDisplayDriver-x64.Driver.Only.zip"
         },
         "9238068c6288e05445381e7bfb111d71e1a554d44f5f9293d5156d181c83c066"
     };
@@ -87,7 +88,7 @@ std::wstring findFileRecursive(const std::wstring& root, const wchar_t* filename
 DriverSpec resolveDriverSpec() {
     auto spec = pinnedSpec();
     std::string body;
-    if (httpGetString(updater::kManifestUrl, body, 3000)) {
+    if (*updater::kManifestUrl && httpGetString(updater::kManifestUrl, body, 3000)) {
         auto doc = JsonDoc::parse(body);
         const auto key = driverPlatformKey();
         if (auto d = doc["drivers"][key]; d.isObject()) {

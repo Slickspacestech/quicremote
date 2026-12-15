@@ -7,7 +7,10 @@
 
 namespace tv::updater {
 
-inline constexpr const wchar_t* kManifestUrl = L"https://quicremote.invalid/latest.json";
+// QuicRemote: no self-update. The MSP's agent installs and updates QuicRemote,
+// so there is no update server to ask. Empty = every check is skipped.
+inline constexpr const wchar_t* kManifestUrl = L"";
+inline constexpr const char* kManagedUpdatesMessage = "Updates are installed by your IT provider.";
 
 struct UpdateInfo {
     std::string version;
