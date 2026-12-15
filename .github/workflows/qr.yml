@@ -43,7 +43,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: qr/.deps
-          key: msquic-${{ hashFiles('qr/scripts/fetch_msquic.ps1', 'qr/CMakeLists.txt') }}
+          key: msquic-${{ hashFiles('qr/CMakeLists.txt') }}
 
       - name: Put the ASan runtime on PATH
         if: matrix.asan == 'ON'

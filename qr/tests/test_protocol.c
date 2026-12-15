@@ -300,6 +300,52 @@ static void test_relay_framing(void) {
     CHECK(qr_relay_parse_reply(quic_long, sizeof quic_long, &r) == -1);
 }
 
+/* The relay's shared vectors (its testdata/vectors.json, "frames"): the relay asserts the same
+ * bytes, so a format change on either side fails a test. The token is opaque to the ends. */
+static int nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
+static size_t unhex(const char *hex, uint8_t *out, size_t cap) {
+    size_t n = strlen(hex) / 2;
+    if (n > cap) return 0;
+    for (size_t i = 0; i < n; i++) {
+        int hi = nibble(hex[2 * i]), lo = nibble(hex[2 * i + 1]);
+        if (hi < 0 || lo < 0) return 0;
+        out[i] = (uint8_t)(hi << 4 | lo);
+    }
+    return n;
+}
+
+static void test_relay_vectors(void) {
+    static const char token_host[] =
+        "010100112233445566778899aabbccddeeff00000000713fb300fcab7f66dc2ceb9bf086666e8cc33b18681e35998e3b4c46825bb1daf6e175d2";
+    static const char bind_host[] =
+        "005152010102030405060708010100112233445566778899aabbccddeeff00000000713fb300fcab7f66dc2ceb9bf086666e8cc33b18681e35998e3b4c46825bb1daf6e175d2";
+    static const char bound_host_peer_bound[] = "00515202010203040506070800112233445566778899aabbccddeeff0101";
+    static const char reject_expired[] = "00515203010203040506070802";
+    const uint8_t nonce[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    uint8_t token[QR_RELAY_TOKEN_LEN], want[QR_RELAY_BIND_LEN], got[QR_RELAY_BIND_LEN], buf[64];
+
+    CHECK(unhex(token_host, token, sizeof token) == QR_RELAY_TOKEN_LEN);
+    CHECK(unhex(bind_host, want, sizeof want) == QR_RELAY_BIND_LEN);
+    CHECK(qr_relay_build_bind(got, nonce, token, sizeof token) == 0);
+    CHECK(memcmp(got, want, sizeof want) == 0);
+
+    qr_relay_reply r;
+    memset(&r, 0, sizeof r);
+    size_t n = unhex(bound_host_peer_bound, buf, sizeof buf);
+    CHECK(n == QR_RELAY_BOUND_LEN && qr_relay_parse_reply(buf, n, &r) == 0);
+    CHECK(r.kind == QR_RELAY_BOUND && r.role == QR_RELAY_ROLE_HOST && r.peer_bound == 1);
+    CHECK(memcmp(r.nonce, nonce, 8) == 0 && r.session_id[0] == 0x00 && r.session_id[15] == 0xff);
+
+    n = unhex(reject_expired, buf, sizeof buf);
+    CHECK(n == QR_RELAY_REJECT_LEN && qr_relay_parse_reply(buf, n, &r) == 0);
+    CHECK(r.kind == QR_RELAY_REJECT && r.code == QR_RELAY_REJECT_EXPIRED && memcmp(r.nonce, nonce, 8) == 0);
+}
+
 int main(void) {
     test_varint();
     test_utf8();
@@ -309,6 +355,7 @@ int main(void) {
     test_stream_of_messages();
     test_forward_compat_and_errors();
     test_relay_framing();
+    test_relay_vectors();
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;
