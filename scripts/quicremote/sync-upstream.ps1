@@ -39,7 +39,8 @@ $upstream = (git rev-parse "$Ref^{commit}"); Assert-Exit "resolve $Ref"
 $prev = (git rev-parse 'upstream-rebranded^{commit}'); Assert-Exit 'resolve upstream-rebranded'
 $startBranch = (git rev-parse --abbrev-ref HEAD)
 
-if ((git merge-base --is-ancestor $upstream $prev) -and $LASTEXITCODE -eq 0) {
+git merge-base --is-ancestor $upstream $prev
+if ($LASTEXITCODE -eq 0) {
     Write-Host "upstream-rebranded already contains $upstream."
 } else {
     git checkout --quiet --detach $upstream; Assert-Exit 'checkout upstream'
