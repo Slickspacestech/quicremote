@@ -187,6 +187,9 @@ void VideoSender::adapt(uint64_t now, void *encoderPtr) {
     const double producedBps = (double)producedBytes_ * 8 / secs;
     const double perFrameBits = producedFrames_ ? (double)producedBytes_ * 8 / (double)producedFrames_ : 0;
     producedBytes_ = producedFrames_ = 0;
+    // A quiet window makes tiny pictures, and climbing the frame rate on those cut it again a
+    // window later. Climb against the busiest picture of the last few seconds instead.
+    pictureBits_ = std::max(perFrameBits, pictureBits_ * 0.85);
     // A standing queue delays every frame, even the smallest sent into an idle moment; a
     // burst (a big frame) only delays itself and the few behind it. So: the quickest frame
     // of the last 250 ms, from SendFrame to its last byte acknowledged, against the path's
@@ -242,7 +245,7 @@ void VideoSender::adapt(uint64_t now, void *encoderPtr) {
             if (usedBps > 0) target = std::min(target, usedBps * 0.85);
             next = std::max(cfg_.minBitrate, (int)std::max(target, bitrate_ * 0.7));
             why = queueing ? "queueing" : heavyLoss ? "heavy loss" : longStall ? "stalled" : "skipped captures";
-            if (perFrameBits > 0 && producedBps > 1.25 * next) {
+            if (perFrameBits > 0 && producedBps > 1.25 * next && now >= noFpsCutUntilUs_) {
                 nextFps = kMinFps;
                 for (int step : kFpsSteps)
                     if (step <= fps_ && perFrameBits * step <= next) {
@@ -277,7 +280,7 @@ void VideoSender::adapt(uint64_t now, void *encoderPtr) {
             int up = cfg_.fps;
             for (int step : kFpsSteps)
                 if (step > fps_ && step < up) up = step;
-            if (perFrameBits * up <= 0.8 * next) nextFps = up;
+            if (pictureBits_ * up <= 0.8 * next) nextFps = up;
         }
     }
     if (cfg_.logAdapt && why && next != bitrate_)
@@ -441,6 +444,7 @@ void VideoSender::run() {
                 continue;
             }
             key = true;
+            noFpsCutUntilUs_ = NowUs() + 3000000;
             const bool software = impl.find("software") != std::string::npos;
             if (software && !softwareSinceUs && !failed.empty()) softwareSinceUs = NowUs();
             std::fprintf(stderr, "encoder %s; the screen is captured on %s\n", impl.c_str(), AdapterName(src->Device()).c_str());

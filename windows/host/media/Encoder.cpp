@@ -550,7 +550,36 @@ bool Encoder::submitSample(IMFSample* sample, int64_t pts, bool key, const Packe
         }
         pendingNeedInput_ = false;
         if (key) setU32(codecApi_.Get(), CODECAPI_AVEncVideoForceKeyFrame, 1);
-        if (!requireHr(mft_->ProcessInput(inStreamId_, sample, 0), "ProcessInput (async)", err)) return false;
+        HRESULT inHr = mft_->ProcessInput(inStreamId_, sample, 0);
+        if (inHr == MF_E_NOTACCEPTING) {
+            // It asked for input and then turned it down (seen mid-session on an Intel Quick Sync
+            // encoder). It isn't ready yet: wait up to 250 ms for it to ask again, emptying any
+            // output it has meanwhile, then try once more. Failing here reopened the encoder.
+            const ULONGLONG until = GetTickCount64() + 250;
+            bool ready = false;
+            while (!ready && GetTickCount64() < until) {
+                ComPtr<IMFMediaEvent> evt;
+                const HRESULT evHr = events_->GetEvent(MF_EVENT_FLAG_NO_WAIT, &evt);
+                if (evHr == MF_E_NO_EVENTS_AVAILABLE) {
+                    Sleep(1);
+                    continue;
+                }
+                if (!requireHr(evHr, "GetEvent (retry input)", err)) return false;
+                MediaEventType type = MEUnknown;
+                if (!requireHr(evt->GetType(&type), "GetEvent type", err)) return false;
+                if (type == METransformNeedInput) {
+                    ready = true;
+                } else if (type == METransformHaveOutput) {
+                    if (!drainOutput(callback, err)) return false;
+                } else if (type == MEError) {
+                    HRESULT errHr = E_FAIL;
+                    evt->GetStatus(&errHr);
+                    return requireHr(errHr, "Async MFT error event", err);
+                }
+            }
+            if (ready) inHr = mft_->ProcessInput(inStreamId_, sample, 0);
+        }
+        if (!requireHr(inHr, "ProcessInput (async)", err)) return false;
 
         // Wait until either output is ready or MFT asks for the next input (initial priming).
         for (;;) {

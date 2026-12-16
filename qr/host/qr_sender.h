@@ -95,6 +95,10 @@ private:
     // motion and sends that whatever it is asked for, so below it the frame rate has to give.
     int fps_ = 0;                                  // pictures a second allowed now
     uint64_t fpsChangedUs_ = 0;
+    // A just-opened encoder blocks the send pipe for a moment (picking it, the first keyframe),
+    // which reads as a link too thin for the frame rate. No frame-rate cut until this time.
+    uint64_t noFpsCutUntilUs_ = 0;
+    double pictureBits_ = 0;                       // a busy picture's size lately: the frame-rate climb's yardstick
     uint64_t producedBytes_ = 0, producedFrames_ = 0; // encoder output since the last adapt step
     double goodBps_ = 0;                           // the most a clean window delivered lately
     uint64_t goodUs_ = 0;                          // when goodBps_ was set
