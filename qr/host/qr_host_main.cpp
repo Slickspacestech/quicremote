@@ -51,6 +51,7 @@
 // Prints the certificate fingerprint (the viewer's --pin), then stats every 2 s: frames,
 // bitrate, encode and acknowledgement delay, and this process's CPU use.
 #include "qr_audio_sender.h"
+#include "qr_grant.h"
 #include "qr_privacy.h"
 #include "qr_clipboard.h"
 #include "qr_files.h"
@@ -127,6 +128,8 @@ struct Args {
     double captureMinMs = -1; // -1: half a frame interval
     std::string gpuPriority = "normal";
     std::string secret; // hex; empty = view only
+    uint64_t deviceId = 0;              // the platform's id for this PC (with --grant-key)
+    std::vector<std::string> grantKeys; // the platform's public keys (hex): sessions need its token
     std::string copyFiles;
     std::string filesTo;              // tests: save files here, and allow them with --source synthetic
     int displaysChangeAt = 0, displaysChangeTo = 0; // tests: --displays-change S:N
@@ -159,6 +162,8 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--no-encoder-warmup") a.encoderWarmup = false;
         else if (!val(v)) return false;
         else if (k == "--secret") a.secret = v;
+        else if (k == "--device-id") a.deviceId = _strtoui64(v.c_str(), nullptr, 10);
+        else if (k == "--grant-key") a.grantKeys.push_back(v);
         else if (k == "--copy-files") a.copyFiles = v;
         else if (k == "--files-to") a.filesTo = v;
         else if (k == "--displays-change") {
@@ -273,6 +278,7 @@ struct Host : SessionHandler {
     std::map<std::wstring, uint64_t> idByName; // a display's id, kept while the host runs
     uint64_t nextDisplayId = 1;
     std::vector<uint8_t> secret; // the control secret; empty = nobody gets control
+    GrantVerifier grants;        // with the platform's keys, only its tokens get in (the secret is not used)
     std::wstring downloads;      // where files from a viewer are saved (run by hand)
     bool system = false;         // the service's host: files go as the session's user
     std::mutex mu;
@@ -288,6 +294,10 @@ struct Host : SessionHandler {
         std::shared_ptr<void> user;           // the files' identity, as the service (a token)
         std::shared_ptr<AudioSender> audio;   // when perms has AUDIO
         std::shared_ptr<void> privacy;        // a hold on privacy mode while this viewer has it on
+        bool refused = false;                 // HELLO refused: nothing more is answered
+        std::chrono::steady_clock::time_point closeAt{}; // when main closes a refused session
+        uint64_t closeCode = 0;
+        std::string tech;                     // the technician's name, from the platform's token
     };
     std::vector<Entry> sessions; // each held (Retain) until main drops it
     std::atomic<int> connections{0}, closedCount{0};
@@ -448,6 +458,34 @@ struct Host : SessionHandler {
         return false;
     }
 
+    // Says why in an ERROR and has main close the session 2 s later: closing now would throw away
+    // the ERROR still on its way (a QUIC close aborts every stream). The viewer ends on the ERROR.
+    void refuse(Session &s, uint64_t code, const std::string &why, const qr_bytes &viewer) {
+        qr_msg e{};
+        e.type = QR_MSG_ERROR;
+        e.u.error.code = code;
+        e.u.error.message = {(const uint8_t *)why.data(), std::min<size_t>(why.size(), QR_MAX_STRING)};
+        s.SendControl(e);
+        std::printf("HELLO from %.*s refused: %s\n", (int)viewer.n, (const char *)viewer.p, why.c_str());
+        std::fflush(stdout);
+        std::lock_guard lock(mu);
+        for (auto &en : sessions)
+            if (en.s == &s) {
+                en.refused = true;
+                en.closeCode = code;
+                en.closeAt = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            }
+    }
+
+    // Before a HELLO the host accepted, a session gets nothing (not even the picture: with the
+    // platform's keys, seeing the screen needs a token too). Pings are answered.
+    bool accepted(Session &s) {
+        std::lock_guard lock(mu);
+        for (const auto &e : sessions)
+            if (e.s == &s) return e.perms != 0;
+        return false;
+    }
+
     static void notice(Session &s, const std::string &text) {
         qr_msg n{};
         n.type = QR_MSG_NOTICE;
@@ -478,8 +516,38 @@ struct Host : SessionHandler {
     void OnControl(Session &s, const qr_msg &m) override {
         qr_msg r;
         memset(&r, 0, sizeof r);
+        if (m.type != QR_MSG_HELLO && m.type != QR_MSG_PING && !accepted(s)) return;
         switch (m.type) {
         case QR_MSG_HELLO: {
+            {
+                std::lock_guard lock(mu);
+                bool again = false;
+                for (const auto &e : sessions)
+                    if (e.s == &s) again = e.perms || e.refused;
+                if (again) break; // a second HELLO changes nothing
+            }
+            // With the platform's keys: its token for this PC, or no session. The token says what
+            // the technician may do; the secret is not used.
+            qr_token tok{};
+            std::string tech;
+            if (grants.HasKeys()) {
+                std::string why;
+                if (!grants.Verify(m.u.hello.grant.p, m.u.hello.grant.n, QR_TOKEN_VIEWER, a.deviceId, UnixNow(), tok, why)) {
+                    refuse(s, QR_ERR_GRANT, why, m.u.hello.viewer_name);
+                    break;
+                }
+                if (tok.approval == QR_APPROVAL_ASK) {
+                    refuse(s, QR_ERR_DENIED, "this PC asks its user before a session starts, and this host can't ask yet",
+                           m.u.hello.viewer_name);
+                    break;
+                }
+                if (!(tok.permissions & QR_PERM_VIEW)) {
+                    refuse(s, QR_ERR_GRANT, "the token doesn't allow seeing the screen", m.u.hello.viewer_name);
+                    break;
+                }
+                tech.assign((const char *)tok.tech.p, tok.tech.n);
+            }
+            const bool full = grants.HasKeys() || SameSecret(secret, m.u.hello.grant);
             uint64_t perms = QR_PERM_VIEW;
             // Files go as whoever is signed in now: as the service, that's the session's user
             // (none at the sign-in screen, so no files there), else this process's own.
@@ -493,20 +561,23 @@ struct Host : SessionHandler {
                 }
             }
             // Input needs a real desktop: the synthetic source's picture isn't the PC's screen.
-            if (a.source == "desktop" && SameSecret(secret, m.u.hello.grant))
+            if (a.source == "desktop" && full)
                 perms |= QR_PERM_CONTROL | QR_PERM_KEYPASTE | QR_PERM_CLIPBOARD | (folder.empty() ? 0 : QR_PERM_FILES);
-            else if (!a.filesTo.empty() && !folder.empty() && SameSecret(secret, m.u.hello.grant))
+            else if (!a.filesTo.empty() && !folder.empty() && full)
                 perms |= QR_PERM_FILES; // a benchmark: files beside the synthetic picture
-            if (SameSecret(secret, m.u.hello.grant) && (a.source == "desktop" || a.audioTone)) perms |= QR_PERM_AUDIO;
+            if (full && (a.source == "desktop" || a.audioTone)) perms |= QR_PERM_AUDIO;
             if (perms & QR_PERM_CONTROL) perms |= QR_PERM_PRIVACY; // whoever may drive the PC may blank it
-            std::printf("HELLO from %.*s: %s\n", (int)m.u.hello.viewer_name.n, (const char *)m.u.hello.viewer_name.p,
-                        (perms & QR_PERM_CONTROL) ? "view and control" : "view only");
+            if (grants.HasKeys()) perms &= tok.permissions;    // never more than the platform allowed
+            std::printf("HELLO from %.*s%s%s: %s (permissions 0x%llx)\n", (int)m.u.hello.viewer_name.n,
+                        (const char *)m.u.hello.viewer_name.p, tech.empty() ? "" : ", technician ", tech.c_str(),
+                        (perms & QR_PERM_CONTROL) ? "view and control" : "view only", (unsigned long long)perms);
             std::fflush(stdout);
             {
                 std::lock_guard lock(mu);
                 for (auto &e : sessions) {
                     if (e.s != &s || e.perms) continue; // a second HELLO changes nothing
                     e.perms = perms;
+                    e.tech = tech;
                     Session *sp = &s;
                     if (perms & QR_PERM_CONTROL) {
                         std::map<uint64_t, RECT> rects;
@@ -805,6 +876,12 @@ struct Host : SessionHandler {
         {
             std::lock_guard lock(mu);
             old.swap(retired);
+            const auto now = std::chrono::steady_clock::now();
+            for (auto &e : sessions)
+                if (e.closeAt != std::chrono::steady_clock::time_point{} && now >= e.closeAt) {
+                    e.closeAt = {};
+                    e.s->Close(e.closeCode);
+                }
             for (size_t i = 0; i < sessions.size();) {
                 if (sessions[i].s->closed()) {
                     done.push_back(sessions[i]);
@@ -919,7 +996,7 @@ int main(int argc, char **argv) {
                              "               [--seconds N] [--bbr] [--log-adapt] [--max-bitrate 20000000]\n"
                              "               [--vbv-frames 1] [--capture-min-ms MS] [--source-fps N]\n"
                              "               [--gpu-priority normal|high|realtime] [--control | --secret HEX] [--log-input]\n"
-                             "               [--copy-files PATH;PATH]\n");
+                             "               [--copy-files PATH;PATH] [--device-id N --grant-key HEX [--grant-key HEX]]\n");
         return 2;
     }
     if (!a.log.empty()) LogTo(a.log);
@@ -977,6 +1054,19 @@ int main(int argc, char **argv) {
         std::printf("control-secret %s\n", Hex(host.secret.data(), host.secret.size()).c_str());
     }
     if (!host.secret.empty() && a.source != "desktop") std::printf("control: the synthetic source is view only\n");
+    for (const auto &k : a.grantKeys)
+        if (!host.grants.AddKeyHex(k, err)) {
+            std::fprintf(stderr, "--grant-key: %s\n", err.c_str());
+            return 2;
+        }
+    if (host.grants.HasKeys()) {
+        if (!a.deviceId) {
+            std::fprintf(stderr, "--grant-key needs --device-id (the platform's id for this PC)\n");
+            return 2;
+        }
+        std::printf("sessions need the platform's token for device %llu (%zu key(s))%s\n", (unsigned long long)a.deviceId,
+                    a.grantKeys.size(), host.secret.empty() ? "" : "; the secret is not used");
+    }
     uint16_t port = (uint16_t)a.port;
     if (!a.relay.empty()) {
         std::vector<uint8_t> token;

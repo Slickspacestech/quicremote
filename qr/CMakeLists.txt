@@ -47,7 +47,7 @@ function(qr_strict target)
 endfunction()
 
 # ---- protocol core (portable C, no allocation) ----
-add_library(qr_protocol STATIC protocol/qr_wire.c protocol/qr_relay.c protocol/qr_h264.c)
+add_library(qr_protocol STATIC protocol/qr_wire.c protocol/qr_relay.c protocol/qr_h264.c protocol/qr_token.c)
 target_include_directories(qr_protocol PUBLIC protocol)
 qr_strict(qr_protocol)
 
@@ -194,7 +194,7 @@ if(QR_TRANSPORT AND WIN32)
   qr_strict(qr_common)
 
   # ---- host: frame sources, the capture -> encode -> QUIC sender, qr_host ----
-  add_library(qr_host_core STATIC host/qr_source.cpp host/qr_sender.cpp host/qr_input.cpp host/qr_service.cpp host/qr_audio_sender.cpp host/qr_privacy.cpp)
+  add_library(qr_host_core STATIC host/qr_source.cpp host/qr_sender.cpp host/qr_input.cpp host/qr_service.cpp host/qr_audio_sender.cpp host/qr_privacy.cpp host/qr_grant.cpp)
   target_include_directories(qr_host_core PUBLIC host)
   target_link_libraries(qr_host_core PUBLIC qr_transport qr_common qr_upstream_media qr_bench d2d1 dwrite wtsapi32 advapi32)
   qr_strict(qr_host_core)
@@ -269,6 +269,12 @@ if(QR_BUILD_TESTS)
     target_link_libraries(test_audio PRIVATE opus)
     qr_strict(test_audio)
     add_test(NAME test_audio COMMAND test_audio)
+
+    add_executable(test_tokens tests/test_tokens.cpp host/qr_grant.cpp)
+    target_include_directories(test_tokens PRIVATE host tests)
+    target_link_libraries(test_tokens PRIVATE qr_protocol bcrypt)
+    qr_strict(test_tokens)
+    add_test(NAME test_tokens COMMAND test_tokens)
 
     add_executable(test_files tests/test_files.cpp)
     target_link_libraries(test_files PRIVATE qr_common)

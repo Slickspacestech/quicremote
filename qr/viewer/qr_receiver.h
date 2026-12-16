@@ -106,6 +106,10 @@ public:
     bool Finished() const { return finished_; }
     bool Connected() const { return connected_; }
     QUIC_STATUS CloseStatus() const { return closeStatus_; }
+    // QR_ERR_GRANT or QR_ERR_DENIED once the PC refused the session (its ERROR, or the close
+    // that follows it), else 0; RefusedWhy is the PC's reason when its ERROR arrived.
+    uint64_t Refused() const { return refused_; }
+    std::string RefusedWhy();
     std::string Title();  // one-line status for the window title
     std::string Report(); // the run's totals and percentiles
     // From the sink, after the picture reached the screen (not for pictures replaced before).
@@ -175,6 +179,7 @@ private:
     PictureSink *sink_;
     std::atomic<bool> stop_{false}, finished_{false}, connected_{false};
     std::atomic<QUIC_STATUS> closeStatus_{0};
+    std::atomic<uint64_t> refused_{0};
     Session *session_ = nullptr;
     std::atomic<uint64_t> features_{0};
     std::atomic<bool> displaysChanged_{false}; // DISPLAYS came; headless: reconcile in SendPing
@@ -196,7 +201,7 @@ private:
     std::map<uint64_t, uint64_t> framesBy_; // per display
     uint64_t firstUs_ = 0, lastUs_ = 0;
     int64_t firstPictureUs_ = 0;
-    std::string decoderName_, lastError_;
+    std::string decoderName_, lastError_, refusedWhy_;
     int width_ = 0, height_ = 0; // the last picture's size (any display), for the title
     std::string cursorShape_ = "default";
     std::string status_;

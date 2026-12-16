@@ -12,6 +12,7 @@
  *     re-encoding (the encoder is canonical and the two sides agree).
  */
 #include "qr_relay.h"
+#include "qr_token.h"
 #include "qr_wire.h"
 
 #include <stdio.h>
@@ -50,6 +51,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         qr_audio_packet ap2;
         if (qr_audio_packet_decode(g_out1, w.len, &ap2) != QR_OK || ap2.timestamp != ap.timestamp || ap2.packet.n != ap.packet.n)
             abort();
+    }
+    qr_token tok;
+    if (qr_token_parse(data, size, &tok) == QR_OK) {
+        if (tok.payload != data || tok.payload_len + QR_TOKEN_SIG_LEN != size || tok.tech.n > QR_TOKEN_MAX_TECH) abort();
+        (void)qr_token_check(&tok, QR_TOKEN_VIEWER, tok.device_id, tok.not_before);
     }
     qr_relay_reply r;
     (void)qr_relay_parse_reply(data, size, &r);

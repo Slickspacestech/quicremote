@@ -9,10 +9,11 @@
 //                    [--secret HEX] [--remote-cursor] [--input-test] [--no-clipboard]
 //                    [--send PATH]... [--get FOLDER] [--clip-picture]
 //                    [--device KEY] [--no-remember] [--send-at S] [--status-log] [--no-bulk-pacing]
-//                    [--sound] [--sound-to-speaker]
+//                    [--sound] [--sound-to-speaker] [--grant-file FILE]
 //
 // --secret: the host's control secret (qr_host --control prints it); without it the session
-// only watches. --remote-cursor: start with the PC's pointer drawn into the picture (the menu
+// only watches. --grant-file: the platform's token for the session instead (a host started
+// with --grant-key takes nothing else; the token says what the technician may do). --remote-cursor: start with the PC's pointer drawn into the picture (the menu
 // turns it on and off). --input-test: once the picture arrives, move the pointer to the
 // corners, click the middle, type two lines (Unicode, then as key presses) and press Ctrl+S,
 // then end; with the host's --log-input, for checking input on a test PC without a person.
@@ -101,6 +102,7 @@ void KeepFineTimers() {
 }
 struct Args {
     std::string connect, relay, token, pin, name = "QuicRemote viewer", csv, secret;
+    std::string grantFile; // the platform's session token: raw bytes or hex
     uint64_t display = 0;
     std::string layout = "one", scale = "fit";
     std::string device;             // --device KEY: what the view is remembered under
@@ -120,6 +122,33 @@ struct Args {
     std::vector<std::string> send; // --send, for the input test
     std::string get;               // --get
 };
+
+// A token as the platform hands it over: its bytes, or the same in hex (spaces and line breaks
+// ignored). Too long or empty: false.
+bool ReadGrantFile(const std::string &path, std::vector<uint8_t> &out) {
+    FILE *f = nullptr;
+    if (fopen_s(&f, path.c_str(), "rb") || !f) return false;
+    std::vector<uint8_t> raw(2 * QR_MAX_GRANT + 64);
+    const size_t n = fread(raw.data(), 1, raw.size(), f);
+    fclose(f);
+    if (n == 0 || n == raw.size()) return false;
+    raw.resize(n);
+    std::string hex;
+    bool isHex = true;
+    for (uint8_t c : raw) {
+        if (isxdigit(c)) hex += (char)c;
+        else if (!isspace(c)) {
+            isHex = false;
+            break;
+        }
+    }
+    if (isHex && !hex.empty()) {
+        if (!ParseHex(hex, out)) return false;
+    } else {
+        out = raw;
+    }
+    return !out.empty() && out.size() <= QR_MAX_GRANT;
+}
 
 bool parse(int argc, char **argv, Args &a) {
     for (int i = 1; i < argc; i++) {
@@ -148,6 +177,7 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--no-bulk-pacing") FileSender::Pacing = false;
         else if (!val(v)) return false;
         else if (k == "--secret") a.secret = v;
+        else if (k == "--grant-file") a.grantFile = v;
         else if (k == "--send") a.send.push_back(v);
         else if (k == "--get") a.get = v;
         else if (k == "--test-interval") a.testIntervalMs = atoi(v.c_str());
@@ -1201,7 +1231,7 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "usage: QuicRemoteViewer (--connect H:P | --relay H:P --token HEX) --pin HEX [--display N]\n"
                              "       [--layout one|all|windows] [--scale fit|actual]\n"
                              "       [--headless --seconds N] [--same-clock] [--stamp] [--software-decode] [--bbr] [--name TEXT]\n"
-                             "       [--csv FILE] [--secret HEX] [--remote-cursor] [--no-clipboard]\n"
+                             "       [--csv FILE] [--secret HEX | --grant-file FILE] [--remote-cursor] [--no-clipboard]\n"
                              "       [--input-test [--test-interval MS] [--send PATH]... [--get FOLDER] [--clip-picture]]\n"
                              "       [--device KEY] [--no-remember] [--send-at S] [--status-log] [--no-bulk-pacing]\n"
                              "       [--sound] [--sound-to-speaker] [--privacy] [--privacy-at S] [--privacy-off-at S] [--luma]\n");
@@ -1214,6 +1244,16 @@ int main(int argc, char **argv) {
     if (!ParseHex(a.pin, pin) || pin.size() != 32) {
         std::fprintf(stderr, "--pin must be the host's 64-hex-digit fingerprint\n");
         return 2;
+    }
+    if (!a.grantFile.empty()) {
+        if (!a.secret.empty()) {
+            std::fprintf(stderr, "--grant-file and --secret: one or the other\n");
+            return 2;
+        }
+        if (!ReadGrantFile(a.grantFile, secret)) {
+            std::fprintf(stderr, "--grant-file: cannot read a token from %s\n", a.grantFile.c_str());
+            return 2;
+        }
     }
     if (!a.secret.empty() && (!ParseHex(a.secret, secret) || secret.size() > QR_MAX_GRANT)) {
         std::fprintf(stderr, "--secret must be hex\n");
@@ -1500,6 +1540,16 @@ int main(int argc, char **argv) {
         if (hwnd) UpdateMenu();
         std::printf("%s", rx.Report().c_str());
         closeStatus = rx.CloseStatus();
+        if (const uint64_t why = rx.Refused()) {
+            // Refused by the PC: say why, and don't knock again (a reconnect would get the same).
+            std::string text = rx.RefusedWhy();
+            if (text.empty()) text = why == QR_ERR_DENIED ? "refused at the PC" : "the session token was not accepted";
+            std::fprintf(stderr, "the PC refused the session: %s\n", text.c_str());
+            if (hwnd) MessageBoxW(hwnd, widen("The PC refused the session:\n\n" + text).c_str(), L"QuicRemote", MB_OK | MB_ICONWARNING);
+            quit = true;
+            rc = 5;
+            break;
+        }
         if (connected) {
             everConnected = true;
             lostAt = std::chrono::steady_clock::now();

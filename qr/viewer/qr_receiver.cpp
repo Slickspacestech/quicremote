@@ -526,6 +526,12 @@ void Receiver::OnControl(Session &s, const qr_msg &m) {
     case QR_MSG_ERROR: {
         std::lock_guard lock(smu_);
         lastError_.assign((const char *)m.u.error.message.p, m.u.error.message.n);
+        // Refused (no token, a bad one, Ask first said no): the session is over, the PC closes it.
+        if (m.u.error.code == QR_ERR_GRANT || m.u.error.code == QR_ERR_DENIED) {
+            refusedWhy_ = lastError_;
+            refused_ = m.u.error.code;
+            finished_ = true;
+        }
         break;
     }
     case QR_MSG_BYE:
@@ -627,8 +633,14 @@ void Receiver::OnDatagram(Session &, const uint8_t *data, size_t len) {
     if (player_) player_->Push(a.timestamp, a.packet.p, a.packet.n);
 }
 
-void Receiver::OnClosed(Session &, QUIC_STATUS st, uint64_t) {
+std::string Receiver::RefusedWhy() {
+    std::lock_guard lock(smu_);
+    return refusedWhy_;
+}
+
+void Receiver::OnClosed(Session &, QUIC_STATUS st, uint64_t appError) {
     closeStatus_ = st;
+    if (!refused_ && (appError == QR_ERR_GRANT || appError == QR_ERR_DENIED)) refused_ = appError;
     connected_ = false;
     finished_ = true;
 }

@@ -103,7 +103,7 @@ GDI pictures on the GPU encoder (build 13): upstream **drops its D3D device** wh
 
 Sound (build 12, `qr_audio_sender.cpp`, `qr_audio_player.cpp`, `common/qr_audio_jitter.h`):
 
-- **Off until the viewer asks** (AUDIO on), per session; the host captures nothing before that. Needs `QR_PERM_AUDIO` (the secret, for now) and `QR_FEATURE_AUDIO`.
+- **Off until the viewer asks** (AUDIO on), per session; the host captures nothing before that. Needs `QR_PERM_AUDIO` (the secret, or a platform token that allows it) and `QR_FEATURE_AUDIO`.
 - **Capture is upstream's `rtc/Loopback.cpp`** (WASAPI loopback of the default speaker + upstream's own CELT-only Opus encoder `shared/TailOpus.c`, 128 kbit/s CBR, 20 ms). It works as SYSTEM, and catches session 0's playback too (the speaker mix is shared). **Loopback delivers nothing while nothing plays**, and upstream then re-syncs its timestamp forward, so the viewer's jitter buffer treats a run-dry followed by a jump as a pause, not network jitter (else every quiet moment would raise the buffer).
 - **One Opus packet per QUIC datagram** (`qr_audio_packet`, never retransmitted). `Session::PendingDatagrams` counts only datagrams **waiting to leave**: counting in-flight ones too dropped all audio on any path over ~200 ms RTT. A side's permission to send datagrams can arrive just after CONNECTED.
 - **The viewer decodes with libopus** (BSD-3, fetched into `qr/.deps` by SHA-256; xiph's server fails CMake's TLS check on this machine, so it falls back to GitHub and to no TLS verification, the pin vouching for the bytes). `qr_playtest --level 0` plays digital silence, which is enough for loopback to deliver packets, for testing capture with nobody at the PC.
@@ -116,6 +116,12 @@ Privacy mode (build 14, `qr/host/qr_privacy.cpp`): PRIVACY / PRIVACY_STATE, `QR_
 - **Layered + `WS_EX_TRANSPARENT` + `HTTRANSPARENT`**, so the technician's injected clicks reach the windows under it, and **alpha 254, not 255**: Chromium apps count a fully opaque window over them as occlusion and stop drawing.
 - **Local input: low-level hooks on the privacy thread drop everything except our own injected input**, recognised by `kInjectedTag` in `dwExtraInfo` (set in `InputInjector::sendInputs`; every injection must go through it). The thread does nothing but its message loop: a hook that misses `LowLevelHooksTimeout` is dropped by Windows. Ctrl+Alt+Del can't be blocked; the secure desktop and shell bands above top-most (Start, notifications) still show on the PC.
 - **Test it with nobody watching:** the headless viewer's `--luma` (brightness of the decoded picture about once a second) with `--privacy-at S --privacy-off-at S`, and something redrawing on the host's screen (`qr_stampwin`); an idle screen sends almost no new pictures and proves nothing.
+
+Platform tokens (build 16, `qr/protocol/qr_token.c`, `qr/host/qr_grant.cpp`, [docs/quicremote/tokens.md](docs/quicremote/tokens.md)): `qr_host --device-id N --grant-key HEX` takes only a token the platform signed (ECDSA P-256, verified with CNG) for that device, and the token's `permissions` mask what the host grants. The secret is not used then.
+
+- **Refuse with an ERROR, close 2 s later** (`Host::refuse`, closed in `reap`): a QUIC close aborts every stream, so closing at once would drop the ERROR that says why. The viewer ends on the ERROR (`Receiver::Refused`), shows the reason and never reconnects.
+- **Nothing before an accepted HELLO** (`Host::accepted`, checked at the top of `OnControl`; pings excepted). SUBSCRIBE never checked permissions, which was fine while view-only was free; with a key, seeing the screen needs a token too.
+- **Signatures are `r || s`**, what `BCryptVerifySignature` takes; Erlang's `:crypto.sign` gives DER, converted with `:public_key.der_decode(:"ECDSA-Sig-Value", ...)`. `qr/tests/mint_token.exs` mints tokens with a **public test key**: for tests only.
 
 Service facts from build 8 (`qr/host/qr_service.cpp`):
 
