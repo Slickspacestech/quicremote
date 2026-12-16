@@ -8,6 +8,7 @@
 //           [--max-bitrate 20000000] [--vbv-frames 1] [--capture-min-ms MS] [--source-fps N]
 //           [--once] [--seconds N] [--bbr] [--log-adapt] [--gpu-priority normal|high|realtime]
 //           [--control | --secret HEX] [--log-input] [--copy-files PATH;PATH] [--log PATH]
+//           [--files-to DIR] [--no-bulk-pacing]
 //   qr_host --install-service ARGS | --uninstall-service      (see qr_service.h)
 //
 // --control: let a viewer drive the mouse and keyboard, paste keystrokes, share the clipboard
@@ -17,7 +18,10 @@
 // --log-input prints each input event, clipboard change and file. Files from the viewer go to
 // the signed-in user's Downloads folder (as the service: read and written as that user, and
 // refused at the sign-in screen, where nobody is). --log appends everything printed to PATH. --copy-files puts those files on this PC's clipboard
-// as File Explorer's Copy does, for testing the viewer's "get the copied files".
+// as File Explorer's Copy does, for testing the viewer's "get the copied files". --files-to saves
+// a viewer's files in DIR instead, and allows files with the synthetic source too (benchmarks of
+// file transfers beside video). --no-bulk-pacing sends files with the old fixed 16 MB window
+// instead of pacing them by the round trip (A/B tests; see qr_bulk_pacer.h).
 //
 // --gpu-priority: the GPU scheduling class of this process (D3DKMTSetProcessSchedulingPriorityClass)
 // and the capture device's GPU thread priority, so a game or a browser scrolling at 165 Hz does
@@ -112,6 +116,7 @@ struct Args {
     std::string gpuPriority = "normal";
     std::string secret; // hex; empty = view only
     std::string copyFiles;
+    std::string filesTo;              // tests: save files here, and allow them with --source synthetic
     std::string log;                  // append stdout and stderr here
     std::string stopEvent, sasEvent;  // from the service: when to exit; how to ask for Ctrl+Alt+Del
     uintptr_t certHandle = 0;         // from the service: the pipe with the certificate
@@ -134,9 +139,11 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--log-adapt") a.logAdapt = true;
         else if (k == "--control") a.control = true;
         else if (k == "--log-input") a.logInput = true;
+        else if (k == "--no-bulk-pacing") FileSender::Pacing = false;
         else if (!val(v)) return false;
         else if (k == "--secret") a.secret = v;
         else if (k == "--copy-files") a.copyFiles = v;
+        else if (k == "--files-to") a.filesTo = v;
         else if (k == "--log") a.log = v;
         else if (k == "--stop-event") a.stopEvent = v;
         else if (k == "--sas-event") a.sasEvent = v;
@@ -341,6 +348,8 @@ struct Host : SessionHandler {
             // Input needs a real desktop: the synthetic source's picture isn't the PC's screen.
             if (a.source == "desktop" && SameSecret(secret, m.u.hello.grant))
                 perms |= QR_PERM_CONTROL | QR_PERM_KEYPASTE | QR_PERM_CLIPBOARD | (folder.empty() ? 0 : QR_PERM_FILES);
+            else if (!a.filesTo.empty() && !folder.empty() && SameSecret(secret, m.u.hello.grant))
+                perms |= QR_PERM_FILES; // a benchmark: files beside the synthetic picture
             std::printf("HELLO from %.*s: %s\n", (int)m.u.hello.viewer_name.n, (const char *)m.u.hello.viewer_name.p,
                         (perms & QR_PERM_CONTROL) ? "view and control" : "view only");
             std::fflush(stdout);
@@ -690,7 +699,14 @@ int main(int argc, char **argv) {
     Host host;
     host.a = a;
     host.system = RunningAsSystem();
-    if (!host.system) host.downloads = DownloadsFolder();
+    if (!host.system) {
+        host.downloads = DownloadsFolder();
+        if (!a.filesTo.empty()) {
+            const int n = MultiByteToWideChar(CP_UTF8, 0, a.filesTo.c_str(), -1, nullptr, 0);
+            host.downloads.assign(n > 0 ? (size_t)n - 1 : 0, L'\0');
+            if (n > 1) MultiByteToWideChar(CP_UTF8, 0, a.filesTo.c_str(), -1, host.downloads.data(), n);
+        }
+    }
     if (!a.sasEvent.empty()) SetSasEvent(std::wstring(a.sasEvent.begin(), a.sasEvent.end()));
     HANDLE stopEvent = nullptr;
     if (!a.stopEvent.empty()) {

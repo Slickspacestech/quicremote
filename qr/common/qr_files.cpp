@@ -345,10 +345,33 @@ bool FileSender::sendOne(Item &it) {
     }
     std::vector<uint8_t> buf(kPiece);
     uint64_t off = 0;
+    const uint64_t startUs = NowUs();
+    const int cutsBefore = pacer_.Cuts();
+    size_t lowest = pacer_.Window(), highest = lowest;
+    uint64_t statsUs = 0;
     while (off < it.size) {
-        while (s_.PendingBulkBytes() + kPiece > kWindow) {
+        size_t piece = kPiece;
+        for (;;) {
             if (cancelled()) break;
-            Sleep(2);
+            const size_t inFlight = s_.PendingBulkBytes();
+            if (!Pacing) {
+                if (inFlight + kPiece <= kWindow) break;
+            } else {
+                // msquic's statistics cost a trip to its worker thread: every 2 ms is enough.
+                const uint64_t now = NowUs();
+                LinkStats ls;
+                if (now - statsUs >= 2000 && s_.Stats(ls)) {
+                    pacer_.Update(now, ls.rttUs, ls.minRttUs, inFlight);
+                    statsUs = now;
+                } else {
+                    pacer_.Saw(inFlight);
+                }
+                lowest = std::min(lowest, pacer_.Window());
+                highest = std::max(highest, pacer_.Window());
+                piece = pacer_.Piece();
+                if (pacer_.MaySend(inFlight, piece)) break;
+            }
+            Sleep(1);
         }
         if (cancelled()) {
             CloseHandle(f);
@@ -359,7 +382,7 @@ bool FileSender::sendOne(Item &it) {
             }
             return fail("cancelled", ours);
         }
-        const DWORD want = (DWORD)std::min<uint64_t>(kPiece, it.size - off);
+        const DWORD want = (DWORD)std::min<uint64_t>(piece, it.size - off);
         DWORD got = 0;
         if (!ReadFile(f, buf.data(), want, &got, nullptr) || got != want) {
             CloseHandle(f);
@@ -375,6 +398,15 @@ bool FileSender::sendOne(Item &it) {
         curDone_ = off;
     }
     CloseHandle(f);
+    if (it.size >= kPiece) { // how the pacing went, for the logs
+        const double secs = (double)(NowUs() - startUs) / 1e6;
+        std::fprintf(stderr, "file sent: %.1f MB in %.1f s (%.1f Mbit/s), %s\n", (double)it.size / 1e6, secs,
+                     secs > 0 ? (double)it.size * 8 / secs / 1e6 : 0.0,
+                     Pacing ? ("paced, window " + std::to_string(lowest >> 10) + "-" + std::to_string(highest >> 10) + " KB, " +
+                               std::to_string(pacer_.Cuts() - cutsBefore) + " cuts")
+                                  .c_str()
+                            : "not paced");
+    }
     std::lock_guard lock(mu_);
     batchSent_++;
     current_.clear();

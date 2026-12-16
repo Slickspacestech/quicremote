@@ -276,6 +276,35 @@ What the runs showed:
     target, and the next frame applies it once the encoder asks for input. Intel's async
     encoder reads the settings on its own thread, so it could see a mean above the maximum.
 
+## Files beside video (build 10)
+
+File data used to go out with a fixed 16 MB unacknowledged window. msquic sends video first, but
+once file data is in the network it sits in the same bottleneck queue, and CUBIC fills it. In
+build 7, between the two test PCs, a 7.3 MB send raised the video's ack p95 to ~150 ms. Build 10
+paces file data by the round trip (`qr/common/qr_bulk_pacer.h`). It grows a window of its own
+while the smoothed RTT is within max(5 ms, min RTT / 8) of the minimum, and cuts it past twice
+that. Files give way before the video's own rate control reacts at max(15 ms, min RTT / 2).
+
+Loopback bench: synthetic host, headless viewer, `qr_impair --delay 10 --rate 20000 --queue 100`
+(20 Mbit/s each way, 100 ms drop-tail queue). The viewer sends a 30 MB file 8 s in
+(`--send PATH --send-at 8 --status-log`; host `--files-to DIR`). Both sides take
+`--no-bulk-pacing` for the old behaviour. Two runs each:
+
+| | Host cuts for "queueing" | Worst video second during the send | File |
+|---|---|---|---|
+| Not paced | 15, 16 | 10 fps 0.2 Mbit/s; 30 fps 0.3 Mbit/s | done in < 11 s* |
+| Paced | 1, 2 | 56 fps 13.4 Mbit/s; 58 fps 14.8 Mbit/s | 8.3 Mbit/s; 3.9 Mbit/s |
+
+\* "Sent" means handed to msquic, and up to 16 MB was still in flight then.
+
+- **Not paced:** the file goes the other way from the video, but the video's acknowledgements
+  queue behind it on the viewer's uplink. The host read ~70 ms of queue and cut the video to
+  1.75 Mbit/s and 20 fps for about 20 s.
+- **Paced:** the video was untouched. Files get what the video leaves. Here the video sat at its
+  20 Mbit/s cap and filled the downlink, and the file's round trip sees that queue too, which
+  can't tell the direction apart. So the file got 4–8 Mbit/s of the idle 20 Mbit/s uplink. An
+  office desktop's video is usually a few Mbit/s, which leaves files far more.
+
 ## Open items
 
 - **Thin links.** The frame rate now steps down (item 11). Dropping to 720p is still open, and

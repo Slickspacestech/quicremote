@@ -1,4 +1,5 @@
 // File transfer over a loopback QUIC session, real files on disk. SPDX-License-Identifier: AGPL-3.0-or-later
+#include "qr_bulk_pacer.h"
 #include "qr_files.h"
 
 #include <chrono>
@@ -264,8 +265,62 @@ static void test_act_as(const qr::HostCert &cert, const fs::path &root) {
     CloseHandle(self);
 }
 
+// BulkPacer, step by step: a clean path grows the window only while it is filled, a queue past
+// twice the target cuts it (once per round trip, never below the floor), between the two it holds.
+static void test_pacer() {
+    using qr::BulkPacer;
+    BulkPacer p;
+    uint64_t t = 1000000;
+    p.Update(t, 0, 0, 0); // no RTT sample yet
+    CHECK(p.Window() == BulkPacer::kStart);
+    CHECK(p.Piece() == BulkPacer::kStart / 4);
+    // Clean 20 ms path, nothing being sent: no growth.
+    for (int i = 0; i < 10; i++) p.Update(t += 20000, 20000, 20000, 0);
+    CHECK(p.Window() == BulkPacer::kStart);
+    // Filled: +25% a round trip, but not more often than once a round trip.
+    p.Update(t += 20000, 20000, 20000, BulkPacer::kStart);
+    CHECK(p.Window() == BulkPacer::kStart + BulkPacer::kStart / 4);
+    p.Update(t += 1000, 20000, 20000, p.Window());
+    CHECK(p.Window() == BulkPacer::kStart + BulkPacer::kStart / 4);
+    // Saw() between updates counts as filling it.
+    p.Saw(p.Window());
+    const size_t before = p.Window();
+    p.Update(t += 20000, 20000, 20000, 0);
+    CHECK(p.Window() == before + before / 4);
+    for (int i = 0; i < 100; i++) p.Update(t += 20000, 20000, 20000, p.Window());
+    CHECK(p.Window() == BulkPacer::kMax);
+    CHECK(p.Piece() == BulkPacer::kMaxPiece);
+    // Target at 20 ms min RTT: 5 ms. A 7 ms queue holds the window.
+    CHECK(BulkPacer::TargetUs(20000) == 5000);
+    CHECK(BulkPacer::TargetUs(80000) == 10000);
+    p.Update(t += 20000, 27000, 20000, p.Window());
+    CHECK(p.Window() == BulkPacer::kMax);
+    // A 30 ms queue: cut to 70%, and not again until a smoothed RTT (50 ms) has passed.
+    p.Update(t += 20000, 50000, 20000, p.Window());
+    CHECK(p.Window() == BulkPacer::kMax * 7 / 10);
+    CHECK(p.Cuts() == 1);
+    p.Update(t += 20000, 50000, 20000, p.Window());
+    CHECK(p.Cuts() == 1);
+    p.Update(t += 40000, 50000, 20000, p.Window());
+    CHECK(p.Cuts() == 2);
+    CHECK(p.QueueUs() == 30000);
+    // A queue that stays: down to the floor, never below.
+    for (int i = 0; i < 200; i++) p.Update(t += 60000, 50000, 20000, p.Window());
+    CHECK(p.Window() == BulkPacer::kMin);
+    CHECK(p.Lowest() == BulkPacer::kMin && p.Highest() == BulkPacer::kMax);
+    CHECK(p.Piece() == BulkPacer::kMinPiece);
+    // At the floor a piece goes only when nothing is in flight.
+    CHECK(p.MaySend(0, p.Piece()));
+    CHECK(!p.MaySend(1, p.Piece()));
+    // An RTT below the minimum reads as no queue.
+    p.Update(t += 60000, 15000, 20000, p.Window());
+    CHECK(p.QueueUs() == 0);
+    CHECK(p.Window() == BulkPacer::kMin + BulkPacer::kMin / 4);
+}
+
 int main() {
     test_names();
+    test_pacer();
     std::string err;
     if (!qr::QuicInit(err)) {
         std::fprintf(stderr, "QuicInit: %s\n", err.c_str());

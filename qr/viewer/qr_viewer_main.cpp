@@ -8,7 +8,7 @@
 //                    [--software-decode] [--bbr] [--name TEXT] [--csv FILE]
 //                    [--secret HEX] [--remote-cursor] [--input-test] [--no-clipboard]
 //                    [--send PATH]... [--get FOLDER] [--clip-picture]
-//                    [--device KEY] [--no-remember]
+//                    [--device KEY] [--no-remember] [--send-at S] [--status-log] [--no-bulk-pacing]
 //
 // --secret: the host's control secret (qr_host --control prints it); without it the session
 // only watches. --remote-cursor: start with the PC's pointer drawn into the picture (the menu
@@ -18,7 +18,10 @@
 // --test-interval MS: the typing speed it uses (default 20). --send PATH (repeatable) and
 // --get FOLDER add file transfers to the input test: send those files and folders to the PC,
 // then take the files copied on the PC into FOLDER. --clip-picture copies a test picture on this
-// PC during the test, so the PC receives a picture.
+// PC during the test, so the PC receives a picture. --send-at S sends the --send paths S seconds
+// after connecting, without the input test (file transfers beside video, headless too).
+// --status-log prints the title's figures (fps, Mbit/s, delay) once a second and the file
+// progress. --no-bulk-pacing sends files with the old fixed window (A/B, qr_bulk_pacer.h).
 //
 // Files: drop files or folders on the window, or Actions > Send files to the PC; they land in
 // the PC user's Downloads. Actions > Get the files copied on the PC brings back what was copied
@@ -94,6 +97,8 @@ struct Args {
     bool remoteCursor = false, inputTest = false, noClipboard = false, clipPicture = false;
     int testIntervalMs = 20;
     int sasAt = 0;                 // --sas-at S: send Ctrl+Alt+Del S seconds after connecting (tests)
+    int sendAt = 0;                // --send-at S: send the --send paths S seconds after connecting
+    bool statusLog = false;
     // --show-at "S:ID+ID,S:ID": S seconds after connecting, show those displays (tests).
     std::vector<std::pair<int, std::vector<uint64_t>>> showAt;
     std::vector<std::string> send; // --send, for the input test
@@ -119,12 +124,15 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--no-clipboard") a.noClipboard = true;
         else if (k == "--clip-picture") a.clipPicture = true;
         else if (k == "--no-remember") a.remember = false;
+        else if (k == "--status-log") a.statusLog = true;
+        else if (k == "--no-bulk-pacing") FileSender::Pacing = false;
         else if (!val(v)) return false;
         else if (k == "--secret") a.secret = v;
         else if (k == "--send") a.send.push_back(v);
         else if (k == "--get") a.get = v;
         else if (k == "--test-interval") a.testIntervalMs = atoi(v.c_str());
         else if (k == "--sas-at") a.sasAt = atoi(v.c_str());
+        else if (k == "--send-at") a.sendAt = atoi(v.c_str());
         else if (k == "--show-at") {
             size_t i0 = 0;
             while (i0 < v.size()) {
@@ -1138,7 +1146,7 @@ int main(int argc, char **argv) {
                              "       [--headless --seconds N] [--same-clock] [--stamp] [--software-decode] [--bbr] [--name TEXT]\n"
                              "       [--csv FILE] [--secret HEX] [--remote-cursor] [--no-clipboard]\n"
                              "       [--input-test [--test-interval MS] [--send PATH]... [--get FOLDER] [--clip-picture]]\n"
-                             "       [--device KEY] [--no-remember]\n");
+                             "       [--device KEY] [--no-remember] [--send-at S] [--status-log] [--no-bulk-pacing]\n");
         return 2;
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -1317,7 +1325,8 @@ int main(int argc, char **argv) {
 
         auto lastPing = std::chrono::steady_clock::now();
         std::string lastTitle;
-        bool connected = false, sasSent = false;
+        bool connected = false, sasSent = false, filesSent = false;
+        std::string lastStatusLine;
         size_t showStep = 0;
         auto connectedAt = std::chrono::steady_clock::time_point{};
         for (;;) {
@@ -1342,6 +1351,15 @@ int main(int argc, char **argv) {
                 m.type = QR_MSG_SAS;
                 rx.Send(m);
                 std::printf("sent Ctrl+Alt+Del\n");
+            }
+            if (a.sendAt && !filesSent && connected && rx.CanTransferFiles() &&
+                std::chrono::steady_clock::now() - connectedAt >= std::chrono::seconds(a.sendAt)) {
+                filesSent = true;
+                std::vector<std::wstring> paths;
+                for (const auto &p : a.send) paths.push_back(widen(p));
+                rx.SendFiles(std::move(paths));
+                std::printf("sending %zu path(s)\n", a.send.size());
+                std::fflush(stdout);
             }
             if (showStep < a.showAt.size() && connected && rx.Permissions() &&
                 std::chrono::steady_clock::now() - connectedAt >= std::chrono::seconds(a.showAt[showStep].first)) {
@@ -1372,6 +1390,14 @@ int main(int argc, char **argv) {
             if (now - lastPing >= std::chrono::milliseconds(250)) {
                 rx.SendPing();
                 lastPing = now;
+                if (a.statusLog && rx.Connected()) {
+                    const std::string line = rx.Title() + (rx.Status().empty() ? "" : "  |  " + rx.Status());
+                    if (line != lastStatusLine) {
+                        lastStatusLine = line;
+                        std::printf("%5.1f s  %s\n", std::chrono::duration<double>(now - start).count(), line.c_str());
+                        std::fflush(stdout);
+                    }
+                }
                 if (hwnd) {
                     std::string t = rx.Title(), status = rx.Status();
                     if (!status.empty()) t = status + "  |  " + t;

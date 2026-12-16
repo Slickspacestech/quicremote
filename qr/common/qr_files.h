@@ -15,6 +15,7 @@
 // that user could, never SYSTEM's whole disk, and a junction the user plants in Downloads can't
 // turn a save into a write anywhere as SYSTEM. Null = this process's own identity.
 #pragma once
+#include "qr_bulk_pacer.h"
 #include "qr_quic.h"
 
 #include <windows.h>
@@ -41,7 +42,9 @@ inline bool OwnTransferId(uint64_t id, bool viewerSide) { return (id & 1) == (vi
 class FileSender {
 public:
     static constexpr size_t kPiece = 1u << 20;
-    static constexpr size_t kWindow = 16u << 20;
+    static constexpr size_t kWindow = 16u << 20; // unacknowledged bytes when not paced
+    // Pace file data by the round trip (BulkPacer). Off = the old fixed 16 MB window (A/B tests).
+    static inline std::atomic<bool> Pacing{true};
     static constexpr size_t kMaxFiles = 10000; // in one request
 
     // The session must outlive this (its destructor joins the thread).
@@ -88,6 +91,7 @@ private:
     std::set<uint64_t> cancelled_;
     std::atomic<bool> cancelAll_{false};
     uint64_t nextId_;
+    BulkPacer pacer_; // the sender thread's; kept from file to file
     // The batch being sent, for Status and the summary.
     std::string current_;
     uint64_t curDone_ = 0, curSize_ = 0;
