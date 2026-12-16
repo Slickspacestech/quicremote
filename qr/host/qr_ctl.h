@@ -6,7 +6,12 @@
 // has "ok" (1 or 0) and, when 0, "error". A message is at most kCtlMaxBytes.
 //
 //   op=status                                      -> ok, version, fingerprint, managed, device_id,
-//                                                     host_pid, host_session, sessions, listeners
+//                                                     brand_name, host_pid, host_session, sessions,
+//                                                     listeners
+//   op=configure [grant_keys=HEX,HEX] [device_id=N] [brand_name= brand_color= brand_logo=]
+//                                                  -> ok, changed, managed, host_error (build 23: the
+//                                                     platform's settings, qr_platform.h; the agent sends
+//                                                     it before every session_start)
 //   op=session_start host_token=HEX relay=H:P relay_token=HEX
 //                                                  -> ok, session, port, fingerprint, version (service: checks
 //                                                     the host token, then asks the host to listen)
@@ -21,7 +26,8 @@
 // host=0 the host isn't running, so it has no sessions: they ended with it.
 //
 // The host child understands op=status, op=sessions, op=listen (the service's checked
-// session_start: session, relay, relay_token, permissions, approval, tech) and op=end.
+// session_start: session, relay, relay_token, permissions, approval), op=end and op=configure
+// (the service's merged settings, with brand_logo its own copy).
 #pragma once
 #include <windows.h>
 

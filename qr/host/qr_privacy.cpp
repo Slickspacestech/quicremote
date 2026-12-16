@@ -1,6 +1,8 @@
 // Privacy mode for the QuicRemote host. SPDX-License-Identifier: AGPL-3.0-or-later
 #include "qr_privacy.h"
 
+#include "qr_brand.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -25,6 +27,9 @@ std::thread g_thread;
 DWORD g_threadId = 0;
 std::atomic<bool> g_on{false};
 std::atomic<uint64_t> g_blockedKeys{0}, g_blockedMouse{0};
+// The privacy thread's: the PC's MSP's brand while the notice is up (read when it starts).
+std::shared_ptr<const Brand> g_brand;
+std::unique_ptr<BrandLogo> g_logo;
 
 bool OurInput(DWORD flags, DWORD injectedFlag, ULONG_PTR extra) { return (flags & injectedFlag) && extra == kInjectedTag; }
 
@@ -84,7 +89,8 @@ BOOL CALLBACK PaintMonitor(HMONITOR, HDC, LPRECT screen, LPARAM p) {
                             CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
     HFONT small = CreateFontW(-std::max(14, h / 48), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                               CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
-    static const wchar_t title[] = L"Your technician is working on this PC";
+    const std::wstring name = g_brand ? g_brand->name : std::wstring();
+    const std::wstring title = name.empty() ? L"Your technician is working on this PC" : L"Your " + name + L" technician is working on this PC";
     static const wchar_t body[] = L"The screen, keyboard and mouse come back when they finish.";
     SetBkMode(c->dc, TRANSPARENT);
     RECT top = r, bottom = r;
@@ -93,9 +99,28 @@ BOOL CALLBACK PaintMonitor(HMONITOR, HDC, LPRECT screen, LPARAM p) {
     HGDIOBJ old = SelectObject(c->dc, big);
     SetTextColor(c->dc, RGB(220, 220, 220));
     RECT measure = top;
-    DrawTextW(c->dc, title, -1, &measure, DT_CALCRECT | DT_SINGLELINE);
+    DrawTextW(c->dc, title.c_str(), -1, &measure, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
     top.top = top.bottom - (measure.bottom - measure.top);
-    DrawTextW(c->dc, title, -1, &top, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
+    DrawTextW(c->dc, title.c_str(), -1, &top, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
+    // The MSP's logo above, on a light panel (logos are made for white pages, not this black).
+    if (g_logo && g_logo->bmp) {
+        const int pad = std::max(12, h / 90), gap = std::max(16, h / 30);
+        const int cx = (r.left + r.right) / 2, panelW = g_logo->w + 2 * pad, panelH = g_logo->h + 2 * pad;
+        RECT panel{cx - panelW / 2, top.top - gap - panelH, cx - panelW / 2 + panelW, top.top - gap};
+        if (panel.top > r.top) {
+            HBRUSH light = CreateSolidBrush(RGB(245, 245, 245));
+            FillRect(c->dc, &panel, light);
+            DeleteObject(light);
+            DrawLogo(c->dc, *g_logo, panel.left + pad, panel.top + pad);
+        }
+    }
+    if (g_brand && g_brand->hasColor) { // the brand's colour as a rule between the two lines
+        const int w = std::min<int>(r.right - r.left, (int)(measure.right - measure.left)) / 3, t = std::max(3, h / 300);
+        RECT rule{(r.left + r.right) / 2 - w / 2, r.top + h / 2 + h / 240, (r.left + r.right) / 2 + w / 2, r.top + h / 2 + h / 240 + t};
+        HBRUSH br = CreateSolidBrush(g_brand->color);
+        FillRect(c->dc, &rule, br);
+        DeleteObject(br);
+    }
     SelectObject(c->dc, small);
     SetTextColor(c->dc, RGB(150, 150, 150));
     DrawTextW(c->dc, body, -1, &bottom, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
@@ -143,6 +168,8 @@ void Run(std::promise<std::string> *ready) {
         ready->set_value("this PC's Windows is too old for privacy mode (needs Windows 10 2004 or later)");
         return;
     }
+    g_brand = CurrentBrand();
+    g_logo = LoadBrandLogo(g_brand->logoPath, 420, 140);
     HINSTANCE inst = GetModuleHandleW(nullptr);
     WNDCLASSEXW wc{sizeof wc};
     wc.lpfnWndProc = WndProc;
@@ -185,6 +212,7 @@ void Run(std::promise<std::string> *ready) {
         DispatchMessageW(&msg);
     }
     g_on = false;
+    g_logo.reset();
     KillTimer(hwnd, kTimer);
     UnhookWindowsHookEx(kb);
     UnhookWindowsHookEx(mouse);

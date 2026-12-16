@@ -9,6 +9,7 @@
 #include <mutex>
 #include <thread>
 
+#include "qr_brand.h"
 #include "qr_wire.h"
 
 namespace qr {
@@ -17,20 +18,11 @@ namespace {
 constexpr UINT_PTR kTimer = 1;
 constexpr int kCountdownId = 1, kAllowId = 101, kDenyId = 102;
 constexpr wchar_t kClass[] = L"QuicRemoteAsk";
-
-std::wstring widen(const std::string &s) {
-    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
-    std::wstring w(n > 0 ? (size_t)n : 0, L'\0');
-    if (n > 0) MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), n);
-    // No line breaks or direction overrides in the name the PC's user reads.
-    std::wstring out;
-    for (wchar_t c : w)
-        if (c >= 0x20 && !(c >= 0x202A && c <= 0x202E) && !(c >= 0x2066 && c <= 0x2069)) out += c;
-    return out;
-}
+// Layout at 96 DPI: the brand's strip, its header (logo or name), then the question.
+constexpr int kStrip = 5, kLeft = 22, kWidth = 480, kHeaderTop = 14, kHeaderH = 32, kHeight = 236;
 
 struct State {
-    std::wstring tech;
+    std::wstring who; // "Jordan Tech from Example IT"
     uint64_t perms = 0;
     int timeoutS = 45, left = 45;
     std::function<void(AskAnswer, const std::string &)> done;
@@ -39,7 +31,9 @@ struct State {
     std::atomic<DWORD> tid{0};
     HANDLE ready = nullptr;
     HWND hwnd = nullptr, countdown = nullptr;
-    HFONT font = nullptr, bold = nullptr;
+    HFONT font = nullptr, bold = nullptr, header = nullptr;
+    std::shared_ptr<const Brand> brand;
+    std::unique_ptr<BrandLogo> logo;
 };
 
 std::wstring countdownText(int left) {
@@ -60,6 +54,21 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_MOUSEACTIVATE:
         return MA_NOACTIVATE; // a click answers without taking the keyboard from what the user was doing
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        if (st && st->brand) {
+            const UINT dpi = GetDpiForWindow(h);
+            auto px = [dpi](int v) { return MulDiv(v, (int)dpi, 96); };
+            RECT client;
+            GetClientRect(h, &client);
+            DrawBrandStrip(dc, client, *st->brand, px(kStrip));
+            const RECT head{px(kLeft), px(kHeaderTop), client.right - px(20), px(kHeaderTop + kHeaderH)};
+            DrawBrandHeader(dc, head, *st->brand, st->logo.get(), st->header);
+        }
+        EndPaint(h, &ps);
+        return 0;
+    }
     case WM_CTLCOLORSTATIC: {
         HDC dc = (HDC)wp;
         SetBkMode(dc, TRANSPARENT);
@@ -119,13 +128,15 @@ HWND createPrompt(State *st) {
     GetMonitorInfoW(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY), &mi);
     const DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
     const DWORD ex = WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_APPWINDOW | WS_EX_DLGMODALFRAME;
-    HWND h = CreateWindowExW(ex, kClass, L"QuicRemote: a technician wants to connect", style, mi.rcWork.left + 100,
-                             mi.rcWork.top + 100, 100, 100, nullptr, nullptr, inst, st);
+    st->brand = CurrentBrand();
+    const std::wstring caption = BrandTitle(*st->brand) + L": a technician wants to connect";
+    HWND h = CreateWindowExW(ex, kClass, caption.c_str(), style, mi.rcWork.left + 100, mi.rcWork.top + 100, 100, 100, nullptr,
+                             nullptr, inst, st);
     if (!h) return nullptr;
     st->hwnd = h;
     const UINT dpi = GetDpiForWindow(h);
     auto px = [dpi](int v) { return MulDiv(v, (int)dpi, 96); };
-    RECT r{0, 0, px(460), px(196)};
+    RECT r{0, 0, px(kWidth), px(kHeight)};
     AdjustWindowRectExForDpi(&r, style, FALSE, ex, dpi);
     const int w = r.right - r.left, ht = r.bottom - r.top;
     SetWindowPos(h, HWND_TOPMOST, (mi.rcWork.left + mi.rcWork.right - w) / 2, (mi.rcWork.top + mi.rcWork.bottom - ht) / 2, w,
@@ -138,6 +149,11 @@ HWND createPrompt(State *st) {
     big.lfHeight = big.lfHeight * 4 / 3;
     big.lfWeight = FW_SEMIBOLD;
     st->bold = CreateFontIndirectW(&big);
+    LOGFONTW head = ncm.lfMessageFont;
+    head.lfHeight = head.lfHeight * 3 / 2;
+    head.lfWeight = FW_SEMIBOLD;
+    st->header = CreateFontIndirectW(&head);
+    st->logo = LoadBrandLogo(st->brand->logoPath, px(kWidth - kLeft - 20), px(kHeaderH));
 
     auto child = [&](const wchar_t *cls, const std::wstring &text, DWORD extra, int x, int y, int cx, int cy, int id, HFONT f) {
         HWND c = CreateWindowExW(0, cls, text.c_str(), WS_CHILD | WS_VISIBLE | extra, px(x), px(y), px(cx), px(cy), h,
@@ -145,16 +161,17 @@ HWND createPrompt(State *st) {
         SendMessageW(c, WM_SETFONT, (WPARAM)f, TRUE);
         return c;
     };
-    std::wstring title = (st->tech.empty() ? L"A technician" : st->tech) + L" wants to connect to this PC";
+    std::wstring title = st->who + L" wants to connect to this PC";
     std::wstring body = (st->perms & QR_PERM_CONTROL) ? L"They will see the screen and can use the mouse and keyboard."
                                                       : L"They will see the screen.";
     if (st->perms & QR_PERM_FILES) body += L" Files can be copied to and from this PC.";
-    child(L"STATIC", title, SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS, 20, 16, 420, 30, 0, st->bold);
-    child(L"STATIC", body, SS_LEFT | SS_NOPREFIX, 20, 54, 420, 44, 0, st->font);
-    st->countdown = child(L"STATIC", countdownText(st->left), SS_LEFT | SS_NOPREFIX, 20, 104, 420, 22, kCountdownId, st->font);
+    const int textW = kWidth - kLeft - 20, top = kHeaderTop + kHeaderH + 10;
+    child(L"STATIC", title, SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS, kLeft, top, textW, 30, 0, st->bold);
+    child(L"STATIC", body, SS_LEFT | SS_NOPREFIX, kLeft, top + 38, textW, 44, 0, st->font);
+    st->countdown = child(L"STATIC", countdownText(st->left), SS_LEFT | SS_NOPREFIX, kLeft, top + 88, textW, 22, kCountdownId, st->font);
     // No default button: Enter or Space can't answer.
-    child(L"BUTTON", L"Allow", BS_PUSHBUTTON, 228, 146, 104, 32, kAllowId, st->font);
-    child(L"BUTTON", L"Don't allow", BS_PUSHBUTTON, 340, 146, 100, 32, kDenyId, st->font);
+    child(L"BUTTON", L"Allow", BS_PUSHBUTTON, kWidth - 20 - 100 - 8 - 104, kHeight - 18 - 32, 104, 32, kAllowId, st->font);
+    child(L"BUTTON", L"Don't allow", BS_PUSHBUTTON, kWidth - 20 - 100, kHeight - 18 - 32, 100, 32, kDenyId, st->font);
 
     WTSRegisterSessionNotification(h, NOTIFY_FOR_THIS_SESSION);
     SetTimer(h, kTimer, 1000, nullptr);
@@ -180,8 +197,10 @@ void run(std::shared_ptr<State> st) {
         }
         if (IsWindow(h)) DestroyWindow(h);
     }
+    st->logo.reset();
     if (st->font) DeleteObject(st->font);
     if (st->bold) DeleteObject(st->bold);
+    if (st->header) DeleteObject(st->header);
 }
 
 class AskPrompt {
@@ -234,10 +253,10 @@ bool CanAsk(std::string &why) {
     return ok;
 }
 
-std::shared_ptr<void> AskUser(const std::string &tech, uint64_t perms, int timeoutS,
+std::shared_ptr<void> AskUser(const std::string &tech, const std::string &org, uint64_t perms, int timeoutS,
                               std::function<void(AskAnswer, const std::string &why)> done, std::function<void(int left)> tick) {
     auto st = std::make_shared<State>();
-    st->tech = widen(tech);
+    st->who = WhoText(tech, org);
     st->perms = perms;
     st->timeoutS = st->left = timeoutS > 0 ? timeoutS : 45;
     st->done = std::move(done);

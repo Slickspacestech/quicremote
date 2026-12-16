@@ -5,6 +5,9 @@
 //   qr_ctl op=session_start host_token=@token.hex relay=relay.example:51822 relay_token=HEX
 //   qr_ctl op=session_end session=HEX
 //   qr_ctl op=sessions                   (what is open, what ended lately and why)
+//   qr_ctl op=configure grant_keys=HEX device_id=228 brand_name=@name.txt brand_color=#336699
+//          brand_logo=C:\ProgramData\Agent\branding\logo.png
+//                                        (the platform's settings, qr_platform.h; name in UTF-8)
 //
 // KEY=@FILE reads the value from a file (whitespace trimmed). Prints the reply's lines; exits 0
 // when the reply says ok=1. The agent speaks the same protocol on \\.\pipe\QuicRemoteHost.

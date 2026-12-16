@@ -5,6 +5,7 @@
 #include "qr_cert.h"
 #include "qr_ctl.h"
 #include "qr_grant.h"
+#include "qr_platform.h"
 
 #include <aclapi.h>
 #include <sddl.h>
@@ -13,6 +14,7 @@
 #include <wtsapi32.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <ctime>
@@ -162,8 +164,16 @@ HANDLE gChildCtl = nullptr; // overlapped; ours to close when the child goes
 std::string gChildBuf;      // bytes read past the last reply
 DWORD gChildPid = 0, gChildSession = 0xFFFFFFFF;
 std::string gFingerprint; // under gChildMu: a renewed certificate changes it
-GrantVerifier *gGrants = nullptr; // the platform's keys, from --grant-key (none = unmanaged)
-uint64_t gDeviceId = 0;
+// The platform's settings (qr_platform.h): the host's arguments, then platform.txt, then each
+// configure. Managed = keys and an id: platform sessions only, with the platform's tokens.
+GrantVerifier gGrants;
+std::atomic<uint64_t> gDeviceId{0};
+std::mutex gPlatformMu;   // one configure at a time
+CtlMsg gPlatform;         // under gPlatformMu: what platform.txt says
+std::wstring gDataDir;    // ProgramData\QuicRemote, set before the control thread starts
+
+bool Managed() { return gGrants.HasKeys() && gDeviceId != 0; }
+std::wstring PlatformFile() { return gDataDir + L"\\platform.txt"; }
 
 std::mutex gLogMu; // the control thread logs too
 
@@ -353,6 +363,60 @@ bool AskChild(const CtlMsg &req, CtlMsg &reply, std::string &err) {
     }
 }
 
+// configure (qr_platform.h): checked, kept in platform.txt, then given to the host if it runs
+// (a host that starts later reads the file). The agent sends it before every session, so the
+// same settings again write nothing.
+CtlMsg Configure(const CtlMsg &req) {
+    PlatformConfig c;
+    std::string err;
+    if (!ParsePlatformConfig(req, c, err)) return CtlError(err);
+    std::lock_guard lock(gPlatformMu);
+    if (gDataDir.empty()) return CtlError("the service has no ProgramData\\QuicRemote folder");
+    CtlMsg next = gPlatform;
+    if (c.hasKeys) next["grant_keys"] = req.at("grant_keys");
+    if (c.hasDevice) next["device_id"] = c.deviceId ? std::to_string(c.deviceId) : "";
+    std::wstring logo;
+    if (c.hasBrand) {
+        next["brand_name"] = Utf8Of(c.brand.name);
+        auto color = req.find("brand_color");
+        next["brand_color"] = color == req.end() ? "" : color->second;
+        next["brand_logo"] = "";
+        if (!c.brand.logoPath.empty()) {
+            if (!CopyLogo(c.brand.logoPath, gDataDir, logo, err)) return CtlError(err);
+            next["brand_logo"] = Utf8Of(logo);
+        }
+    }
+    // Everything checked before anything changes: the keys on a verifier of their own.
+    PlatformConfig all;
+    if (!ParsePlatformConfig(next, all, err)) return CtlError(err);
+    if (!all.keys.empty() && !all.deviceId) return CtlError("grant_keys need a device_id");
+    GrantVerifier check;
+    if (!check.SetKeysHex(all.keys, err)) return CtlError("grant_keys: " + err);
+    const bool changed = next != gPlatform;
+    if (changed && !WritePlatformFile(PlatformFile(), next, err)) return CtlError("platform.txt: " + err);
+    gGrants.SetKeysHex(all.keys, err); // checked above
+    gDeviceId = all.deviceId;
+    gPlatform = next;
+    if (changed)
+        Log("configure: %zu key(s), device %llu, brand \"%s\"%s", all.keys.size(), (unsigned long long)all.deviceId,
+            next["brand_name"].c_str(), next["brand_logo"].empty() ? "" : " with a logo");
+    CtlMsg reply{{"ok", "1"}, {"changed", changed ? "1" : "0"}, {"managed", Managed() ? "1" : "0"}};
+    bool running;
+    {
+        std::lock_guard child(gChildMu);
+        running = gChildCtl != nullptr;
+    }
+    if (running) {
+        CtlMsg fwd = next, answer;
+        fwd["op"] = "configure";
+        if (!AskChild(fwd, answer, err)) reply["host_error"] = err;
+        else if (answer["ok"] != "1") reply["host_error"] = answer["error"];
+        if (reply.count("host_error")) Log("configure: the host: %s", reply["host_error"].c_str());
+    }
+    if (changed) RemoveOtherLogos(gDataDir, WideOfUtf8(next["brand_logo"]));
+    return reply;
+}
+
 // What the agent (or an administrator's qr_ctl) asks the service.
 CtlMsg HandleRequest(const CtlMsg &req) {
     auto get = [&](const char *k) {
@@ -362,7 +426,11 @@ CtlMsg HandleRequest(const CtlMsg &req) {
     const std::string op = get("op");
     std::string err;
     if (op == "status") {
-        CtlMsg r{{"ok", "1"}, {"version", QR_VERSION}, {"managed", gGrants ? "1" : "0"}, {"device_id", std::to_string(gDeviceId)}};
+        CtlMsg r{{"ok", "1"}, {"version", QR_VERSION}, {"managed", Managed() ? "1" : "0"}, {"device_id", std::to_string(gDeviceId.load())}};
+        {
+            std::lock_guard lock(gPlatformMu);
+            r["brand_name"] = gPlatform.count("brand_name") ? gPlatform["brand_name"] : "";
+        }
         {
             std::lock_guard lock(gChildMu);
             r["fingerprint"] = gFingerprint;
@@ -379,18 +447,18 @@ CtlMsg HandleRequest(const CtlMsg &req) {
         return r;
     }
     if (op == "session_start") {
-        if (!gGrants) return CtlError("this PC's QuicRemote service has no platform key, so it takes no platform sessions");
+        if (!Managed()) return CtlError("this PC's QuicRemote service has no platform key, so it takes no platform sessions");
         std::vector<uint8_t> tokBytes;
         if (!BytesOfHex(get("host_token"), tokBytes)) return CtlError("host_token must be hex");
         qr_token tok{};
         std::string why;
         const uint64_t now = UnixNow();
-        if (!gGrants->Verify(tokBytes.data(), tokBytes.size(), QR_TOKEN_HOST, gDeviceId, now, tok, why)) {
+        if (!gGrants.Verify(tokBytes.data(), tokBytes.size(), QR_TOKEN_HOST, gDeviceId, now, tok, why)) {
             Log("session refused: %s", why.c_str());
             return CtlError(why);
         }
         const std::string session = HexOf(tok.session, 16), tech((const char *)tok.tech.p, tok.tech.n);
-        if (!gGrants->UseOnce(tok, now, why)) {
+        if (!gGrants.UseOnce(tok, now, why)) {
             Log("session %s refused: %s", session.c_str(), why.c_str());
             return CtlError(why);
         }
@@ -429,6 +497,7 @@ CtlMsg HandleRequest(const CtlMsg &req) {
         if (!AskChild({{"op", "sessions"}}, reply, err)) return CtlError(err);
         return reply;
     }
+    if (op == "configure") return Configure(req);
     if (op == "session_end") {
         CtlMsg reply;
         if (!AskChild({{"op", "end"}, {"session", get("session")}}, reply, err)) return CtlError(err);
@@ -587,17 +656,27 @@ void WINAPI ServiceMain(DWORD, LPWSTR *) {
         gFingerprint = Hex(cert.sha256.data(), 32);
     }
 
-    // Managed: the platform's keys and this PC's id come from the host's own arguments.
-    GrantVerifier grants;
+    // Managed: the platform's keys and this PC's id, from the host's own arguments, then from
+    // platform.txt (the agent's configure), which wins.
     for (size_t i = 0; i + 1 < gHostArgs.size(); i++) {
         const std::string v = Narrow(gHostArgs[i + 1]);
         if (gHostArgs[i] == L"--device-id") gDeviceId = _strtoui64(v.c_str(), nullptr, 10);
-        if (gHostArgs[i] == L"--grant-key" && !grants.AddKeyHex(v, err)) Log("--grant-key: %s", err.c_str());
+        if (gHostArgs[i] == L"--grant-key" && !gGrants.AddKeyHex(v, err)) Log("--grant-key: %s", err.c_str());
     }
-    if (grants.HasKeys() && gDeviceId) {
-        gGrants = &grants;
-        Log("managed: platform sessions for device %llu", (unsigned long long)gDeviceId);
+    gDataDir = data;
+    if (!data.empty()) {
+        CtlMsg saved;
+        PlatformConfig c;
+        if (!ReadPlatformFile(PlatformFile(), saved, err) || !ParsePlatformConfig(saved, c, err)) {
+            Log("platform.txt: %s (ignored)", err.c_str());
+        } else {
+            if (c.hasKeys && !gGrants.SetKeysHex(c.keys, err)) Log("platform.txt: grant_keys: %s", err.c_str());
+            if (c.hasDevice) gDeviceId = c.deviceId;
+            std::lock_guard lock(gPlatformMu);
+            gPlatform = saved;
+        }
     }
+    if (Managed()) Log("managed: platform sessions for device %llu", (unsigned long long)gDeviceId.load());
     std::thread control(ControlServer, (HANDLE)stop);
 
     std::wstring args;
@@ -611,6 +690,7 @@ void WINAPI ServiceMain(DWORD, LPWSTR *) {
         Log("control-secret %s", hex.c_str());
     }
     args += L" --log " + QuoteArg(data + L"\\host.txt") + L" --stop-event " + stopName + L" --sas-event " + sasName;
+    if (!data.empty()) args += L" --platform-file " + QuoteArg(PlatformFile());
     Report(SERVICE_RUNNING);
 
     Handle child;
@@ -684,7 +764,6 @@ void WINAPI ServiceMain(DWORD, LPWSTR *) {
     }
     StopChild(child, childStop);
     if (control.joinable()) control.join(); // it ends on the stop event
-    gGrants = nullptr;
     Log("service stopped");
     {
         std::lock_guard lock(gLogMu);

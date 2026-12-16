@@ -107,8 +107,19 @@ void test_other_vectors() {
     std::string err, why;
     CHECK(v.AddKey(kKey1Pub, sizeof kKey1Pub, err));
     qr_token t;
-    // A later platform's extra fields: signed, ignored.
+    // No org: an older platform's token.
+    CHECK(v.Verify(kViewerOk, sizeof kViewerOk, QR_TOKEN_VIEWER, kDevice, kNow, t, why));
+    CHECK(t.org.n == 0);
+    // The technician's MSP.
+    CHECK(v.Verify(kWithOrg, sizeof kWithOrg, QR_TOKEN_VIEWER, kDevice, kNow, t, why));
+    CHECK(t.org.n == 10 && std::memcmp(t.org.p, "Example IT", 10) == 0);
+    CHECK(t.tech.n == 9 && std::memcmp(t.tech.p, "Test Tech", 9) == 0);
+    // A later platform's fields after org: signed, ignored.
     CHECK(v.Verify(kExtraFields, sizeof kExtraFields, QR_TOKEN_VIEWER, kDevice, kNow, t, why));
+    CHECK(t.org.n == 10 && std::memcmp(t.org.p, "Example IT", 10) == 0);
+    // An org too long, or one whose length runs past the payload, is no token at all.
+    CHECK(qr_token_parse(kOrgTooLong, sizeof kOrgTooLong, &t) == QR_E_INVALID);
+    CHECK(qr_token_parse(kOrgPastEnd, sizeof kOrgPastEnd, &t) == QR_E_INVALID);
     // A newer version is refused, not guessed at.
     CHECK(qr_token_parse(kVersion2, sizeof kVersion2, &t) == QR_E_UNKNOWN);
     CHECK(!Ok(v, kVersion2, sizeof kVersion2, QR_TOKEN_VIEWER, kDevice, kNow, &why) && why.find("newer") != std::string::npos);
@@ -137,12 +148,43 @@ void test_host_token_once() {
 
 } // namespace
 
+// configure replaces the keys while sessions may be verifying: all or nothing, used ids kept.
+void test_set_keys() {
+    auto hex = [](const uint8_t *p, size_t n) {
+        static const char d[] = "0123456789abcdef";
+        std::string s;
+        for (size_t i = 0; i < n; i++) s += d[p[i] >> 4], s += d[p[i] & 15];
+        return s;
+    };
+    GrantVerifier v;
+    std::string err, why;
+    qr_token t;
+    CHECK(!v.HasKeys());
+    CHECK(v.SetKeysHex({hex(kKey2Pub, sizeof kKey2Pub)}, err) && v.HasKeys());
+    CHECK(!Ok(v, kViewerOk, sizeof kViewerOk)); // signed with key 1
+    CHECK(v.SetKeysHex({hex(kKey2Pub, sizeof kKey2Pub), hex(kKey1Pub, sizeof kKey1Pub)}, err));
+    CHECK(Ok(v, kViewerOk, sizeof kViewerOk));
+    // A bad key changes nothing.
+    CHECK(!v.SetKeysHex({hex(kKey2Pub, sizeof kKey2Pub), "zz"}, err));
+    CHECK(Ok(v, kViewerOk, sizeof kViewerOk));
+    CHECK(!v.SetKeysHex({"a", "b", "c", "d", "e"}, err) && err.find("4") != std::string::npos);
+    // A used host token stays used across a key change.
+    CHECK(v.Verify(kHostOk, sizeof kHostOk, QR_TOKEN_HOST, kDevice, kNotBefore + 10, t, why));
+    CHECK(v.UseOnce(t, kNotBefore + 10, why));
+    CHECK(v.SetKeysHex({hex(kKey1Pub, sizeof kKey1Pub)}, err));
+    CHECK(!v.UseOnce(t, kNotBefore + 20, why));
+    // No keys at all: nothing verifies.
+    CHECK(v.SetKeysHex({}, err) && !v.HasKeys());
+    CHECK(!Ok(v, kViewerOk, sizeof kViewerOk));
+}
+
 int main() {
     test_keys();
     test_viewer_token();
     test_signatures();
     test_other_vectors();
     test_host_token_once();
+    test_set_keys();
     std::printf("test_tokens: ok\n");
     return 0;
 }

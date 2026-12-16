@@ -12,7 +12,7 @@ before.
 ```
 token     = payload || signature
 payload   = "QT" | version | kind | session (16 bytes) | device_id | permissions | approval
-            | not_before | expires | tech
+            | not_before | expires | tech [| org]
 signature = ECDSA P-256 over SHA-256(payload), r || s (32 bytes each, big-endian)
 ```
 
@@ -25,10 +25,12 @@ signature = ECDSA P-256 over SHA-256(payload), r || s (32 bytes each, big-endian
 | `permissions` | `QR_PERM_*` bits. The host grants what it can offer, masked by these bits. A token without `QR_PERM_VIEW` is refused. |
 | `approval` | 0 = unattended. 1 = ask the person at the PC first (see Ask first below). |
 | `not_before`, `expires` | Unix seconds. 60 s of clock difference is allowed either way. |
-| `tech` | The technician's name, UTF-8, at most 128 bytes. It is logged, and later shown on the PC. |
+| `tech` | The technician's name, UTF-8, at most 128 bytes. It is logged and shown on the PC. |
+| `org` | Optional (build 23): the technician's own MSP, UTF-8, at most 128 bytes. The PC says "*tech* from *org*". On a client shared between MSPs it isn't the PC's MSP, which is why it travels in the token and not in the PC's brand. A token without it is still good. |
 
-All numbers are QUIC varints, as on the wire. Fields after `tech` are covered by the signature
-and ignored, which leaves room for a later platform to add some.
+All numbers are QUIC varints, as on the wire, and each text field is a varint length then the
+bytes. Fields after `org` are covered by the signature and ignored, which leaves room for a later
+platform to add some.
 
 **Signing on the platform (Erlang/Elixir):** `:crypto.sign(:ecdsa, :sha256, payload, [priv, :secp256r1])`
 returns DER. Convert it to `r || s` with
@@ -58,8 +60,10 @@ qr_host --device-id 228 --grant-key <130 hex digits> [--grant-key <next key>]
 ## Ask first
 
 With `approval` 1, the host asks before it gives the session anything, including the picture.
-`qr/host/qr_ask.cpp` shows a small top-most prompt on the PC: "*tech* wants to connect to this
-PC", what they'll be able to do, a countdown, and **Allow** / **Don't allow** buttons.
+`qr/host/qr_ask.cpp` shows a small top-most prompt on the PC: "*tech* from *org* wants to connect
+to this PC" (for example "Jordan Tech from Example IT wants to connect to this PC"), what
+they'll be able to do, a countdown, and **Allow** / **Don't allow** buttons, under the PC's MSP's
+brand (below).
 
 - **Asked only when someone can answer.** That means a user is signed in to the host's session
   and it isn't locked (`CanAsk`, `WTSSessionInfoEx`). Otherwise the host refuses at once with
@@ -78,6 +82,36 @@ PC", what they'll be able to do, a countdown, and **Allow** / **Don't allow** bu
   releases the session, so the thread never uses a freed session.
 - `qr_askclick` (tools) finds the prompt, prints where it is and what it says, and clicks Allow
   or Don't allow with a real mouse click. It's for test PCs nobody is using.
+
+## Platform settings and the brand (build 23)
+
+The platform's agent configures the service before every session (`qr_ctl.h` `op=configure`,
+`qr/host/qr_platform.h`), so a PC needs no keys or ids on its command line: the installer runs
+`qr_host --install-service --no-listen` and the agent does the rest.
+
+| Field | Meaning |
+|---|---|
+| `grant_keys` | The platform's public keys, hex, comma-separated, at most 4. Empty = none (the service takes no platform sessions). |
+| `device_id` | The platform's id for the PC. Keys need one. |
+| `brand_name` | The PC's MSP as its users know it, UTF-8. Control characters and direction overrides are removed; at most 60 characters. |
+| `brand_color` | `#RRGGBB`: a strip down the left edge of the PC's windows. |
+| `brand_logo` | A PNG, JPEG, BMP or GIF on a local drive, at most 1 MB. |
+
+- **A missing field changes nothing**; the `brand_*` fields go together, so the agent sends the
+  whole brand every time. Everything is checked before anything changes, keys included.
+- **The service keeps them** in `ProgramData\QuicRemote\platform.txt` (SYSTEM and Administrators
+  only, the control protocol's own format), which wins over `--grant-key`/`--device-id`, and hands
+  them to its host: `--platform-file` when it starts it, `op=configure` while it runs. The same
+  settings again write nothing (`changed=0`).
+- **The logo is copied** into that folder as `logo-<first 8 bytes of its SHA-256, hex>`, after a
+  check of its size and first bytes, so the host (SYSTEM) only ever decodes a file that SYSTEM and
+  Administrators alone can change, and a new logo is a new path. Older copies are removed.
+- **Where it shows:** the session notice (title bar, colour strip, logo or name at the top, "*tech*
+  from *org* is connected to this PC"), the Ask-first prompt, and the privacy screen ("Your *MSP*
+  technician is working on this PC", logo on a light panel). Without a brand they say QuicRemote.
+- Tested on loopback (2026-12-16, synthetic host with `--control-pipe`): `--platform-file` read at
+  start; configure set keys, id and brand (UTF-8 name from a file); a bad key, keys without an id
+  and a relative logo path were each refused with nothing changed; `grant_keys=` unmanaged it.
 
 ## Viewer
 
@@ -128,7 +162,7 @@ for another session was refused before anything was sent; a wrong pin never conn
   random tokens.
 - **By hand:** `elixir qr/tests/mint_token.exs --pub` prints the test key, and
   `elixir qr/tests/mint_token.exs --device 228 --out t.hex` mints a token
-  (`--perms`, `--approval`, `--kind`, `--ttl`, `--not-before-offset`, `--tech`, `--session`). **The test key is
+  (`--perms`, `--approval`, `--kind`, `--ttl`, `--not-before-offset`, `--tech`, `--org`, `--session`). **The test key is
   derived from a public string: anyone can mint tokens for it.** Never give it to a PC that
   matters.
 

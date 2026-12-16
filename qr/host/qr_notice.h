@@ -1,7 +1,8 @@
 // While technicians are connected: a notice on the PC's screen. SPDX-License-Identifier: AGPL-3.0-or-later
 //
 // A small top-most window at the bottom right of the main display says who is connected (the
-// technician's name from the platform's token) and whether they can use the mouse and keyboard,
+// technician and their MSP, from the platform's token: "Jordan Tech from Example IT") and
+// whether they can use the mouse and keyboard, under the PC's MSP's brand (qr_brand.h),
 // with an "End session" button for the person at the PC. Like the Ask-first prompt it never takes
 // the keyboard focus and has no default button, so only a click ends anything. It stays in the
 // picture, so the technician sees it too and doesn't click it by accident. It is hidden while
@@ -18,7 +19,8 @@ namespace qr {
 struct NoticeEntry {
     std::string tech; // UTF-8, may be empty
     bool control = false;
-    bool operator==(const NoticeEntry &o) const { return tech == o.tech && control == o.control; }
+    std::string org;  // the technician's MSP, UTF-8, may be empty
+    bool operator==(const NoticeEntry &o) const { return tech == o.tech && control == o.control && org == o.org; }
 };
 
 class SessionNotice {
@@ -29,7 +31,8 @@ public:
     SessionNotice(const SessionNotice &) = delete;
     SessionNotice &operator=(const SessionNotice &) = delete;
 
-    // Who is connected now; empty (or hidden) takes the notice away. Cheap when nothing changed.
+    // Who is connected now; empty (or hidden) takes the notice away. Cheap when nothing changed
+    // (a new brand, SetBrand, counts as a change: the notice redraws).
     void Update(const std::vector<NoticeEntry> &entries, bool hidden);
 
     // What it says, for the log and tests: the title and the line under it.

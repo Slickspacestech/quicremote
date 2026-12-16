@@ -24,8 +24,12 @@ defmodule Tok do
       varint(f.approval) <>
       varint(f.not_before) <>
       varint(f.expires) <>
-      varint(byte_size(f.tech)) <> f.tech <> Map.get(f, :extra, "")
+      varint(byte_size(f.tech)) <> f.tech <> org(Map.get(f, :org)) <> Map.get(f, :extra, "")
   end
+
+  # The technician's MSP, when the platform sends one.
+  def org(nil), do: ""
+  def org(o), do: varint(byte_size(o)) <> o
 
   # ECDSA P-256 over SHA-256 as r || s (what CNG verifies); :crypto gives DER.
   def sign(payload, priv) do
@@ -78,7 +82,10 @@ vectors = [
   {"kKey2Pub", pub2},
   {"kViewerOk", viewer},
   {"kHostOk", Tok.token(%{base | kind: 2, approval: 1, expires: base.not_before + 120}, priv1)},
-  {"kExtraFields", Tok.token(Map.put(base, :extra, <<1, 2, 3>>), priv1)},
+  {"kExtraFields", Tok.token(base |> Map.put(:org, "Example IT") |> Map.put(:extra, <<1, 2, 3>>), priv1)},
+  {"kWithOrg", Tok.token(Map.put(base, :org, "Example IT"), priv1)},
+  {"kOrgTooLong", Tok.token(Map.put(base, :org, String.duplicate("x", 129)), priv1)},
+  {"kOrgPastEnd", Tok.token(Map.put(base, :extra, <<5, ?a>>), priv1)},
   {"kOtherKey", Tok.token(base, priv2)},
   {"kTampered", tampered},
   {"kVersion2", Tok.token(%{base | version: 2}, priv1)},

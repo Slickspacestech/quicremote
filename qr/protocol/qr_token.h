@@ -5,14 +5,16 @@
  *
  *   token     = payload || signature
  *   payload   = "QT" | version | kind | session (16 bytes) | device_id | permissions | approval
- *               | not_before | expires | tech
+ *               | not_before | expires | tech [| org]
  *   signature = ECDSA P-256 over SHA-256(payload): r || s, 32 bytes each, big-endian (IEEE P1363,
  *               what CNG verifies; Erlang's :crypto.sign gives DER, which the platform converts)
  *
- * Numbers are varints (QUIC encoding, as on the wire); tech is a varint length and UTF-8 (at
- * most QR_TOKEN_MAX_TECH bytes). not_before and expires are Unix seconds. A payload may carry
- * more fields after tech (a later version of the platform): they are covered by the signature
- * and ignored here. A higher version is refused (QR_E_UNKNOWN), never guessed at.
+ * Numbers are varints (QUIC encoding, as on the wire); tech and org are a varint length and
+ * UTF-8 (at most QR_TOKEN_MAX_TECH / QR_TOKEN_MAX_ORG bytes). org, the technician's own MSP (the
+ * PC shows "Name from Org"), is optional: a payload that ends after tech has none. not_before and
+ * expires are Unix seconds. A payload may carry more fields after org (a later version of the
+ * platform): they are covered by the signature and ignored here. A higher version is refused
+ * (QR_E_UNKNOWN), never guessed at.
  *
  * Kinds: a VIEWER token is what the viewer sends in HELLO's grant; a HOST token is what the
  * agent hands the host to start listening for that session (single use, short start window).
@@ -31,6 +33,7 @@ extern "C" {
 #define QR_TOKEN_SIG_LEN 64u
 #define QR_TOKEN_MAX_LEN 1024u
 #define QR_TOKEN_MAX_TECH 128u
+#define QR_TOKEN_MAX_ORG 128u
 #define QR_TOKEN_SKEW_S 60u /* clock difference allowed between the platform and the PC */
 
 enum { QR_TOKEN_VIEWER = 1, QR_TOKEN_HOST = 2 };
@@ -46,6 +49,7 @@ typedef struct {
     uint64_t not_before;  /* Unix seconds */
     uint64_t expires;     /* Unix seconds */
     qr_bytes tech;        /* the technician's name, UTF-8, shown on the PC */
+    qr_bytes org;         /* the technician's MSP, UTF-8, shown on the PC; may be empty */
     const uint8_t *payload; /* what the signature covers (points into the token) */
     size_t payload_len;
     const uint8_t *sig;     /* QR_TOKEN_SIG_LEN bytes */

@@ -18,11 +18,13 @@ enum class AskAnswer { Allowed, Denied, NoAnswer, Failed };
 // Else false and why (sent to the technician).
 bool CanAsk(std::string &why);
 
-// Shows the prompt for a technician (tech: UTF-8, may be empty) who would get perms (QR_PERM_x),
+// Shows the prompt for a technician (tech: UTF-8, may be empty) of an MSP (org: UTF-8, may be
+// empty: "Jordan Tech from Example IT wants to connect") who would get perms (QR_PERM_x), under
+// the PC's MSP's brand (qr_brand.h),
 // and calls done once from the prompt's own thread with the answer and, for a refusal, why.
 // tick(seconds left) is called each second from that thread. Dropping the returned handle closes
 // the prompt and joins its thread; done is then never called (or has already returned).
-std::shared_ptr<void> AskUser(const std::string &tech, uint64_t perms, int timeoutS,
+std::shared_ptr<void> AskUser(const std::string &tech, const std::string &org, uint64_t perms, int timeoutS,
                               std::function<void(AskAnswer, const std::string &why)> done,
                               std::function<void(int left)> tick = nullptr);
 

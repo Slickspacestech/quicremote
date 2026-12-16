@@ -58,6 +58,7 @@
 #include "qr_relay.h"
 #include "qr_grant.h"
 #include "qr_notice.h"
+#include "qr_platform.h"
 #include "qr_privacy.h"
 #include "qr_clipboard.h"
 #include "qr_files.h"
@@ -153,6 +154,7 @@ struct Args {
     bool noNotice = false;     // --no-notice: no "connected" notice on the PC
     uintptr_t controlHandle = 0; // from the service: its end of the control pipe (qr_ctl.h)
     std::string controlPipe;   // tests: serve the control protocol on this pipe name
+    std::string platformFile;  // from the service: the platform's keys, device id and brand (qr_ctl.h)
 };
 
 bool parse(int argc, char **argv, Args &a) {
@@ -183,6 +185,7 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--ask-seconds") a.askSeconds = atoi(v.c_str());
         else if (k == "--control-handle") a.controlHandle = (uintptr_t)_strtoui64(v.c_str(), nullptr, 10);
         else if (k == "--control-pipe") a.controlPipe = v;
+        else if (k == "--platform-file") a.platformFile = v;
         else if (k == "--copy-files") a.copyFiles = v;
         else if (k == "--files-to") a.filesTo = v;
         else if (k == "--displays-change") {
@@ -298,6 +301,7 @@ struct Host : SessionHandler {
     uint64_t nextDisplayId = 1;
     std::vector<uint8_t> secret; // the control secret; empty = nobody gets control
     GrantVerifier grants;        // with the platform's keys, only its tokens get in (the secret is not used)
+    std::atomic<uint64_t> deviceId{0}; // the platform's id for this PC: its tokens must name it
     std::wstring downloads;      // where files from a viewer are saved (run by hand)
     bool system = false;         // the service's host: files go as the session's user
     HostCert cert;               // for the session listeners
@@ -333,7 +337,7 @@ struct Host : SessionHandler {
         bool refused = false;                 // HELLO refused: nothing more is answered
         std::chrono::steady_clock::time_point closeAt{}; // when main closes a refused session
         uint64_t closeCode = 0;
-        std::string tech;                     // the technician's name, from the platform's token
+        std::string tech, org;                // the technician and their MSP, from the platform's token
         std::shared_ptr<void> ask;            // Ask first: the prompt on the PC (dropped in reap, before Release)
         std::shared_ptr<Listener> via;        // the session listener it came through, if any
     };
@@ -371,7 +375,7 @@ struct Host : SessionHandler {
                 std::fflush(stdout);
             }
             for (const auto &e : sessions)
-                if (e.perms && !e.refused) now.push_back({e.tech, (e.perms & QR_PERM_CONTROL) != 0});
+                if (e.perms && !e.refused) now.push_back({e.tech, (e.perms & QR_PERM_CONTROL) != 0, e.org});
         }
         sessionNotice->Update(now, PrivacyOn());
     }
@@ -556,8 +560,8 @@ struct Host : SessionHandler {
     // Accepts a HELLO: the session gets its permissions and what goes with them, then WELCOME.
     // From a callback, or from the Ask-first prompt's thread (the session is alive: reap joins
     // that thread before releasing it). Nothing if the session is gone or was refused meanwhile.
-    void grant(Session &s, uint64_t perms, const std::string &tech, const std::string &viewer, std::shared_ptr<void> user,
-               const std::wstring &folder) {
+    void grant(Session &s, uint64_t perms, const std::string &tech, const std::string &org, const std::string &viewer,
+               std::shared_ptr<void> user, const std::wstring &folder) {
         qr_msg r;
         memset(&r, 0, sizeof r);
         std::printf("HELLO from %s%s%s: %s (permissions 0x%llx)\n", viewer.c_str(),
@@ -572,6 +576,7 @@ struct Host : SessionHandler {
                 found = true;
                 e.perms = perms;
                 e.tech = tech;
+                e.org = org;
                 Session *sp = &s;
                 if (perms & QR_PERM_CONTROL) {
                     std::map<uint64_t, RECT> rects;
@@ -674,6 +679,29 @@ struct Host : SessionHandler {
         std::fflush(stdout);
     }
 
+    // The platform's settings (qr_platform.h), from the service's file or its configure: the
+    // keys first, which can still fail; then nothing else can.
+    bool applyConfig(const CtlMsg &m, std::string &err) {
+        PlatformConfig c;
+        if (!ParsePlatformConfig(m, c, err)) return false;
+        if (c.hasKeys && !c.keys.empty() && !(c.hasDevice ? c.deviceId : deviceId.load()))
+            return err = "grant_keys need a device_id", false;
+        if (c.hasKeys && !grants.SetKeysHex(c.keys, err)) return err = "grant_keys: " + err, false;
+        if (c.hasDevice) deviceId = c.deviceId;
+        if (c.hasBrand) {
+            // The same brand again (configure comes before every session) redraws nothing.
+            const auto now = CurrentBrand();
+            if (now->name != c.brand.name || now->hasColor != c.brand.hasColor || (c.brand.hasColor && now->color != c.brand.color) ||
+                now->logoPath != c.brand.logoPath)
+                SetBrand(c.brand);
+        }
+        std::printf("platform settings:%s%s%s\n", c.hasKeys ? (" " + std::to_string(c.keys.size()) + " key(s)").c_str() : "",
+                    c.hasDevice ? (" device " + std::to_string(c.deviceId)).c_str() : "",
+                    c.hasBrand ? (" brand \"" + Utf8Of(c.brand.name) + "\"" + (c.brand.logoPath.empty() ? "" : " with a logo")).c_str() : "");
+        std::fflush(stdout);
+        return true;
+    }
+
     // The control protocol (qr_ctl.h): from the service (checked already), or a test's pipe.
     CtlMsg control(const CtlMsg &req) {
         auto get = [&](const char *k) {
@@ -687,7 +715,13 @@ struct Host : SessionHandler {
                     {"sessions", std::to_string(sessions.size())},
                     {"listeners", std::to_string(listeners.size())},
                     {"managed", grants.HasKeys() ? "1" : "0"},
-                    {"device_id", std::to_string(a.deviceId)}};
+                    {"device_id", std::to_string(deviceId.load())},
+                    {"brand_name", Utf8Of(CurrentBrand()->name)}};
+        }
+        if (op == "configure") {
+            std::string err;
+            if (!applyConfig(req, err)) return CtlError(err);
+            return {{"ok", "1"}};
         }
         if (op == "sessions") {
             // A listener is listed until reap closes it, then it is in ended: never in neither.
@@ -801,11 +835,11 @@ struct Host : SessionHandler {
             // With the platform's keys: its token for this PC, or no session. The token says what
             // the technician may do and whether the PC's user is asked first; the secret is not used.
             qr_token tok{};
-            std::string tech;
+            std::string tech, org;
             bool ask = false;
             if (grants.HasKeys()) {
                 std::string why;
-                if (!grants.Verify(m.u.hello.grant.p, m.u.hello.grant.n, QR_TOKEN_VIEWER, a.deviceId, UnixNow(), tok, why)) {
+                if (!grants.Verify(m.u.hello.grant.p, m.u.hello.grant.n, QR_TOKEN_VIEWER, deviceId, UnixNow(), tok, why)) {
                     refuse(s, QR_ERR_GRANT, why, viewer);
                     break;
                 }
@@ -835,6 +869,7 @@ struct Host : SessionHandler {
                     ask = true;
                 }
                 tech.assign((const char *)tok.tech.p, tok.tech.n);
+                org.assign((const char *)tok.org.p, tok.org.n);
             }
             const bool full = grants.HasKeys() || SameSecret(secret, m.u.hello.grant);
             uint64_t perms = QR_PERM_VIEW;
@@ -858,25 +893,25 @@ struct Host : SessionHandler {
             if (perms & QR_PERM_CONTROL) perms |= QR_PERM_PRIVACY; // whoever may drive the PC may blank it
             if (grants.HasKeys()) perms &= tok.permissions;    // never more than the platform allowed
             if (!ask) {
-                grant(s, perms, tech, viewer, user, folder);
+                grant(s, perms, tech, org, viewer, user, folder);
                 break;
             }
             // Ask first: nothing for the viewer (not even the picture) until a click on Allow.
-            std::printf("HELLO from %s, technician %s: asking the person at the PC (up to %d s)\n", viewer.c_str(),
-                        tech.empty() ? "(no name)" : tech.c_str(), a.askSeconds);
+            std::printf("HELLO from %s, technician %s%s%s: asking the person at the PC (up to %d s)\n", viewer.c_str(),
+                        tech.empty() ? "(no name)" : tech.c_str(), org.empty() ? "" : " from ", org.c_str(), a.askSeconds);
             std::fflush(stdout);
             notice(s, "Waiting for the person at the PC to allow the session");
             Session *sp = &s;
             // Both run on the prompt's thread, which reap joins before releasing the session.
             auto prompt = AskUser(
-                tech, perms, a.askSeconds,
-                [this, sp, perms, tech, viewer, user, folder](AskAnswer answer, const std::string &why) {
+                tech, org, perms, a.askSeconds,
+                [this, sp, perms, tech, org, viewer, user, folder](AskAnswer answer, const std::string &why) {
                     if (answer != AskAnswer::Allowed) {
                         refuse(*sp, QR_ERR_DENIED, why, viewer);
                         return;
                     }
                     std::printf("the person at the PC allowed the session\n");
-                    grant(*sp, perms, tech, viewer, user, folder);
+                    grant(*sp, perms, tech, org, viewer, user, folder);
                 },
                 [sp](int left) {
                     if (left % 10 == 0)
@@ -1268,8 +1303,8 @@ int main(int argc, char **argv) {
         for (int i = 2; i < argc; i++) rest.push_back(argv[i]);
         Args check;
         if (!parse((int)rest.size(), rest.data(), check) || !check.log.empty() || check.certHandle || !check.stopEvent.empty() ||
-            !check.sasEvent.empty() || check.controlHandle || !check.controlPipe.empty()) {
-            std::fprintf(stderr, "%s: bad host arguments (the service sets --log, --cert-handle, --control-handle, --stop-event and --sas-event)\n", argv[1]);
+            !check.sasEvent.empty() || check.controlHandle || !check.controlPipe.empty() || !check.platformFile.empty()) {
+            std::fprintf(stderr, "%s: bad host arguments (the service sets --log, --cert-handle, --control-handle, --stop-event, --sas-event and --platform-file)\n", argv[1]);
             return 2;
         }
         int wargc = 0;
@@ -1287,7 +1322,7 @@ int main(int argc, char **argv) {
                              "               [--vbv-frames 1] [--capture-min-ms MS] [--source-fps N]\n"
                              "               [--gpu-priority normal|high|realtime] [--control | --secret HEX] [--log-input]\n"
                              "               [--copy-files PATH;PATH] [--device-id N --grant-key HEX [--grant-key HEX]]\n"
-                             "               [--no-notice]\n");
+                             "               [--platform-file PATH] [--control-pipe NAME] [--no-notice]\n");
         return 2;
     }
     if (!a.log.empty()) LogTo(a.log);
@@ -1350,13 +1385,26 @@ int main(int argc, char **argv) {
             std::fprintf(stderr, "--grant-key: %s\n", err.c_str());
             return 2;
         }
+    host.deviceId = a.deviceId;
+    // The service's platform file, written by configure: it wins over the arguments (argv is in
+    // the ANSI code page, which a brand's name may not fit). A bad one is ignored, as the service
+    // ignores it: refusing to start would only restart the host over and over.
+    if (!a.platformFile.empty()) {
+        CtlMsg conf;
+        const int n = MultiByteToWideChar(CP_ACP, 0, a.platformFile.c_str(), -1, nullptr, 0);
+        std::wstring path((size_t)std::max(n, 1), L'\0');
+        MultiByteToWideChar(CP_ACP, 0, a.platformFile.c_str(), -1, path.data(), n);
+        path.resize(wcslen(path.c_str()));
+        if (!ReadPlatformFile(path, conf, err) || !host.applyConfig(conf, err))
+            std::fprintf(stderr, "--platform-file: %s (ignored)\n", err.c_str());
+    }
     if (host.grants.HasKeys()) {
-        if (!a.deviceId) {
+        if (!host.deviceId) {
             std::fprintf(stderr, "--grant-key needs --device-id (the platform's id for this PC)\n");
             return 2;
         }
-        std::printf("sessions need the platform's token for device %llu (%zu key(s))%s\n", (unsigned long long)a.deviceId,
-                    a.grantKeys.size(), host.secret.empty() ? "" : "; the secret is not used");
+        std::printf("sessions need the platform's token for device %llu%s\n", (unsigned long long)host.deviceId.load(),
+                    host.secret.empty() ? "" : "; the secret is not used");
     }
     uint16_t port = (uint16_t)a.port;
     if (!a.relay.empty()) {

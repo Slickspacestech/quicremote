@@ -31,7 +31,10 @@ public:
     // its hex. At most 4.
     bool AddKey(const uint8_t *pub, size_t n, std::string &err);
     bool AddKeyHex(const std::string &hex, std::string &err);
-    bool HasKeys() const { return !keys_.empty(); }
+    // Replaces every key at once (the platform's configure): all of them or, on any error, none.
+    // Safe while other threads verify; the used session ids stay remembered.
+    bool SetKeysHex(const std::vector<std::string> &hex, std::string &err);
+    bool HasKeys() const;
 
     // Parses buf and checks the signature and claims (nowS = Unix seconds). On success out's
     // pointers point into buf. Else false and why (for the log and the ERROR sent back).
@@ -42,9 +45,10 @@ public:
     bool UseOnce(const qr_token &t, uint64_t nowS, std::string &why);
 
 private:
+    bool importKey(const uint8_t *pub, size_t n, BCRYPT_KEY_HANDLE &key, std::string &err); // under mu_
     BCRYPT_ALG_HANDLE alg_ = nullptr;
-    std::vector<BCRYPT_KEY_HANDLE> keys_;
-    std::mutex mu_;
+    std::vector<BCRYPT_KEY_HANDLE> keys_; // under mu_
+    mutable std::mutex mu_;
     std::map<std::array<uint8_t, 16>, uint64_t> used_; // session id -> when it can be forgotten
 };
 

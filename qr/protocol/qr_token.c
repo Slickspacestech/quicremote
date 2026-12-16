@@ -25,8 +25,17 @@ int qr_token_parse(const uint8_t *buf, size_t n, qr_token *out) {
     out->tech.p = r.p + r.off;
     out->tech.n = (size_t)techLen;
     if (!qr_utf8_valid(out->tech.p, out->tech.n)) return QR_E_INVALID;
+    r.off += (size_t)techLen;
+    if (r.off < r.n) { /* org, from platforms that send it */
+        uint64_t orgLen = 0;
+        if (qr_read_varint(&r, &orgLen) != QR_OK || orgLen > QR_TOKEN_MAX_ORG || orgLen > r.n - r.off) return QR_E_INVALID;
+        out->org.p = r.p + r.off;
+        out->org.n = (size_t)orgLen;
+        if (!qr_utf8_valid(out->org.p, out->org.n)) return QR_E_INVALID;
+        r.off += (size_t)orgLen;
+    }
     if (out->approval > QR_APPROVAL_ASK || out->expires <= out->not_before) return QR_E_INVALID;
-    /* Anything after tech: a later platform's fields, signed but not ours to read. */
+    /* Anything after org: a later platform's fields, signed but not ours to read. */
     out->payload = buf;
     out->payload_len = plen;
     out->sig = buf + plen;

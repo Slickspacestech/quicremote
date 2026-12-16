@@ -3,6 +3,8 @@
 
 #include <windows.h>
 
+#include "qr_brand.h"
+
 #include <atomic>
 #include <cstdio>
 #include <mutex>
@@ -14,19 +16,10 @@ namespace {
 constexpr wchar_t kClass[] = L"QuicRemoteNotice";
 constexpr int kTitleId = 1, kDetailId = 2, kEndId = 101;
 constexpr UINT kRefresh = WM_APP + 1;
+// Layout at 96 DPI: the brand's strip, its header (logo or name), then what the notice says.
+constexpr int kStrip = 5, kLeft = 18, kWidth = 372, kHeaderTop = 10, kHeaderH = 32, kHeight = 150;
 
-// No line breaks or direction overrides in a name the PC's user reads.
-std::wstring Clean(const std::string &s) {
-    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
-    std::wstring w(n > 0 ? (size_t)n : 0, L'\0');
-    if (n > 0) MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), n);
-    std::wstring out;
-    for (wchar_t c : w)
-        if (c >= 0x20 && !(c >= 0x202A && c <= 0x202E) && !(c >= 0x2066 && c <= 0x2069)) out += c;
-    return out;
-}
-
-std::wstring Name(const NoticeEntry &e) { return e.tech.empty() ? L"A technician" : Clean(e.tech); }
+std::wstring Name(const NoticeEntry &e) { return WhoText(e.tech, e.org); }
 
 } // namespace
 
@@ -52,6 +45,7 @@ struct SessionNotice::Impl {
     std::mutex mu;
     std::vector<NoticeEntry> entries; // under mu: what to show
     bool hidden = false;
+    uint64_t brandAsked = 0;          // under mu: the brand version Update last saw
     bool posted = false; // a refresh is on its way
     std::vector<NoticeEntry> shown;   // the window thread's: what it shows
     bool visible = false;
@@ -59,7 +53,10 @@ struct SessionNotice::Impl {
     std::thread thread;
     HANDLE ready = nullptr;
     HWND hwnd = nullptr, title = nullptr, detail = nullptr, end = nullptr;
-    HFONT font = nullptr, bold = nullptr;
+    HFONT font = nullptr, bold = nullptr, header = nullptr;
+    std::shared_ptr<const Brand> brand = std::make_shared<Brand>(); // the window thread's: what it shows
+    std::unique_ptr<BrandLogo> logo;
+    uint64_t brandShown = 0;
     bool placed = false; // put in the corner once; after that the user may move it
     DWORD error = 0;     // why the window couldn't be made
 
@@ -70,6 +67,13 @@ struct SessionNotice::Impl {
         switch (msg) {
         case WM_MOUSEACTIVATE:
             return MA_NOACTIVATE;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(h, &ps);
+            if (p) p->paint(dc);
+            EndPaint(h, &ps);
+            return 0;
+        }
         case WM_CTLCOLORSTATIC: {
             HDC dc = (HDC)wp;
             SetBkMode(dc, TRANSPARENT);
@@ -110,7 +114,7 @@ struct SessionNotice::Impl {
         // A caption to drag it by, no buttons; no taskbar button; never activated.
         const DWORD style = WS_POPUP | WS_CAPTION | WS_BORDER;
         const DWORD ex = WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
-        hwnd = CreateWindowExW(ex, kClass, L"QuicRemote", style, 0, 0, 100, 100, nullptr, nullptr, inst, this);
+        hwnd = CreateWindowExW(ex, kClass, BrandTitle(*brand).c_str(), style, 0, 0, 100, 100, nullptr, nullptr, inst, this);
         if (!hwnd) return false;
         const UINT dpi = GetDpiForWindow(hwnd);
         auto px = [dpi](int v) { return MulDiv(v, (int)dpi, 96); };
@@ -120,24 +124,51 @@ struct SessionNotice::Impl {
         LOGFONTW big = ncm.lfMessageFont;
         big.lfWeight = FW_SEMIBOLD;
         bold = CreateFontIndirectW(&big);
+        LOGFONTW head = ncm.lfMessageFont;
+        head.lfHeight = head.lfHeight * 3 / 2;
+        head.lfWeight = FW_SEMIBOLD;
+        header = CreateFontIndirectW(&head);
         auto child = [&](const wchar_t *cls, DWORD extra, int x, int y, int cx, int cy, int id, HFONT f) {
             HWND c = CreateWindowExW(0, cls, L"", WS_CHILD | WS_VISIBLE | extra, px(x), px(y), px(cx), px(cy), hwnd,
                                      (HMENU)(INT_PTR)id, inst, nullptr);
             SendMessageW(c, WM_SETFONT, (WPARAM)f, TRUE);
             return c;
         };
-        title = child(L"STATIC", SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS, 14, 10, 332, 20, kTitleId, bold);
-        detail = child(L"STATIC", SS_LEFT | SS_NOPREFIX, 14, 32, 332, 36, kDetailId, font);
+        const int textW = kWidth - kLeft - 14;
+        title = child(L"STATIC", SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS, kLeft, kHeaderTop + kHeaderH + 8, textW, 20, kTitleId, bold);
+        detail = child(L"STATIC", SS_LEFT | SS_NOPREFIX, kLeft, kHeaderTop + kHeaderH + 30, textW, 36, kDetailId, font);
         // Not a default button: Enter or Space can't press it.
-        end = child(L"BUTTON", BS_PUSHBUTTON, 236, 74, 110, 28, kEndId, font);
+        end = child(L"BUTTON", BS_PUSHBUTTON, kWidth - 14 - 110, kHeight - 10 - 28, 110, 28, kEndId, font);
         SetWindowTextW(end, L"End session");
-        RECT r{0, 0, px(360), px(112)};
+        RECT r{0, 0, px(kWidth), px(kHeight)};
         AdjustWindowRectExForDpi(&r, style, FALSE, ex, dpi);
         SetWindowPos(hwnd, nullptr, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
         return true;
     }
 
+    int scale(int v) const { return MulDiv(v, (int)GetDpiForWindow(hwnd), 96); }
+
+    void paint(HDC dc) {
+        RECT client;
+        GetClientRect(hwnd, &client);
+        DrawBrandStrip(dc, client, *brand, scale(kStrip));
+        const RECT head{scale(kLeft), scale(kHeaderTop), client.right - scale(14), scale(kHeaderTop + kHeaderH)};
+        DrawBrandHeader(dc, head, *brand, logo.get(), header);
+    }
+
+    // A new brand (configure): the title bar, the logo and the strip follow.
+    void applyBrand() {
+        const uint64_t v = BrandVersion();
+        if (v == brandShown) return;
+        brandShown = v;
+        brand = CurrentBrand();
+        logo = LoadBrandLogo(brand->logoPath, scale(kWidth - kLeft - 14), scale(kHeaderH));
+        SetWindowTextW(hwnd, BrandTitle(*brand).c_str());
+        InvalidateRect(hwnd, nullptr, TRUE);
+    }
+
     void refresh() {
+        applyBrand();
         std::vector<NoticeEntry> want;
         bool hide;
         {
@@ -190,8 +221,10 @@ struct SessionNotice::Impl {
             }
             if (IsWindow(hwnd)) DestroyWindow(hwnd);
         }
+        logo.reset();
         if (font) DeleteObject(font);
         if (bold) DeleteObject(bold);
+        if (header) DeleteObject(header);
     }
 };
 
@@ -205,11 +238,13 @@ SessionNotice::~SessionNotice() {
 // Called from one thread (the host's main loop), as the destructor is.
 void SessionNotice::Update(const std::vector<NoticeEntry> &entries, bool hidden) {
     const bool started = p_->thread.joinable();
+    const uint64_t brand = BrandVersion();
     {
         std::lock_guard lock(p_->mu);
-        if (entries == p_->entries && hidden == p_->hidden) return;
+        if (entries == p_->entries && hidden == p_->hidden && brand == p_->brandAsked) return;
         p_->entries = entries;
         p_->hidden = hidden;
+        p_->brandAsked = brand;
         if (!started && entries.empty()) return; // nothing to show yet
         if (p_->posted) return;                  // the refresh on its way reads the new state
         p_->posted = true;

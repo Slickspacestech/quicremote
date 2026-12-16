@@ -21,6 +21,10 @@ int main() {
     CHECK(SessionNotice::Detail({{"Jordan Tech", true}}) == L"They can see the screen and use the mouse and keyboard.");
     CHECK(SessionNotice::Detail({{"Jordan Tech", false}}) == L"They can see the screen.");
     CHECK(SessionNotice::Title({{"", false}}) == L"A technician is connected to this PC");
+    // The technician's own MSP, from the token (on a shared client it isn't the PC's).
+    CHECK(SessionNotice::Title({{"Jordan Tech", true, "Example IT"}}) == L"Jordan Tech from Example IT is connected to this PC");
+    CHECK(SessionNotice::Title({{"", true, "Example IT"}}) == L"A technician from Example IT is connected to this PC");
+    CHECK(!(NoticeEntry{"Ann", true, "A"} == NoticeEntry{"Ann", true, "B"}));
     // UTF-8 names; line breaks and direction overrides never reach the screen.
     CHECK(SessionNotice::Title({{"Zo\xC3\xAB\r\n\xE2\x80\xAE" "evil", false}}) == L"Zoëevil is connected to this PC");
     const std::vector<NoticeEntry> two = {{"Ann", false}, {"Bo", true}};

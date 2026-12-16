@@ -11,9 +11,8 @@ GrantVerifier::~GrantVerifier() {
     if (alg_) BCryptCloseAlgorithmProvider(alg_, 0);
 }
 
-bool GrantVerifier::AddKey(const uint8_t *pub, size_t n, std::string &err) {
+bool GrantVerifier::importKey(const uint8_t *pub, size_t n, BCRYPT_KEY_HANDLE &key, std::string &err) {
     if (n != 65 || pub[0] != 0x04) return err = "a public key is 65 bytes: 04, X, Y (uncompressed P-256)", false;
-    if (keys_.size() >= 4) return err = "at most 4 keys", false;
     if (!alg_ && BCryptOpenAlgorithmProvider(&alg_, BCRYPT_ECDSA_P256_ALGORITHM, nullptr, 0) != 0) {
         alg_ = nullptr;
         return err = "CNG has no ECDSA P-256", false;
@@ -23,23 +22,60 @@ bool GrantVerifier::AddKey(const uint8_t *pub, size_t n, std::string &err) {
     h->dwMagic = BCRYPT_ECDSA_PUBLIC_P256_MAGIC;
     h->cbKey = 32;
     std::memcpy(blob + sizeof *h, pub + 1, 64);
-    BCRYPT_KEY_HANDLE key = nullptr;
+    key = nullptr;
     const NTSTATUS st = BCryptImportKeyPair(alg_, nullptr, BCRYPT_ECCPUBLIC_BLOB, &key, blob, sizeof blob, 0);
     if (st != 0) return err = "not a P-256 public key (CNG refused it)", false;
+    return true;
+}
+
+bool GrantVerifier::AddKey(const uint8_t *pub, size_t n, std::string &err) {
+    std::lock_guard lock(mu_);
+    if (keys_.size() >= 4) return err = "at most 4 keys", false;
+    BCRYPT_KEY_HANDLE key = nullptr;
+    if (!importKey(pub, n, key, err)) return false;
     keys_.push_back(key);
     return true;
 }
 
-bool GrantVerifier::AddKeyHex(const std::string &hex, std::string &err) {
+namespace {
+bool PubOfHex(const std::string &hex, uint8_t (&pub)[65], std::string &err) {
     if (hex.size() != 130) return err = "a public key is 130 hex digits (65 bytes)", false;
-    uint8_t pub[65];
     for (size_t i = 0; i < 65; i++) {
         auto nib = [](char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; };
         const int a = nib(hex[2 * i]), b = nib(hex[2 * i + 1]);
         if (a < 0 || b < 0) return err = "a public key is hex", false;
         pub[i] = (uint8_t)(a << 4 | b);
     }
-    return AddKey(pub, sizeof pub, err);
+    return true;
+}
+} // namespace
+
+bool GrantVerifier::AddKeyHex(const std::string &hex, std::string &err) {
+    uint8_t pub[65];
+    return PubOfHex(hex, pub, err) && AddKey(pub, sizeof pub, err);
+}
+
+bool GrantVerifier::SetKeysHex(const std::vector<std::string> &hex, std::string &err) {
+    if (hex.size() > 4) return err = "at most 4 keys", false;
+    std::vector<BCRYPT_KEY_HANDLE> fresh;
+    std::lock_guard lock(mu_);
+    for (const auto &h : hex) {
+        uint8_t pub[65];
+        BCRYPT_KEY_HANDLE key = nullptr;
+        if (!PubOfHex(h, pub, err) || !importKey(pub, sizeof pub, key, err)) {
+            for (auto k : fresh) BCryptDestroyKey(k);
+            return false;
+        }
+        fresh.push_back(key);
+    }
+    for (auto k : keys_) BCryptDestroyKey(k);
+    keys_ = std::move(fresh);
+    return true;
+}
+
+bool GrantVerifier::HasKeys() const {
+    std::lock_guard lock(mu_);
+    return !keys_.empty();
 }
 
 bool GrantVerifier::Verify(const uint8_t *buf, size_t n, uint64_t kind, uint64_t deviceId, uint64_t nowS, qr_token &out,
@@ -48,6 +84,7 @@ bool GrantVerifier::Verify(const uint8_t *buf, size_t n, uint64_t kind, uint64_t
     const int rc = qr_token_parse(buf, n, &out);
     if (rc == QR_E_UNKNOWN) return why = "the token is from a newer platform than this host understands", false;
     if (rc != QR_OK) return why = "not a session token", false;
+    std::lock_guard lock(mu_);
     if (keys_.empty()) return why = "this host has no platform key", false;
     uint8_t hash[32];
     if (BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, const_cast<PUCHAR>(out.payload), (ULONG)out.payload_len, hash, sizeof hash) != 0)

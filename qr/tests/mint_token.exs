@@ -3,7 +3,8 @@
 #   elixir qr/tests/mint_token.exs --pub
 #       prints the test key's public key (hex), for qr_host --grant-key
 #   elixir qr/tests/mint_token.exs --device 228 [--perms 0x7F] [--approval 0] [--kind 1]
-#       [--ttl 3600] [--not-before-offset 0] [--tech "Test Tech"] [--session HEX32] [--out FILE]
+#       [--ttl 3600] [--not-before-offset 0] [--tech "Test Tech"] [--org "Test MSP"] [--session HEX32]
+#       [--out FILE]
 #       prints (or writes) the token in hex, for QuicRemoteViewer --grant-file
 #
 # The key is derived from --seed (default: the test vectors' key 1), so anyone can mint tokens
@@ -27,7 +28,8 @@ defmodule Mint do
       varint(f.approval) <>
       varint(f.not_before) <>
       varint(f.expires) <>
-      varint(byte_size(f.tech)) <> f.tech
+      varint(byte_size(f.tech)) <> f.tech <>
+      if(f.org == "", do: "", else: varint(byte_size(f.org)) <> f.org)
   end
 
   def sign(payload, priv) do
@@ -56,6 +58,7 @@ end
       ttl: :string,
       not_before_offset: :string,
       tech: :string,
+      org: :string,
       session: :string,
       out: :string
     ]
@@ -81,7 +84,8 @@ else
     approval: Mint.int(Keyword.get(opts, :approval, "0")),
     not_before: now,
     expires: now + Mint.int(Keyword.get(opts, :ttl, "3600")),
-    tech: Keyword.get(opts, :tech, "Test Tech")
+    tech: Keyword.get(opts, :tech, "Test Tech"),
+    org: Keyword.get(opts, :org, "")
   }
 
   p = Mint.payload(f)
