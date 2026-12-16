@@ -68,6 +68,17 @@ struct PtsEntry {
     uint64_t captureUs = 0;
     bool repeat = false;
 };
+// What an encoder was opened for: the device a picture's texture lives on, or the CPU. A
+// texture from another device (upstream's GDI fallback drops its own device mid-capture) or CPU
+// bytes need the encoder reopened, not a failed encode counted against it.
+const void *InputOf(const SourceFrame &f) {
+    static const char cpu = 0;
+    if (!f.nv12) return &cpu;
+    Microsoft::WRL::ComPtr<ID3D11Device> d;
+    f.nv12->GetDevice(&d);
+    return d.Get();
+}
+
 } // namespace
 
 VideoSender::VideoSender(Session &s, uint64_t displayId, OpenSource open, const SenderConfig &cfg)
@@ -320,6 +331,7 @@ void VideoSender::run() {
     HANDLE pace = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     std::unique_ptr<FrameSource> src;
     std::unique_ptr<tv::Encoder> enc;
+    const void *encInput = nullptr; // InputOf the pictures enc was opened for
     std::string impl;
     std::vector<std::string> failed;
     int encodeFailures = 0;      // of the open encoder, in a row
@@ -477,6 +489,12 @@ void VideoSender::run() {
             continue;
         }
 
+        const void *input = InputOf(frame);
+        if (enc && input != encInput) {
+            std::fprintf(stderr, "encoder %s: the pictures now come %s; reopening\n", impl.c_str(),
+                         frame.nv12 ? "from another GPU device" : "as CPU bytes");
+            enc.reset();
+        }
         // A minute on the software encoder after hardware failures: try the hardware again.
         if (enc && softwareSinceUs && now - softwareSinceUs > 60000000) {
             failed.erase(std::remove_if(failed.begin(), failed.end(), [](const std::string &f) { return f.find("software") == std::string::npos; }),
@@ -501,6 +519,7 @@ void VideoSender::run() {
                 continue;
             }
             key = true;
+            encInput = input;
             noFpsCutUntilUs_ = NowUs() + 3000000;
             const bool software = impl.find("software") != std::string::npos;
             if (software && !softwareSinceUs && !failed.empty()) softwareSinceUs = NowUs();

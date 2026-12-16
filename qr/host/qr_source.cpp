@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <cwchar>
 #include <cwctype>
 #include <map>
@@ -73,6 +74,68 @@ public:
     ComPtr<ID3D11Device> probeDev; // made on the first try, kept for the next ones
     uint64_t openUs = 0, nextProbeUs = 0;
     bool probeDisabled = false, softwareAtOpen = false, hardwareProven = false;
+    // Software (GDI) pictures copied to the GPU, so the hardware encoder still takes them: the
+    // lock screen and UAC otherwise cost the software encoder more than a core.
+    ComPtr<ID3D11Device> upDev;
+    ComPtr<ID3D11DeviceContext> upCtx;
+    ComPtr<ID3D11Texture2D> upStage, upTex;
+    bool upDisabled = false;
+
+    void uploadOff(const char *what, HRESULT hr) {
+        upDisabled = true;
+        upTex.Reset();
+        upStage.Reset();
+        std::fprintf(stderr, "capture: %ls software pictures stay on the CPU (%s 0x%08lx)\n", name.c_str(), what, (unsigned long)hr);
+    }
+
+    // The NV12 bytes (pitch = width, the UV plane right after the Y plane) as a GPU texture, or
+    // nullptr to encode them on the CPU as before.
+    ID3D11Texture2D *upload(const uint8_t *nv12) {
+        if (upDisabled || !nv12) return nullptr;
+        const int w = desk->width(), h = desk->height();
+        if (w < 2 || h < 2 || (w & 1) || (h & 1)) return uploadOff("odd size", E_INVALIDARG), nullptr;
+        HRESULT hr = S_OK;
+        if (!upDev) {
+            hr = D3D11CreateDevice(adapter.Get(), adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                                   D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
+                                   &upDev, nullptr, &upCtx);
+            if (FAILED(hr)) return uploadOff("device", hr), nullptr;
+            ComPtr<ID3D10Multithread> guard;
+            if (SUCCEEDED(upCtx.As(&guard))) guard->SetMultithreadProtected(TRUE);
+        }
+        D3D11_TEXTURE2D_DESC have{};
+        if (upTex) upTex->GetDesc(&have);
+        if (!upTex || have.Width != (UINT)w || have.Height != (UINT)h) {
+            upTex.Reset();
+            upStage.Reset();
+            D3D11_TEXTURE2D_DESC d{};
+            d.Width = (UINT)w;
+            d.Height = (UINT)h;
+            d.MipLevels = d.ArraySize = d.SampleDesc.Count = 1;
+            d.Format = DXGI_FORMAT_NV12;
+            d.Usage = D3D11_USAGE_STAGING;
+            d.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+            if (FAILED(hr = upDev->CreateTexture2D(&d, nullptr, &upStage))) return uploadOff("staging texture", hr), nullptr;
+            d.Usage = D3D11_USAGE_DEFAULT;
+            d.CPUAccessFlags = 0;
+            d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE; // as upstream's own NV12 surface
+            if (FAILED(hr = upDev->CreateTexture2D(&d, nullptr, &upTex))) {
+                d.BindFlags = D3D11_BIND_RENDER_TARGET;
+                if (FAILED(hr = upDev->CreateTexture2D(&d, nullptr, &upTex))) return uploadOff("texture", hr), nullptr;
+            }
+            std::fprintf(stderr, "capture: %ls software pictures go to the GPU encoder (%dx%d)\n", name.c_str(), w, h);
+        }
+        D3D11_MAPPED_SUBRESOURCE m{};
+        if (FAILED(hr = upCtx->Map(upStage.Get(), 0, D3D11_MAP_WRITE, 0, &m))) return uploadOff("map", hr), nullptr;
+        auto *dst = static_cast<uint8_t *>(m.pData);
+        for (int y = 0; y < h; y++) std::memcpy(dst + (size_t)y * m.RowPitch, nv12 + (size_t)y * w, (size_t)w);
+        dst += (size_t)m.RowPitch * h; // the UV plane follows the Y plane at the same pitch
+        nv12 += (size_t)w * h;
+        for (int y = 0; y < h / 2; y++) std::memcpy(dst + (size_t)y * m.RowPitch, nv12 + (size_t)y * w, (size_t)w);
+        upCtx->Unmap(upStage.Get(), 0);
+        upCtx->CopyResource(upTex.Get(), upStage.Get());
+        return upTex.Get();
+    }
 
     // Would the hardware path give a picture now? Cheap while DuplicateOutput is still refused
     // (the device is made once); otherwise at most a 30 ms wait for the first frame.
@@ -126,7 +189,7 @@ public:
         g_probeEveryUs[name] = 0;
     }
 
-    ID3D11Device *Device() const override { return desk->device(); }
+    ID3D11Device *Device() const override { return desk->device() ? desk->device() : upDev.Get(); }
     UINT Vendor() const override { return vendor; }
     int Width() const override { return desk->width(); }
     int Height() const override { return desk->height(); }
@@ -147,6 +210,10 @@ public:
             noteHardwareFrame();
             last.nv12 = desk->texture();
             last.nv12Data = desk->nv12Data();
+            if (ID3D11Texture2D *tex = desk->isSoftwareCapture() ? upload(last.nv12Data) : nullptr) {
+                last.nv12 = tex;
+                last.nv12Data = nullptr;
+            }
             last.captureUs = NowUs();
             out = last;
             return SourceResult::Frame;

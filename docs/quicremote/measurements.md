@@ -324,6 +324,20 @@ so the sound doesn't stay late. Between the test laptops, the SYSTEM service's r
 capture (the PC playing digital silence from session 0 through `qr_playtest`) sent 750 packets
 in 15 s, all played, none lost.
 
+## Lock screen on the GPU encoder (build 13)
+
+The SYSTEM service on a locked laptop (2560x1440, Intel UHD) has to capture with GDI. Until
+build 12 those pictures were also encoded on the CPU; build 13 copies them to a GPU texture for
+the hardware encoder. Headless viewer on the other laptop, 45 s, the lock screen showing:
+
+| Build | Encoder | qr_host CPU | Encode p50 | New pictures/s | Glass |
+|---|---|---|---|---|---|
+| 11–12 | software | about 115% of a core | n/a | about 10 | n/a |
+| 13 | h264_mf (GPU) | 13–27% of a core | 8–11 ms | 9.3 | drawn p50 13.3 ms after capture |
+
+The first picture after a switch to GDI takes about 1.8 s while the host measures its encoders;
+the choice is cached per adapter and size, so the next switch is quick.
+
 ## Open items
 
 - **Thin links.** The frame rate now steps down (item 11). Dropping to 720p is still open, and

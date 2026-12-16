@@ -99,6 +99,8 @@ Several displays at once (build 9):
 
 Capture as SYSTEM (build 11): **upstream falls back to GDI for good** once DuplicateOutput is refused, and as SYSTEM it is refused (E_ACCESSDENIED) on a locked session; a second monitor may accept duplication and never deliver a frame, which upstream also turns into GDI mid-capture. `DesktopSource` (qr_source.cpp) tries DuplicateOutput + AcquireNextFrame on a probe device every 2 s while a display is in software and reopens when a picture comes out; each reopen it causes doubles the wait (per display, to 64 s) until hardware has run 30 s. Don't trust a source's name taken at open: upstream switches mid-source (the sender re-reads `Name()` per frame).
 
+GDI pictures on the GPU encoder (build 13): upstream **drops its D3D device** when it falls back to GDI and hands out CPU NV12 bytes, which went to the software encoder (about 115% of a core for the 1440p lock screen). `DesktopSource::upload` copies them through a staging texture into its own NV12 texture (own device on the display's adapter), so `selectEncoder` gets the hardware MFT (15–25% of a core); any failure turns the upload off for that source and the bytes go to the CPU encoder as before. The sender reopens its encoder when the pictures' input changes (`InputOf`: another device, or CPU bytes) instead of feeding one device's texture to another's encoder.
+
 Sound (build 12, `qr_audio_sender.cpp`, `qr_audio_player.cpp`, `common/qr_audio_jitter.h`):
 
 - **Off until the viewer asks** (AUDIO on), per session; the host captures nothing before that. Needs `QR_PERM_AUDIO` (the secret, for now) and `QR_FEATURE_AUDIO`.
