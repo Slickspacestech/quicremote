@@ -9,13 +9,15 @@
 //           [--once] [--seconds N] [--bbr] [--log-adapt] [--gpu-priority normal|high|realtime]
 //           [--control | --secret HEX] [--log-input] [--copy-files PATH;PATH] [--log PATH]
 //           [--files-to DIR] [--no-bulk-pacing] [--displays-change S:N] [--audio-tone] [--no-encoder-warmup]
+//           [--no-notice]
 //   qr_host --install-service ARGS | --uninstall-service      (see qr_service.h)
 //
 // --control: let a viewer drive the mouse and keyboard, paste keystrokes, share the clipboard
 // and send files both ways, if it presents the secret printed at start ("control-secret <hex>")
 // as its --secret; --secret HEX sets that secret instead of making one. Without either, every
 // viewer only watches. This stands in for the platform's signed grants until phase 4.
-// --log-input prints each input event, clipboard change and file. Files from the viewer go to
+// While a technician is connected the PC shows who, with an "End session" button (qr_notice.h);
+// --no-notice leaves it out (the synthetic source never shows it). --log-input prints each input event, clipboard change and file. Files from the viewer go to
 // the signed-in user's Downloads folder (as the service: read and written as that user, and
 // refused at the sign-in screen, where nobody is). --log appends everything printed to PATH. --copy-files puts those files on this PC's clipboard
 // as File Explorer's Copy does, for testing the viewer's "get the copied files". --files-to saves
@@ -55,6 +57,7 @@
 #include "qr_ctl.h"
 #include "qr_relay.h"
 #include "qr_grant.h"
+#include "qr_notice.h"
 #include "qr_privacy.h"
 #include "qr_clipboard.h"
 #include "qr_files.h"
@@ -147,6 +150,7 @@ struct Args {
     bool encoderWarmup = true; // pick each display's encoder at start, not when the first viewer comes
     int askSeconds = 45;       // Ask first: how long the PC's user has to answer
     bool noListen = false;     // no listener of its own: sessions only through op=listen (managed)
+    bool noNotice = false;     // --no-notice: no "connected" notice on the PC
     uintptr_t controlHandle = 0; // from the service: its end of the control pipe (qr_ctl.h)
     std::string controlPipe;   // tests: serve the control protocol on this pipe name
 };
@@ -171,6 +175,7 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--audio-tone") a.audioTone = true;
         else if (k == "--no-encoder-warmup") a.encoderWarmup = false;
         else if (k == "--no-listen") a.noListen = true;
+        else if (k == "--no-notice") a.noNotice = true;
         else if (!val(v)) return false;
         else if (k == "--secret") a.secret = v;
         else if (k == "--device-id") a.deviceId = _strtoui64(v.c_str(), nullptr, 10);
@@ -332,6 +337,39 @@ struct Host : SessionHandler {
     };
     std::vector<Entry> sessions; // each held (Retain) until main drops it
     std::atomic<int> connections{0}, closedCount{0};
+    std::unique_ptr<SessionNotice> sessionNotice; // the PC's "connected" notice (desktop source)
+    std::atomic<bool> endAtPc{false};             // its End was clicked
+
+    // Main thread: the notice shows who is connected now (granted, not being closed). Its End
+    // ends every session the way the platform's end does: the viewer is told why, then closed.
+    void updateNotice() {
+        if (!sessionNotice) return;
+        std::vector<NoticeEntry> now;
+        const bool end = endAtPc.exchange(false);
+        {
+            std::lock_guard lock(mu);
+            if (end) {
+                const std::string why = "the person at the PC ended the session";
+                qr_msg x{};
+                x.type = QR_MSG_ERROR;
+                x.u.error.code = QR_ERR_ENDED;
+                x.u.error.message = {(const uint8_t *)why.data(), why.size()};
+                for (auto &e : sessions)
+                    if (e.perms && e.closeAt == std::chrono::steady_clock::time_point{}) {
+                        e.s->SendControl(x);
+                        e.refused = true;
+                        e.closeCode = QR_ERR_ENDED;
+                        e.closeAt = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+                        if (e.via) e.via->ending = true;
+                    }
+                std::printf("the person at the PC ended the session\n");
+                std::fflush(stdout);
+            }
+            for (const auto &e : sessions)
+                if (e.perms && !e.refused) now.push_back({e.tech, (e.perms & QR_PERM_CONTROL) != 0});
+        }
+        sessionNotice->Update(now, PrivacyOn());
+    }
 
     // Each display gets the id it had before (by Windows' name for it), a new one if it is new.
     void nameDisplays(std::vector<DisplayInfo> &list) {
@@ -1214,7 +1252,8 @@ int main(int argc, char **argv) {
                              "               [--seconds N] [--bbr] [--log-adapt] [--max-bitrate 20000000]\n"
                              "               [--vbv-frames 1] [--capture-min-ms MS] [--source-fps N]\n"
                              "               [--gpu-priority normal|high|realtime] [--control | --secret HEX] [--log-input]\n"
-                             "               [--copy-files PATH;PATH] [--device-id N --grant-key HEX [--grant-key HEX]]\n");
+                             "               [--copy-files PATH;PATH] [--device-id N --grant-key HEX [--grant-key HEX]]\n"
+                             "               [--no-notice]\n");
         return 2;
     }
     if (!a.log.empty()) LogTo(a.log);
@@ -1353,9 +1392,11 @@ int main(int argc, char **argv) {
     const auto start = std::chrono::steady_clock::now();
     auto lastStats = start;
     int rc = 0;
+    if (a.source == "desktop" && !a.noNotice) host.sessionNotice = std::make_unique<SessionNotice>([&host] { host.endAtPc = true; });
     for (;;) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         host.reap();
+        host.updateNotice();
         auto now = std::chrono::steady_clock::now();
         if (now - lastStats >= std::chrono::seconds(2)) {
             host.printStats(cpu);

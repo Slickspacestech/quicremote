@@ -1,0 +1,37 @@
+// The PC's "connected" notice: what it says (no window is made here). SPDX-License-Identifier: AGPL-3.0-or-later
+#include "qr_notice.h"
+
+#include <cstdio>
+#include <cstdlib>
+
+#define CHECK(c)                                                                \
+    do {                                                                        \
+        if (!(c)) {                                                             \
+            std::fprintf(stderr, "%s:%d: CHECK(%s)\n", __FILE__, __LINE__, #c); \
+            std::exit(1);                                                       \
+        }                                                                       \
+    } while (0)
+
+using qr::NoticeEntry;
+using qr::SessionNotice;
+
+int main() {
+    CHECK(SessionNotice::Title({}).empty() && SessionNotice::Detail({}).empty());
+    CHECK(SessionNotice::Title({{"Jordan Tech", true}}) == L"Jordan Tech is connected to this PC");
+    CHECK(SessionNotice::Detail({{"Jordan Tech", true}}) == L"They can see the screen and use the mouse and keyboard.");
+    CHECK(SessionNotice::Detail({{"Jordan Tech", false}}) == L"They can see the screen.");
+    CHECK(SessionNotice::Title({{"", false}}) == L"A technician is connected to this PC");
+    // UTF-8 names; line breaks and direction overrides never reach the screen.
+    CHECK(SessionNotice::Title({{"Zo\xC3\xAB\r\n\xE2\x80\xAE" "evil", false}}) == L"Zoëevil is connected to this PC");
+    const std::vector<NoticeEntry> two = {{"Ann", false}, {"Bo", true}};
+    CHECK(SessionNotice::Title(two) == L"2 technicians are connected to this PC");
+    CHECK(SessionNotice::Detail(two) == L"Ann, Bo. They can see the screen and use the mouse and keyboard.");
+    // Nothing to show: no window, no thread.
+    {
+        SessionNotice n(nullptr);
+        n.Update({}, false);
+        n.Update({}, true);
+    }
+    std::printf("test_notice: ok\n");
+    return 0;
+}

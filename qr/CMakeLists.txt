@@ -12,7 +12,7 @@ project(QuicRemoteCore LANGUAGES C CXX)
 
 # The test kit's build number is the minor version: bump it with each kit (status reports it,
 # so the platform knows what a PC's host can do).
-set(QR_VERSION "0.19.0")
+set(QR_VERSION "0.20.0")
 
 option(QR_BUILD_TESTS "Build QuicRemote core tests" ON)
 option(QR_ASAN "Build with AddressSanitizer" OFF)
@@ -199,7 +199,7 @@ if(QR_TRANSPORT AND WIN32)
   qr_strict(qr_common)
 
   # ---- host: frame sources, the capture -> encode -> QUIC sender, qr_host ----
-  add_library(qr_host_core STATIC host/qr_source.cpp host/qr_sender.cpp host/qr_input.cpp host/qr_service.cpp host/qr_audio_sender.cpp host/qr_privacy.cpp host/qr_grant.cpp host/qr_ask.cpp host/qr_ctl.cpp)
+  add_library(qr_host_core STATIC host/qr_source.cpp host/qr_sender.cpp host/qr_input.cpp host/qr_service.cpp host/qr_audio_sender.cpp host/qr_privacy.cpp host/qr_grant.cpp host/qr_ask.cpp host/qr_ctl.cpp host/qr_notice.cpp)
   target_include_directories(qr_host_core PUBLIC host)
   target_link_libraries(qr_host_core PUBLIC qr_transport qr_common qr_upstream_media qr_bench d2d1 dwrite wtsapi32 advapi32)
   qr_strict(qr_host_core)
@@ -294,6 +294,12 @@ if(QR_BUILD_TESTS)
     target_link_libraries(test_link PRIVATE qr_protocol bcrypt advapi32)
     qr_strict(test_link)
     add_test(NAME test_link COMMAND test_link)
+
+    add_executable(test_notice tests/test_notice.cpp host/qr_notice.cpp)
+    target_include_directories(test_notice PRIVATE host)
+    target_link_libraries(test_notice PRIVATE user32)
+    qr_strict(test_notice)
+    add_test(NAME test_notice COMMAND test_notice)
 
     add_executable(test_files tests/test_files.cpp)
     target_link_libraries(test_files PRIVATE qr_common)

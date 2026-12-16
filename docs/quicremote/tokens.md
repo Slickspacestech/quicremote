@@ -185,4 +185,17 @@ got the lock screen at 2560x1440; `session_end` closed both.
   signs the tokens, mints the relay's, pushes `rd_session_start` / `rd_session_end` to the agent
   and hands the technician the link above.
 - **An installer** for the viewer that registers the links with the platform's key.
-- **The technician's name on the PC** (the privacy notice and a "connected" notice).
+- **The technician's name in the privacy notice** (it says "your technician").
+
+## On the PC during a session (build 20)
+
+While a technician is connected the PC shows a small notice at the bottom right of its main
+display (`qr_notice.cpp`): who is connected (the name from the platform's token, or "A
+technician"), whether they can use the mouse and keyboard, and **End session**. Like the Ask-first
+prompt it never takes the keyboard focus and has no default button; it can be dragged but not
+closed. It stays in the picture, so the technician sees it and doesn't click it by accident. It
+is hidden while privacy mode covers the screens and goes when the last technician leaves.
+
+End session ends every session the way the platform's `session_end` does: the viewer gets
+`QR_ERR_ENDED` "the person at the PC ended the session" and closes 2 s later. The host shows the
+notice only with the desktop source; `--no-notice` leaves it out.
