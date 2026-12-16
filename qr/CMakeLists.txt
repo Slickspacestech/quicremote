@@ -149,7 +149,7 @@ if(QR_TRANSPORT AND WIN32)
   qr_strict(qr_host_core)
 
   add_executable(qr_host host/qr_host_main.cpp)
-  target_link_libraries(qr_host PRIVATE qr_host_core)
+  target_link_libraries(qr_host PRIVATE qr_host_core winmm)
   qr_strict(qr_host)
   qr_with_msquic(qr_host)
 
@@ -160,7 +160,7 @@ if(QR_TRANSPORT AND WIN32)
   qr_strict(qr_viewer_core)
 
   add_executable(QuicRemoteViewer viewer/qr_viewer_main.cpp)
-  target_link_libraries(QuicRemoteViewer PRIVATE qr_viewer_core user32 shcore)
+  target_link_libraries(QuicRemoteViewer PRIVATE qr_viewer_core user32 shcore winmm)
   qr_strict(QuicRemoteViewer)
   qr_with_msquic(QuicRemoteViewer)
 

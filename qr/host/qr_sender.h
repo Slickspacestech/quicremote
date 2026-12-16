@@ -34,7 +34,8 @@ struct SenderConfig {
 struct SenderStats {
     std::string source, encoder, error;
     int width = 0, height = 0, bitrate = 0;
-    uint64_t encoded = 0, repeats = 0, keyframes = 0, skipped = 0, bytes = 0;
+    uint64_t encoded = 0, repeats = 0, keyframes = 0, bytes = 0;
+    uint64_t skipped = 0; // pictures replaced by a newer one before they could be sent
     uint64_t delivered = 0, undelivered = 0;
     // Over the last stats window (about 1 s):
     double encodeMsP50 = 0, encodeMsP95 = 0; // capture -> packet out of the encoder
@@ -75,7 +76,17 @@ private:
     // Rate control state, sender thread only (plus acked bytes under mu_).
     int bitrate_ = 0;
     uint64_t minAckUs_ = UINT64_MAX, ackedFrames_ = 0; // since the last adapt step
-    uint64_t lastAdaptUs_ = 0, lastDecreaseUs_ = 0, adaptBytes_ = 0, skippedAtAdapt_ = 0, lostAtAdapt_ = 0, sentPktsAtAdapt_ = 0;
+    int stalledWindows_ = 0;                            // adapt steps in a row with skips and ~no acks
+    int cleanWindows_ = 0;                              // adapt steps in a row with acks and nothing wrong
+    int cutFrom_ = 0;                                   // the bitrate before the current run of cuts
+    uint64_t cutStartUs_ = 0;                           // when that run began
+    bool cutNearStall_ = false;                         // a stall came in or just before it
+    bool cutLossy_ = false;                             // a packet was lost during it
+    uint64_t lastStallUs_ = 0;                          // the last adapt step that was a stall
+    int restoredFrom_ = 0;                              // the clean rate before the last restore
+    uint64_t restoredUs_ = 0, noRestoreUntilUs_ = 0;
+    uint64_t lastAdaptUs_ = 0, lastDecreaseUs_ = 0, adaptBytes_ = 0, lostAtAdapt_ = 0, sentPktsAtAdapt_ = 0;
+    uint64_t blocked_ = 0, blockedAtAdapt_ = 0; // capture-loop passes with a picture held back by the link
 };
 
 } // namespace qr

@@ -4,6 +4,7 @@
 #include "media/Encoder.h"
 #include "qr_h264.h"
 
+#include <windows.h>
 #include <roapi.h>
 
 #include <algorithm>
@@ -28,6 +29,20 @@ uint64_t still_interval_us(int settleRemaining) {
     static const int kSettleMs[6] = {35, 50, 70, 95, 120, 150};
     if (settleRemaining > 0) return (uint64_t)kSettleMs[std::clamp(6 - settleRemaining, 0, 5)] * 1000;
     return 250000;
+}
+
+// A plain sleep rounds up to the system tick (15.6 ms unless something raised the timer
+// resolution), which would turn a 16.7 ms frame interval into 31 ms.
+void sleep_us(HANDLE timer, uint64_t us) {
+    if (timer) {
+        LARGE_INTEGER due;
+        due.QuadPart = -(LONGLONG)(us * 10);
+        if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
+            WaitForSingleObject(timer, INFINITE);
+            return;
+        }
+    }
+    std::this_thread::sleep_for(std::chrono::microseconds(us));
 }
 
 struct PtsEntry {
@@ -83,13 +98,27 @@ SenderStats VideoSender::Stats() {
     return stats_;
 }
 
-// Every 250 ms. Congestion is a standing queue (even the quickest frame waits well beyond the
-// path's minimum round trip), a send pipe so full that a capture was skipped, or heavy loss. Random loss
-// alone is not: QUIC repairs it, and backing off for it starves a lossy Wi-Fi link for
-// nothing. On congestion, drop to 85% of what the link delivered (at most -30% a step), then
-// hold for a few round trips while the queue drains instead of cutting again for the same
-// queue. Grow while the encoder uses most of its budget: 8% a step for 5 s after a cut, 15%
-// after that, so a link that recovers is used again within seconds.
+// Every 250 ms. Congestion is any of:
+//   - a standing queue: even the quickest frame waits well beyond the path's minimum RTT;
+//   - a picture held back by a full send pipe while frames still come back: the link
+//     carries less than is sent;
+//   - loss over 10%;
+//   - a link that stops delivering for over a second.
+// Random loss alone is not: QUIC repairs it, and backing off for it starves a lossy Wi-Fi link
+// for nothing. Nor is a short stall, when almost nothing comes back: Wi-Fi and mobile links
+// stall for a few hundred ms whatever is sent (a remote test saw ack delays jump from 45 to
+// 175 ms at 0.3 Mbit/s as often as at 12), and the backlog then arrives at once. Cutting for
+// each stall kept the bitrate at a quarter of what the link carried.
+//
+// On congestion, drop to 85% of what the link delivered (at most -30% a step), then hold for a
+// few round trips while the queue drains instead of cutting again for the same queue. The
+// frames that sat through a stall still arrive late and look like a queue, so a run of cuts
+// with a stall in or next to it, all within 3 s and never losing over 2%, is undone once the
+// link has been clean for two windows (a stall's first cut often comes a window before the
+// stall shows; a stall delays packets, an overflowing queue drops them). If going back
+// brings the queue back within a second, the rate that was clean stays, and there are no such
+// restores for 20 s. Otherwise the rate climbs while the encoder uses most of its budget: 8% a
+// step for 5 s after a cut, 15% after that.
 void VideoSender::adapt(uint64_t now, void *encoderPtr) {
     if (!cfg_.adapt || now - lastAdaptUs_ < 250000) return;
     auto *encoder = static_cast<tv::Encoder *>(encoderPtr);
@@ -97,12 +126,12 @@ void VideoSender::adapt(uint64_t now, void *encoderPtr) {
     lastAdaptUs_ = now;
     LinkStats ls;
     bool haveStats = s_.Stats(ls);
-    uint64_t skipped, acked, minAck, ackedFrames;
+    uint64_t blocked, acked, minAck, ackedFrames;
     double usedBps;
     {
         std::lock_guard lock(mu_);
-        skipped = stats_.skipped - skippedAtAdapt_;
-        skippedAtAdapt_ = stats_.skipped;
+        blocked = blocked_ - blockedAtAdapt_;
+        blockedAtAdapt_ = blocked_;
         acked = adaptBytes_;
         adaptBytes_ = 0;
         usedBps = (double)acked * 8 / secs;
@@ -126,24 +155,75 @@ void VideoSender::adapt(uint64_t now, void *encoderPtr) {
     const uint64_t queueUs = haveStats && ls.minRttUs && ackedFrames >= 3 && minAck > ls.minRttUs ? minAck - ls.minRttUs : 0;
     const bool queueing = queueUs > std::max<uint64_t>(15000, ls.minRttUs / 2);
     const bool heavyLoss = sentDelta >= 50 && lostDelta * 10 > sentDelta;
+    // Over 2%: more than a lossy Wi-Fi link's random loss, which QUIC repairs.
+    const bool lossy = lostDelta * 50 > sentDelta;
+    // Held back while almost nothing is acknowledged: the link has stopped, which says nothing
+    // about its capacity. A link that is only too slow still delivers about what it can, half
+    // the bitrate or more in the bench runs; a stall delivered 1-7%. Its first window is never
+    // quite empty, because what was sent just before it still arrives. For half a second
+    // after, a full pipe is its backlog draining, not the link falling behind. A real drop in
+    // capacity shows as a queue instead, and a queue that overflows loses packets: deliveries
+    // collapse then too (33% loss on a 5 Mbit/s bench link), so a lossy window is no stall.
+    // Nor is one with a big frame still crossing: a frame counts as delivered only when all of
+    // it is, and a keyframe takes ~0.4 s over 2 Mbit/s. A stall holds only the few frames the
+    // send pipe allows, ~0.1 s of bitrate.
+    const Outbound pending = s_.Pending();
+    const bool bigFrameCrossing = (double)pending.bytes * 8 > 0.2 * bitrate_;
+    const bool stalled = blocked && usedBps < 0.3 * bitrate_ && !lossy && !bigFrameCrossing;
+    if (stalled) lastStallUs_ = now;
+    stalledWindows_ = stalled ? stalledWindows_ + 1 : 0;
+    const bool nearStall = lastStallUs_ && now - lastStallUs_ <= 600000;
+    const bool longStall = stalledWindows_ >= 4;
+    const bool behind = blocked && ackedFrames > 0 && !nearStall;
+    if (cutFrom_ && now - cutStartUs_ >= 3000000) cutFrom_ = 0; // too long for a stall
+    if (cutFrom_ && stalled) cutNearStall_ = true;
+    if (cutFrom_ && lossy) cutLossy_ = true;
     const bool holding = lastDecreaseUs_ && now - lastDecreaseUs_ < std::max<uint64_t>(400000, 3 * rtt);
+    const bool congested = queueing || heavyLoss || longStall || behind;
+    cleanWindows_ = !congested && !blocked && ackedFrames >= 3 ? cleanWindows_ + 1 : 0;
     int next = bitrate_;
     const char *why = nullptr;
-    if ((skipped || queueing || heavyLoss) && !holding) {
-        double target = bitrate_ * 0.85;
-        if (usedBps > 0) target = std::min(target, usedBps * 0.85);
-        next = std::max(cfg_.minBitrate, (int)std::max(target, bitrate_ * 0.7));
+    if (congested && !holding) {
+        if (restoredUs_ && now - restoredUs_ < 1000000) {
+            next = restoredFrom_;
+            noRestoreUntilUs_ = now + 20000000;
+            why = "restore undone";
+        } else {
+            if (!cutFrom_) {
+                cutFrom_ = bitrate_;
+                cutStartUs_ = now;
+                cutNearStall_ = nearStall;
+                cutLossy_ = lossy;
+            }
+            double target = bitrate_ * 0.85;
+            if (usedBps > 0) target = std::min(target, usedBps * 0.85);
+            next = std::max(cfg_.minBitrate, (int)std::max(target, bitrate_ * 0.7));
+            why = queueing ? "queueing" : heavyLoss ? "heavy loss" : longStall ? "stalled" : "skipped captures";
+        }
+        restoredUs_ = 0;
         lastDecreaseUs_ = now;
-        why = skipped ? "skipped captures" : queueing ? "queueing" : "heavy loss";
-    } else if (!skipped && !queueing && !heavyLoss && now - lastDecreaseUs_ > 1500000 && usedBps > 0.6 * bitrate_) {
-        const double step = now - lastDecreaseUs_ > 5000000 ? 1.15 : 1.08;
-        next = std::min(cfg_.maxBitrate, (int)(bitrate_ * step));
-        why = "clean";
+    } else {
+        if (cutFrom_ && cleanWindows_ >= 2 && !holding) {
+            if (cutNearStall_ && !cutLossy_ && now >= noRestoreUntilUs_ && cutFrom_ > bitrate_) {
+                restoredFrom_ = bitrate_;
+                restoredUs_ = now;
+                next = cutFrom_;
+                why = "restore";
+            }
+            cutFrom_ = 0;
+        }
+        // A window that only settles a run of cuts can still climb. Under random loss the
+        // cuts come every couple of seconds, and losing a window per cycle cost ~20% bitrate.
+        if (!why && !blocked && !queueing && !heavyLoss && now - lastDecreaseUs_ > 1500000 && usedBps > 0.6 * bitrate_) {
+            const double step = now - lastDecreaseUs_ > 5000000 ? 1.15 : 1.08;
+            next = std::min(cfg_.maxBitrate, (int)(bitrate_ * step));
+            why = "clean";
+        }
     }
     if (cfg_.logAdapt && why && next != bitrate_)
-        std::fprintf(stderr, "adapt %.2f -> %.2f Mbit/s (%s; used %.2f, queue %.1f ms, rtt %.1f ms, lost %llu/%llu, skipped %llu)\n",
+        std::fprintf(stderr, "adapt %.2f -> %.2f Mbit/s (%s; used %.2f, queue %.1f ms, rtt %.1f ms, lost %llu/%llu, blocked %llu)\n",
                      bitrate_ / 1e6, next / 1e6, why, usedBps / 1e6, queueUs / 1000.0, rtt / 1000.0, (unsigned long long)lostDelta,
-                     (unsigned long long)sentDelta, (unsigned long long)skipped);
+                     (unsigned long long)sentDelta, (unsigned long long)blocked);
     if (next != bitrate_) {
         bitrate_ = next;
         if (encoder) encoder->setBitrate(bitrate_);
@@ -155,6 +235,7 @@ void VideoSender::adapt(uint64_t now, void *encoderPtr) {
 void VideoSender::run() {
     HRESULT ro = RoInitialize(RO_INIT_MULTITHREADED);
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    HANDLE pace = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     std::unique_ptr<FrameSource> src;
     std::unique_ptr<tv::Encoder> enc;
     std::string impl;
@@ -163,7 +244,7 @@ void VideoSender::run() {
     size_t ringWrite = 0;
     int64_t lastPts = 0;
     std::vector<uint8_t> au; // the access unit as sent, without filler
-    uint64_t seq = 0, lastSentUs = 0, contentUs = 0;
+    uint64_t seq = 0, lastSentUs = 0, contentUs = 0, nextCaptureUs = 0;
     int settle = 0, errors = 0;
     bool valid = false, dirty = false;
     SourceFrame frame;
@@ -192,10 +273,17 @@ void VideoSender::run() {
             stats_.height = src->Height();
         }
 
-        // How long to wait for a new picture: not at all when one is owed, else until the next
-        // still resend is due (at most one frame interval, so a skip clears quickly).
         uint64_t now = NowUs();
         const uint64_t frameUs = 1000000u / (uint64_t)std::max(1, cfg_.fps);
+        // Hold to the frame rate on a fixed grid, not "an interval after the last picture": a
+        // 100 Hz screen then gives 60 pictures a second (some 10 ms apart, some 20), not 50. A
+        // picture that is owed (a keyframe, one waiting on the link) never waits for the grid.
+        if (valid && !dirty && !keyPending_ && now < nextCaptureUs) {
+            sleep_us(pace, std::min(nextCaptureUs - now, frameUs));
+            now = NowUs();
+        }
+        // How long to wait for a new picture: not at all when one is owed, else until the next
+        // still resend is due (at most one frame interval, so a skip clears quickly).
         unsigned waitMs = 100;
         if (valid) {
             if (dirty || keyPending_) waitMs = 0;
@@ -218,6 +306,10 @@ void VideoSender::run() {
             continue;
         }
         if (r == SourceResult::Frame) {
+            if (dirty) { // the last picture never went out
+                std::lock_guard lock(mu_);
+                stats_.skipped++;
+            }
             frame = f;
             contentUs = f.captureUs;
             valid = dirty = true;
@@ -241,9 +333,9 @@ void VideoSender::run() {
         uint64_t rtt = s_.Stats(ls) && ls.rttUs ? ls.rttUs : 50000;
         uint64_t maxFrames = 4 + rtt / std::max<uint64_t>(1, frameUs);
         if ((uint64_t)out.frames >= maxFrames || (out.oldestSentUs && now - out.oldestSentUs > 2 * rtt + 150000)) {
-            if (dirty) {
+            if (dirty) { // rate control's signal: a picture was ready and the link wasn't
                 std::lock_guard lock(mu_);
-                stats_.skipped++;
+                blocked_++;
             }
             adapt(now, enc.get());
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -316,12 +408,14 @@ void VideoSender::run() {
             continue;
         }
         lastSentUs = now;
+        if (dirty) nextCaptureUs = nextCaptureUs + frameUs > now ? nextCaptureUs + frameUs : now + frameUs;
         if (!dirty && settle > 0) settle--;
         dirty = false;
         adapt(NowUs(), enc.get());
     }
     enc.reset();
     src.reset();
+    if (pace) CloseHandle(pace);
     if (SUCCEEDED(ro)) RoUninitialize();
     done_ = true;
 }

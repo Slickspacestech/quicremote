@@ -14,6 +14,7 @@
 
 #include <d3d10.h>
 #include <shellscalingapi.h>
+#include <timeapi.h>
 
 #include <chrono>
 #include <cstdio>
@@ -24,6 +25,18 @@
 using namespace qr;
 
 namespace {
+// A 1 ms timer for the whole run. The decoder's Media Foundation transform waits on its own
+// threads, and at Windows' default 15.6 ms tick every wait rounds up (the host's AMD encoder
+// went from 12 to 31 ms a frame that way). Windows 11 also ignores the request for a process
+// it thinks nobody sees (a minimized viewer, a headless bench run) unless the process opts out.
+void KeepFineTimers() {
+    PROCESS_POWER_THROTTLING_STATE state{};
+    state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+    state.StateMask = 0; // throttle neither
+    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof state);
+    timeBeginPeriod(1);
+}
 struct Args {
     std::string connect, relay, token, pin, name = "QuicRemote viewer", csv;
     uint64_t display = 0;
@@ -103,6 +116,7 @@ int main(int argc, char **argv) {
         return 2;
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    KeepFineTimers();
     std::vector<uint8_t> pin;
     if (!ParseHex(a.pin, pin) || pin.size() != 32) {
         std::fprintf(stderr, "--pin must be the host's 64-hex-digit fingerprint\n");

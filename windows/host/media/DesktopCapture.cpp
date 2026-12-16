@@ -6,6 +6,13 @@
 
 namespace tv {
 namespace {
+std::atomic<int> g_captureMinUpdateUs{0};
+} // namespace
+
+void setCaptureMinUpdateInterval(int us) { g_captureMinUpdateUs.store(us); }
+int captureMinUpdateInterval() { return g_captureMinUpdateUs.load(); }
+
+namespace {
 const char* querySystemCursorShape() {
     struct Entry { HCURSOR handle; const char* css; };
     static const Entry kCursors[] = {

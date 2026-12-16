@@ -54,6 +54,33 @@ What the table says:
   with motion doesn't fit its budget, and the encoder overshoots. When the viewer gives up on a
   late frame (500 ms), it asks for a keyframe, which is ~100 KB, or 400 ms at 2 Mbit/s.
 
+## Two PCs, first run (build 1)
+
+On 2026-12-15 we ran the real desktop path. The host was a desktop with an AMD Radeon
+integrated GPU and a 3440×1440 screen at 100 Hz. The viewer was a laptop with a 2944×1840
+screen. They were in different places, joined by a WireGuard tunnel across the internet, with a
+ping of 41–400 ms (it swung a lot). Glass to glass, 30 s, while scrolling and dragging windows
+on the host:
+
+| Viewer | p50 | p95 | p99 | max (ms) | new pictures/s |
+|---|---|---|---|---|---|
+| QuicRemote, build 1 | 67.7 | 132.0 | 171.4 | 339.0 | 48 |
+| RustDesk (probably relayed) | 75.0 | 136.3 | 184.4 | 333.6 | 28.5 |
+
+The clock offset between the PCs is good to ±21 ms (half the best round trip), so treat each
+column as ±21 ms. The QuicRemote viewer drew a picture 36.9 ms (p50) after the host took it.
+That is 16.5 ms more than the best one-way time: capture, encode, decode and draw. The network
+made up the rest.
+
+This was not like for like. RustDesk was probably relayed, and its frame rate setting was at
+its default of 30. A LAN run with RustDesk connected directly comes next. The host's log showed
+two problems, both fixed for build 2 (items 6–8 below):
+
+- **48 pictures/s, not 60.** Encoding took 11.6 ms, so the encoder was not the limit. Windows
+  Graphics Capture was holding frames back.
+- **The bitrate swung between 0.4 and 16.8 Mbit/s.** Every stall on the tunnel cut the bitrate,
+  and it took seconds to climb back.
+
 ## What changed because of these runs
 
 Each of these was found here, and each moved the numbers above.
@@ -71,9 +98,9 @@ Each of these was found here, and each moved the numbers above.
    one every 4 s only added bursts, so now there is one every 2 minutes, as a backstop.
 4. **Rate control follows a standing queue, not loss.** At first, any loss or late frame cut the
    bitrate by 20%. At 1% random loss that pinned the host at ~2 Mbit/s with 189 skipped frames.
-   Now a cut needs one of three things:
+   Now a cut needs one of three things (item 8 refines the second):
    - even the quickest frame of a 250 ms window waits well past the path's minimum RTT;
-   - a capture was skipped because the send pipe was full;
+   - a capture was held back because the send pipe was full;
    - loss is over 10%.
 
    After a cut, the controller holds for a few RTTs while the queue drains. The smoothed RTT is
@@ -82,9 +109,71 @@ Each of these was found here, and each moved the numbers above.
    look queued.
 5. **CUBIC stays the default.** msquic's BBR (v1) carries more under heavy random loss, but on a
    stable path it enters ProbeRTT every 10 s. Its minimum RTT refreshes only on a strictly lower
-   sample, and ProbeRTT caps the window at 4 packets for 200 ms or more. With the picture moving,
+   sample, and ProbeRTT caps the window at 4 packets for 200 ms or more. With the picture
+   moving,
    that is a 250 ms stall every 10 s. `--bbr` on both tools switches to BBR, to compare on real
    links.
+
+Items 6–8 came from the first two-PC run, and were then measured on loopback.
+
+6. **1 ms timers, and no power throttling.** AMD's encoder waits on its own threads. At
+   Windows' default 15.6 ms timer tick, one encode took two ticks: 31 ms, about 32 pictures/s.
+   Windows 11 also ignores a process's 1 ms timer request while the process is hidden,
+   minimized or covered. That is why build 1 ran at full speed in a visible console but would
+   not have as a service. Both programs now turn power throttling off for themselves (it also
+   covers timer resolution) and ask for 1 ms. Encode went from 31 ms back to 11–13 ms.
+7. **60 pictures/s on fast screens.** By default, Windows Graphics Capture delivers a frame
+   every 16.7 ms at most. On a 100 Hz screen that lands on every second refresh: 20 ms, 50/s.
+   The host now sets the session's minimum update interval to half a frame (Windows 11 24H2,
+   build 26100, and later; older builds keep the old limit). The sender then captures on a
+   fixed 60/s grid, so a 100 Hz source gives 60 pictures/s, not a drifting rate.
+   `--capture-min-ms`
+   overrides the interval, and `--source-fps` redraws the synthetic scene faster than it is
+   sent.
+8. **Stalls no longer cut the picture for seconds.** A Wi-Fi hiccup or a busy uplink stops the
+   path for a few hundred ms and then delivers the backlog in one burst. Build 1 read each one
+   as a full link: it cut the bitrate, held, and climbed back over seconds. That is the 0.4–16.8
+   Mbit/s swing above. The controller now tells the two apart:
+   - **Stall:** the pipe is full, almost nothing arrives, loss is 2% or less, and no keyframe
+     or other big frame is still crossing.
+   - **Too small:** acks keep arriving while the pipe stays full. That still cuts.
+
+   A run of cuts next to a stall, under 3 s and without loss, returns to its starting bitrate
+   once the link has been clean for half a second. If congestion is back within 1 s, the return
+   is undone and not tried again for 20 s. A stall that lasts a second (4 windows) cuts like
+   congestion. `qr_impair --spike` makes such a link. The table below is 3 runs of 20 s per row,
+   medians, against build 1's controller. Both hosts had the timer fix.
+
+| Link (`qr_impair`) | Mbit/s, build 1 → 2 | drawn p50 (ms) | drawn p95 (ms) |
+|---|---|---|---|
+| direct | 12.96 → 13.09 | 12.0 → 12.1 | 13.7 → 13.5 |
+| 250 ms spikes every 3 s, 44 ms RTT | 3.05 → 8.89 | 41.4 → 42.5 | 285.6 → 285.1 |
+| the same spikes on a 5 Mbit/s cap | 2.45 → 2.88 | 48.1 → 56.4 | 295.3 → 300.5 |
+| 5 Mbit/s cap, 40 ms | 3.31 → 3.35 | 51.9 → 53.3 | 129.1 → 146.2 |
+| 2 Mbit/s cap, 60 ms | 1.14 → 1.17 | 59.8 → 61.5 | 153.3 → 223.3 |
+| 20 → 3 → 20 Mbit/s steps, 30 ms | 4.49 → 4.21 | 32.0 → 32.3 | 127.7 → 103.8 |
+| 40 ms, 1% loss | 5.63 → 4.29 | 43.0 → 42.1 | 106.0 → 107.0 |
+| 40 ms, 5% loss | 1.41 → 1.40 | 43.9 → 44.1 | 124.6 → 114.6 |
+| 80 ms ±10 jitter, 1% loss | 2.86 → 2.58 | 62.8 → 62.5 | 177.7 → 192.1 |
+
+On the spike link, build 2 sends three times the bitrate at the same delay. The p95 there is
+the spikes themselves: 400 ms of every 3 s get 250 ms more delay. On a clean link and under
+5% loss nothing changed.
+
+Three runs per row are not enough to tell a 20% difference from noise on a lossy link. At 1%
+loss, six runs of each build gave 3.6–5.7 Mbit/s (build 1) and 3.8–5.6 (build 2), so the
+5.63 → 4.29 above is not a regression. One rule did cost bitrate. An earlier build 2 spent the
+window that closes a run of cuts without climbing. It got about half the bitrate on the
+jitter link in 5 interleaved runs (1.46 against 2.90 Mbit/s), so the window now climbs too.
+That version also had a lower p95 on the capped links (111.8 at 5 Mbit/s, 142.1 at 2), and
+over the same 5 runs at 2 Mbit/s its p95 median was 158 against 207. On the capped links,
+build 2 now trades some tail for bitrate (open item below). Spikes on a link already near its
+cap cost 8 ms at p50: after each spike the sender goes back to the cap. The max (not shown)
+varies too much to compare over 3 runs.
+
+Without the grid, the sender follows the source. Build 1's sender sends 90 pictures/s from a
+synthetic scene redrawn 100 times a second. Build 2 sends 60.1/s from a 100/s or 144/s source
+at the same delay (drawn p50 12.1 ms).
 
 ## Open items
 
@@ -96,7 +185,16 @@ Each of these was found here, and each moved the numbers above.
 - **BBR.** If msquic is ever built from source, a ProbeRTT that keeps half the window (as in
   BBRv2) would remove the stall.
 - **First picture.** Remember the encoder that won, per machine, instead of test-encoding
-  every candidate at each session start.
+  every candidate at each session start (0.5 s on loopback, 0.9 s on the two-PC run).
+- **Path changes.** The queue test compares against the session's minimum RTT, which never
+  resets. If the route gets longer mid-session (a VPN reconnects, Wi-Fi to LTE), every frame
+  looks queued and the bitrate sinks to the floor. The minimum should be taken over a window
+  (say 10 s), as BBR does.
+- **Capped links.** Build 2 climbs again as soon as a run of cuts is over, and after a stall it
+  goes back to the bitrate it had, even at the link's cap. Under jitter and loss that is
+  right; on a 2–5 Mbit/s link it costs tail delay (p95 above). It could climb back only to
+  just under the last rate that ran without a queue. Bench a change with 5 or more runs per
+  side, old and new alternating: 3 runs mislead.
 
 ## Running it
 
@@ -105,12 +203,27 @@ Each of these was found here, and each moved the numbers above.
 ```powershell
 $bin = "$env:LOCALAPPDATA\QuicRemoteBuild\qr\Release"
 & $bin\qr_host.exe --source synthetic --port 50555 --once     # prints "fingerprint <hex>"
-& $bin\qr_impair.exe --listen 127.0.0.1:50556 --to 127.0.0.1:50555 --delay 20 --loss 1   # optional
-& $bin\QuicRemoteViewer.exe --connect 127.0.0.1:50556 --pin <hex> --headless --seconds 15 --same-clock --stamp --csv frames.csv
+& $bin\qr_impair.exe --listen 127.0.0.1:50556 --to 127.0.0.1:50555 --delay 20 --loss 1   #
+optional
+& $bin\QuicRemoteViewer.exe --connect 127.0.0.1:50556 --pin <hex> --headless --seconds 15
+--same-clock --stamp --csv frames.csv
 ```
 
 `qr_host --log-adapt` prints every bitrate change and its reason. `--fixed-bitrate
 --bitrate N` turns rate control off. `--vbv-frames N` changes the encoder's buffer.
+`--source-fps N` redraws the synthetic scene N times a second, independently of `--fps`, the
+send rate.
+
+`qr_impair` takes `--delay MS` (each way), `--jitter MS`, `--loss PCT`, `--rate KBIT`,
+`--rate-steps A,B,C --step-seconds S` and `--spike MS --spike-every S --spike-len MS`. The
+last adds MS of delay, both ways, for the final `--spike-len` ms of every `--spike-every`
+seconds. Packets keep their order, so the backlog arrives in one burst, as after a Wi-Fi
+stall.
+
+The host's GPU encoder is shared with anything else on that PC. A RustDesk session left
+connected to it slowed our encode from 12 to 31 ms. Check that nothing else is using the
+"video codec" engine (Task Manager's GPU graph, or `Get-Counter '\GPU Engine(*)\Utilization
+Percentage'`) before trusting a run.
 
 ### Between two PCs (real desktop, glass to glass)
 
@@ -119,7 +232,8 @@ Neither tool installs anything. Both are console programs that run in the signed
 On the **host PC**:
 
 ```powershell
-qr_stampwin.exe                    # a barcode window, bottom left, always on top; drag it anywhere
+qr_stampwin.exe                    # a barcode window, bottom left, always on top; drag it
+anywhere
 qr_host.exe --port 50555           # the real desktop; prints the fingerprint
 ```
 

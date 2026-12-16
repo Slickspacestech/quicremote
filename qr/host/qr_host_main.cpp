@@ -4,8 +4,14 @@
 //
 //   qr_host [--source desktop|synthetic] [--port N | --relay H:P --token HEX]
 //           [--fps 60] [--bitrate 6000000] [--fixed-bitrate] [--size 1920x1080] [--no-stamp]
-//           [--max-bitrate 20000000] [--vbv-frames 1]
+//           [--max-bitrate 20000000] [--vbv-frames 1] [--capture-min-ms MS] [--source-fps N]
 //           [--once] [--seconds N] [--bbr] [--log-adapt]
+//
+// --capture-min-ms: the shortest interval Windows Graphics Capture may deliver frames at.
+// Default: half a frame interval, so a 100 or 144 Hz screen is not held to Windows' own
+// 16.7 ms minimum (which gives 50 or 48 pictures a second). 0 keeps Windows' default.
+// --source-fps: how often the synthetic scene is redrawn (default --fps), to stand in for a
+// screen that refreshes faster than the host sends.
 //
 // Prints the certificate fingerprint (the viewer's --pin), then stats every 2 s: frames,
 // bitrate, encode and acknowledgement delay, and this process's CPU use.
@@ -13,6 +19,7 @@
 #include "qr_sender.h"
 
 #include <shellscalingapi.h>
+#include <timeapi.h>
 
 #include <algorithm>
 #include <chrono>
@@ -28,9 +35,26 @@
 using namespace qr;
 
 namespace {
+// A 1 ms timer for the whole run. The encoder Media Foundation transform waits on its own
+// threads, and at Windows' default 15.6 ms tick every wait rounds up: on a loopback bench the
+// AMD encoder went from 12 to 31 ms a frame a few seconds into a run (two ticks) and the host
+// fell to 32 frames a second. Windows 11 also ignores the request for a process it thinks
+// nobody sees (hidden, minimized, occluded) unless the process opts out, as this one does.
+// Upstream's host does the same per session (timeBeginPeriod in windows/host/rtc/Session.cpp).
+void KeepFineTimers() {
+    PROCESS_POWER_THROTTLING_STATE state{};
+    state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+    state.StateMask = 0; // throttle neither
+    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof state);
+    timeBeginPeriod(1);
+}
+
 struct Args {
     std::string source = "desktop", relay, token;
     int port = 0, fps = 60, bitrate = 6000000, maxBitrate = 20000000, vbvFrames = 1, seconds = 0, width = 1920, height = 1080;
+    int sourceFps = 0;
+    double captureMinMs = -1; // -1: half a frame interval
     bool fixed = false, stamp = true, once = false, bbr = false, logAdapt = false;
 };
 
@@ -58,11 +82,13 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--max-bitrate") a.maxBitrate = atoi(v.c_str());
         else if (k == "--vbv-frames") a.vbvFrames = atoi(v.c_str());
         else if (k == "--seconds") a.seconds = atoi(v.c_str());
+        else if (k == "--source-fps") a.sourceFps = atoi(v.c_str());
+        else if (k == "--capture-min-ms") a.captureMinMs = atof(v.c_str());
         else if (k == "--size") {
             if (sscanf_s(v.c_str(), "%dx%d", &a.width, &a.height) != 2) return false;
         } else return false;
     }
-    return (a.source == "desktop" || a.source == "synthetic") && a.fps > 0 && a.fps <= 240;
+    return (a.source == "desktop" || a.source == "synthetic") && a.fps > 0 && a.fps <= 240 && a.sourceFps >= 0 && a.sourceFps <= 1000;
 }
 
 // CPU use of this process since the last call: total = share of the whole machine (what Task
@@ -153,7 +179,7 @@ struct Host : SessionHandler {
                 SyntheticOptions so;
                 so.width = a.width;
                 so.height = a.height;
-                so.fps = a.fps;
+                so.fps = a.sourceFps ? a.sourceFps : a.fps;
                 so.stamp = a.stamp;
                 open = [so](std::string &err) { return OpenSyntheticSource(so, err); };
             } else {
@@ -267,10 +293,12 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "usage: qr_host [--source desktop|synthetic] [--port N | --relay H:P --token HEX] [--fps 60]\n"
                              "               [--bitrate 6000000] [--fixed-bitrate] [--size 1920x1080] [--no-stamp] [--once]\n"
                              "               [--seconds N] [--bbr] [--log-adapt] [--max-bitrate 20000000]\n"
-                             "               [--vbv-frames 1]\n");
+                             "               [--vbv-frames 1] [--capture-min-ms MS] [--source-fps N]\n");
         return 2;
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    KeepFineTimers();
+    tv::setCaptureMinUpdateInterval(a.captureMinMs < 0 ? 500000 / a.fps : (int)(a.captureMinMs * 1000));
     std::string err;
     Host host;
     host.a = a;

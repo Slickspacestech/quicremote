@@ -186,6 +186,15 @@ class GraphicsCapture {
             hr = session3->put_IsBorderRequired(FALSE);
             if (FAILED(hr)) return fail("WGC IsBorderRequired", hr);
         }
+        // QuicRemote (setCaptureMinUpdateInterval): best effort, builds before 26100 lack it.
+        if (const int minUpdateUs = captureMinUpdateInterval(); minUpdateUs > 0) {
+            ComPtr<ABI::Windows::Graphics::Capture::IGraphicsCaptureSession5> session5;
+            if (SUCCEEDED(session_.As(&session5)) && session5) {
+                ABI::Windows::Foundation::TimeSpan interval{};
+                interval.Duration = static_cast<INT64>(minUpdateUs) * 10;
+                session5->put_MinUpdateInterval(interval);
+            }
+        }
 
         frameEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (!frameEvent_) {

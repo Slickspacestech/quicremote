@@ -42,6 +42,13 @@ inline bool setHrError(HRESULT result, const char* operation, std::string* err) 
 
 enum class CaptureResult { Timeout, Frame, Recreate, DesktopSwitch, Error };
 
+// QuicRemote: shortest interval between Windows Graphics Capture frames, in microseconds, for
+// captures opened after this call (0 keeps the OS default of about 16.7 ms). With that default a
+// 100 Hz screen is captured at every second refresh, 50 frames a second, and a 144 Hz one at 48.
+// Needs Windows 11 24H2 (build 26100); older builds keep their default.
+void setCaptureMinUpdateInterval(int us);
+int captureMinUpdateInterval();
+
 class Desktop {
 public:
     static std::unique_ptr<Desktop> create(const Display& display, std::string* err = nullptr,

@@ -3,7 +3,7 @@
 //
 //   qr_impair --listen IP:PORT --to IP:PORT [--delay MS] [--jitter MS] [--loss PCT]
 //             [--rate KBIT] [--queue MS] [--rate-steps K1,K2,... --step-seconds N]
-//             [--seconds N] [--seed N]
+//             [--spike MS [--spike-every S] [--spike-len MS]] [--seconds N] [--seed N]
 //
 // The viewer connects to --listen; packets go on to --to (the host or the relay) and the
 // answers come back. Both directions get the same treatment:
@@ -12,6 +12,9 @@
 //   --loss    random loss, percent
 //   --rate    bottleneck bandwidth in kbit/s, with a drop-tail queue of --queue ms (default 100)
 //   --rate-steps  bandwidth changes every --step-seconds (e.g. 20000,3000,20000)
+//   --spike   extra delay for --spike-len ms (default 400) every --spike-every s (default 4),
+//             whatever the traffic: a Wi-Fi or mobile link that stalls and then delivers the
+//             backlog at once. Packets stay in order, so the ones behind a spike arrive in a burst
 // One viewer at a time: the latest sender to --listen is the client.
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -101,7 +104,15 @@ struct Cfg {
     double delayMs = 0, jitterMs = 0, lossPct = 0, queueMs = 100;
     std::vector<double> rates; // kbit/s; 0 = unlimited
     double stepSeconds = 10;
+    double spikeMs = 0, spikeEverySec = 4, spikeLenMs = 400;
 };
+
+// The spike sits at the end of each period, so the first one comes after a clean start.
+bool in_spike(const Cfg &c, uint64_t sinceStartUs) {
+    if (c.spikeMs <= 0) return false;
+    const uint64_t period = (uint64_t)(std::max(0.1, c.spikeEverySec) * 1e6);
+    return (double)(sinceStartUs % period) >= (double)period - c.spikeLenMs * 1000.0;
+}
 
 double rate_at(const Cfg &c, uint64_t sinceStartUs) {
     if (c.rates.empty()) return 0;
@@ -109,7 +120,7 @@ double rate_at(const Cfg &c, uint64_t sinceStartUs) {
     return c.rates[std::min(i, c.rates.size() - 1)];
 }
 
-void enqueue(Direction &d, const Cfg &c, double rateKbit, const char *data, int n, uint64_t now) {
+void enqueue(Direction &d, const Cfg &c, double rateKbit, bool spike, const char *data, int n, uint64_t now) {
     d.in++;
     if (c.lossPct > 0 && rnd() * 100.0 < c.lossPct) {
         d.lost++;
@@ -125,7 +136,7 @@ void enqueue(Direction &d, const Cfg &c, double rateKbit, const char *data, int 
         depart = start + (uint64_t)((double)n * 8.0 * 1000.0 / rateKbit); // n bits / (kbit/s) in us
         d.linkFreeAt = depart;
     }
-    uint64_t at = depart + (uint64_t)(c.delayMs * 1000.0 + rnd() * c.jitterMs * 1000.0);
+    uint64_t at = depart + (uint64_t)(c.delayMs * 1000.0 + rnd() * c.jitterMs * 1000.0 + (spike ? c.spikeMs * 1000.0 : 0));
     at = std::max(at, d.lastAt); // jitter without reordering
     d.lastAt = at;
     d.q.push_back({at, std::vector<char>(data, data + n)});
@@ -160,6 +171,9 @@ int main(int argc, char **argv) {
                 p = e + 1;
             }
         } else if (k == "--step-seconds") c.stepSeconds = atof(v.c_str());
+        else if (k == "--spike") c.spikeMs = atof(v.c_str());
+        else if (k == "--spike-every") c.spikeEverySec = atof(v.c_str());
+        else if (k == "--spike-len") c.spikeLenMs = atof(v.c_str());
         else if (k == "--seconds") seconds = atoi(v.c_str());
         else if (k == "--seed") rng_state = strtoull(v.c_str(), nullptr, 10) | 1;
         else {
@@ -169,7 +183,8 @@ int main(int argc, char **argv) {
     }
     if (listen.empty() || to.empty()) {
         std::fprintf(stderr, "usage: qr_impair --listen IP:PORT --to IP:PORT [--delay MS] [--jitter MS] [--loss PCT] [--rate KBIT]\n"
-                             "                 [--queue MS] [--rate-steps K1,K2,.. --step-seconds N] [--seconds N] [--seed N]\n");
+                             "                 [--queue MS] [--rate-steps K1,K2,.. --step-seconds N]\n"
+                             "                 [--spike MS [--spike-every S] [--spike-len MS]] [--seconds N] [--seed N]\n");
         return 2;
     }
     WSADATA wsa;
@@ -190,6 +205,8 @@ int main(int argc, char **argv) {
     std::printf("qr_impair: %s -> %s, delay %.0f ms + jitter %.0f ms, loss %.1f%%, rate %s kbit/s, queue %.0f ms\n", listen.c_str(),
                 to.c_str(), c.delayMs, c.jitterMs, c.lossPct, c.rates.empty() ? "unlimited" : std::to_string((long long)c.rates[0]).c_str(),
                 c.queueMs);
+    if (c.spikeMs > 0)
+        std::printf("qr_impair: +%.0f ms for %.0f ms every %.1f s\n", c.spikeMs, c.spikeLenMs, c.spikeEverySec);
     std::fflush(stdout);
     Direction up{"viewer->host"}, down{"host->viewer"};
     const uint64_t start = now_us();
@@ -216,6 +233,7 @@ int main(int argc, char **argv) {
         if (WSAPoll(fds, 2, waitMs) <= 0) continue;
         now = now_us();
         double rate = rate_at(c, now - start);
+        bool spike = in_spike(c, now - start);
         for (;;) {
             sockaddr_storage from{};
             int fl = sizeof from;
@@ -223,14 +241,14 @@ int main(int argc, char **argv) {
             if (n < 0) break;
             client = from;
             clientLen = fl;
-            enqueue(up, c, rate, buf, n, now);
+            enqueue(up, c, rate, spike, buf, n, now);
         }
         for (;;) {
             sockaddr_storage from{};
             int fl = sizeof from;
             int n = recvfrom(us, buf, sizeof buf, 0, (sockaddr *)&from, &fl);
             if (n < 0) break;
-            enqueue(down, c, rate, buf, n, now);
+            enqueue(down, c, rate, spike, buf, n, now);
         }
     }
     for (Direction *d : {&up, &down})
