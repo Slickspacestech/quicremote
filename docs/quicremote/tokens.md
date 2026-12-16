@@ -89,6 +89,37 @@ The file holds the token as raw bytes or as hex. When the PC refuses, the viewer
 reason, shows it in a message box (windowed) and exits with code 5. It never tries to reconnect
 after a refusal.
 
+### Links from the platform (build 19)
+
+The platform's Connect opens a link in the technician's browser:
+
+```
+quicremote://connect?relay=H:P&relay_token=HEX&pin=HEX&grant=HEX&session=HEX&name=TEXT
+```
+
+`QuicRemoteViewer --register-links KEY[,KEY]` makes this viewer open such links for the current
+user (`HKCU\Software\Classes\quicremote`, no admin needed); the command it registers is
+`"<viewer>" --trust-key KEY[,KEY] --link "%1"`. `--unregister-links` removes it.
+
+Any web page can open a `quicremote://` link, so a link is taken only when (`qr_link.cpp`):
+
+- its grant is a **viewer** token signed with one of the trusted keys and current (the same
+  checks as the host's, `GrantVerifier`);
+- the grant, the relay token (version 1, viewer role) and `session` name one session;
+- the relay is `host:port`, the pin 64 hex digits.
+
+Otherwise nothing is opened and the viewer says why. Without that, a page could point the viewer
+at a host of its own choosing, which would then get the technician's keystrokes and clipboard.
+`--link` must be the **last** argument (one browser-supplied argument), so a link that smuggles
+in a quote can't add options; `--link` with `--connect`, `--relay`, `--pin`, `--secret` or
+`--grant-file` is refused. `name` (the PC's name) only titles the window; the name the PC is
+shown is the technician's, from the signed grant. Remembered window placement is keyed by the
+token's device id. When a link's session never starts (the relay refused, or the PC wasn't
+reached in time) the viewer says so rather than vanishing.
+
+Tested on loopback (2026-12-16, relay + a synthetic-source host): a good link streamed; a grant
+for another session was refused before anything was sent; a wrong pin never connected.
+
 ## Testing
 
 - **Unit:** `test_tokens` checks tokens signed by Erlang (`qr/tests/token_vectors.h`, regenerated
@@ -150,7 +181,8 @@ got the lock screen at 2560x1440; `session_end` closed both.
 
 ## Not built yet
 
-- **The platform's side:** the context that signs host and viewer tokens, picks the relay and
-  mints its tokens, and sends the agent `rd_session_start` / `rd_session_end` (the agent's side is
-  built: it checks that the pipe's server is the service's own process before sending a token).
+- **The platform's side** is built but not deployed (Brightpass `RemoteDesktop`, a branch): it
+  signs the tokens, mints the relay's, pushes `rd_session_start` / `rd_session_end` to the agent
+  and hands the technician the link above.
+- **An installer** for the viewer that registers the links with the platform's key.
 - **The technician's name on the PC** (the privacy notice and a "connected" notice).

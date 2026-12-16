@@ -10,6 +10,13 @@
 //                    [--send PATH]... [--get FOLDER] [--clip-picture]
 //                    [--device KEY] [--no-remember] [--send-at S] [--status-log] [--no-bulk-pacing]
 //                    [--sound] [--sound-to-speaker] [--grant-file FILE]
+//   QuicRemoteViewer --trust-key HEX[,HEX] --link quicremote://connect?...
+//   QuicRemoteViewer --register-links HEX[,HEX] | --unregister-links
+//
+// --link: a session link from the platform (qr_link.h), opened only when its grant is signed with
+// a --trust-key key and current; it must be the last argument, so nothing a link holds can add
+// options. --register-links makes this viewer open quicremote:// links for the current user
+// (HKCU\Software\Classes\quicremote), trusting those keys; --unregister-links removes that.
 //
 // --secret: the host's control secret (qr_host --control prints it); without it the session
 // only watches. --grant-file: the platform's token for the session instead (a host started
@@ -63,6 +70,8 @@
 // window and prints a report when it ends (the benchmark mode). --same-clock: the host runs
 // on this PC, so delays are measured on one clock. --stamp: also read the timestamp barcode
 // (the host's synthetic source draws it). --csv: a line per picture, for plotting.
+#include "qr_grant.h"
+#include "qr_link.h"
 #include "qr_receiver.h"
 #include "qr_relay_bind.h"
 #include "qr_view.h"
@@ -80,6 +89,7 @@
 #include <map>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <set>
 #include <string>
 #include <thread>
@@ -103,6 +113,8 @@ void KeepFineTimers() {
 struct Args {
     std::string connect, relay, token, pin, name = "QuicRemote viewer", csv, secret;
     std::string grantFile; // the platform's session token: raw bytes or hex
+    std::string link, trustKey, registerLinks; // --link, --trust-key, --register-links
+    bool unregisterLinks = false;
     uint64_t display = 0;
     std::string layout = "one", scale = "fit";
     std::string device;             // --device KEY: what the view is remembered under
@@ -175,7 +187,16 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--no-remember") a.remember = false;
         else if (k == "--status-log") a.statusLog = true;
         else if (k == "--no-bulk-pacing") FileSender::Pacing = false;
+        else if (k == "--unregister-links") a.unregisterLinks = true;
         else if (!val(v)) return false;
+        else if (k == "--link") {
+            // Last, always: a browser hands the link over as one argument, so whatever a link
+            // could smuggle in lands after it and is refused.
+            if (i != argc - 1 || !a.link.empty()) return false;
+            a.link = v;
+        }
+        else if (k == "--trust-key") a.trustKey = v;
+        else if (k == "--register-links") a.registerLinks = v;
         else if (k == "--secret") a.secret = v;
         else if (k == "--grant-file") a.grantFile = v;
         else if (k == "--send") a.send.push_back(v);
@@ -214,6 +235,11 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--seconds") a.seconds = atoi(v.c_str());
         else return false;
     }
+    if (a.unregisterLinks || !a.registerLinks.empty()) return argc == (a.unregisterLinks ? 2 : 3);
+    if (!a.link.empty())
+        return a.connect.empty() && a.relay.empty() && a.token.empty() && a.pin.empty() && a.secret.empty() && a.grantFile.empty() &&
+               (!a.headless || a.seconds > 0) && (a.layout == "one" || a.layout == "all" || a.layout == "windows") &&
+               (a.scale == "fit" || a.scale == "actual");
     return (!a.connect.empty() || !a.relay.empty()) && !a.pin.empty() && (!a.headless || a.seconds > 0) &&
            (a.layout == "one" || a.layout == "all" || a.layout == "windows") && (a.scale == "fit" || a.scale == "actual");
 }
@@ -529,6 +555,9 @@ const RemoteDisplay *FindDisplay(const std::vector<RemoteDisplay> &displays, uin
         if (d.id == id) return &d;
     return nullptr;
 }
+
+// The PC's name from a --link, for the titles (empty otherwise).
+std::string g_titleName;
 
 std::wstring DisplayTitle(const std::vector<RemoteDisplay> &displays, uint64_t id) {
     for (size_t i = 0; i < displays.size(); i++)
@@ -1228,14 +1257,60 @@ std::wstring widen(const std::string &s) {
 int main(int argc, char **argv) {
     Args a;
     if (!parse(argc, argv, a)) {
+        bool linkGiven = false; // most likely from a browser: no console to read the usage on
+        bool headless = false;
+        for (int i = 1; i < argc; i++) {
+            linkGiven = linkGiven || std::strcmp(argv[i], "--link") == 0;
+            headless = headless || std::strcmp(argv[i], "--headless") == 0;
+        }
+        if (linkGiven && !headless)
+            MessageBoxW(nullptr, L"This QuicRemote link can't be opened: the viewer was started the wrong way.", L"QuicRemote",
+                        MB_OK | MB_ICONERROR);
         std::fprintf(stderr, "usage: QuicRemoteViewer (--connect H:P | --relay H:P --token HEX) --pin HEX [--display N]\n"
                              "       [--layout one|all|windows] [--scale fit|actual]\n"
                              "       [--headless --seconds N] [--same-clock] [--stamp] [--software-decode] [--bbr] [--name TEXT]\n"
                              "       [--csv FILE] [--secret HEX | --grant-file FILE] [--remote-cursor] [--no-clipboard]\n"
                              "       [--input-test [--test-interval MS] [--send PATH]... [--get FOLDER] [--clip-picture]]\n"
                              "       [--device KEY] [--no-remember] [--send-at S] [--status-log] [--no-bulk-pacing]\n"
-                             "       [--sound] [--sound-to-speaker] [--privacy] [--privacy-at S] [--privacy-off-at S] [--luma]\n");
+                             "       [--sound] [--sound-to-speaker] [--privacy] [--privacy-at S] [--privacy-off-at S] [--luma]\n"
+                             "   or: QuicRemoteViewer [--headless --seconds N] --trust-key HEX[,HEX] --link quicremote://connect?...\n"
+                             "   or: QuicRemoteViewer --register-links HEX[,HEX] | --unregister-links\n");
         return 2;
+    }
+    if (a.unregisterLinks || !a.registerLinks.empty()) {
+        std::string err;
+        if (a.unregisterLinks) {
+            if (!qr::UnregisterLinks(err)) return std::fprintf(stderr, "%s\n", err.c_str()), 1;
+            std::printf("quicremote:// links: removed for this user\n");
+            return 0;
+        }
+        wchar_t exe[MAX_PATH];
+        const DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        if (n == 0 || n >= MAX_PATH) return std::fprintf(stderr, "cannot find this program's path\n"), 1;
+        if (!qr::RegisterLinks(exe, a.registerLinks, err)) return std::fprintf(stderr, "%s\n", err.c_str()), 1;
+        std::printf("quicremote:// links now open %ls for this user\n", exe);
+        return 0;
+    }
+    qr::SessionLink link;
+    if (!a.link.empty()) {
+        std::string why;
+        if (!qr::ParseSessionLink(a.link, link, why) || !qr::CheckSessionLink(link, a.trustKey, qr::UnixNow(), why)) {
+            std::fprintf(stderr, "link: %s\n", why.c_str());
+            if (!a.headless)
+                MessageBoxW(nullptr, widen("This QuicRemote link can't be opened:\n\n" + why).c_str(), L"QuicRemote", MB_OK | MB_ICONERROR);
+            return 2;
+        }
+        std::printf("link: %s, device %llu, session for %s\n", link.relay.c_str(), (unsigned long long)link.deviceId, link.tech.c_str());
+        a.relay = link.relay;
+        for (uint8_t b : link.relayToken) {
+            char x[3];
+            std::snprintf(x, sizeof x, "%02x", b);
+            a.token += x;
+        }
+        a.pin = link.pin;
+        if (!link.tech.empty()) a.name = link.tech; // what the PC shows: the signed technician's name
+        if (a.device.empty()) a.device = "device-" + std::to_string(link.deviceId);
+        g_titleName = link.name;
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     KeepFineTimers();
@@ -1255,6 +1330,7 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
+    if (!a.link.empty()) secret = link.grant;
     if (!a.secret.empty() && (!ParseHex(a.secret, secret) || secret.size() > QR_MAX_GRANT)) {
         std::fprintf(stderr, "--secret must be hex\n");
         return 2;
@@ -1354,6 +1430,7 @@ int main(int argc, char **argv) {
     const auto start = std::chrono::steady_clock::now();
     auto lostAt = start;
     bool everConnected = false, quit = false;
+    std::string linkTrouble; // why a link's session never started, for the message
     int rc = 0;
     QUIC_STATUS closeStatus = 0;
     InputTest test;
@@ -1406,6 +1483,7 @@ int main(int argc, char **argv) {
             RelayBindResult r;
             if (!ParseHex(a.token, token) || !ResolveEndpoint(a.relay, ep, err) || !RelayBind(ep, token.data(), token.size(), 0, r, err)) {
                 std::fprintf(stderr, "relay bind failed: %s\n", err.empty() ? "bad --token" : err.c_str());
+                linkTrouble = "The relay didn't take the session (" + (err.empty() ? std::string("bad token") : err) + ").";
                 rx.Stop();
                 g_ui.view.Detach();
                 g_receiver = nullptr;
@@ -1519,7 +1597,7 @@ int main(int argc, char **argv) {
                     if (!CanControl() && rx.Connected() && rx.Permissions()) t = "view only  |  " + t;
                     if (t != lastTitle) {
                         lastTitle = t;
-                        SetWindowTextW(hwnd, widen("QuicRemote  " + t).c_str());
+                        SetWindowTextW(hwnd, widen((g_titleName.empty() ? "" : g_titleName + "  -  ") + "QuicRemote  " + t).c_str());
                     }
                 }
             }
@@ -1571,6 +1649,12 @@ int main(int argc, char **argv) {
     g_ui.mainWin.reset();
     if (hwnd) DestroyWindow(hwnd);
     if (!everConnected && rc == 0) std::fprintf(stderr, "never connected (transport status 0x%08lx)\n", (unsigned long)closeStatus);
+    // From a link, the window would just vanish: say what happened.
+    if (!a.link.empty() && !a.headless && !everConnected && rc != 5) {
+        if (linkTrouble.empty()) linkTrouble = "The viewer couldn't reach the PC.";
+        MessageBoxW(nullptr, widen(linkTrouble + "\n\nThe PC waits 45 seconds for the viewer. Connect again from the device's QuicRemote page.").c_str(),
+                    L"QuicRemote", MB_OK | MB_ICONWARNING);
+    }
     QuicShutdown();
     return rc ? rc : test.failed ? 4 : 0;
 }
