@@ -23,7 +23,7 @@ signature = ECDSA P-256 over SHA-256(payload), r || s (32 bytes each, big-endian
 | `session` | The platform's id for the session, 16 random bytes. |
 | `device_id` | The platform's id for the PC. It must equal the host's `--device-id`. |
 | `permissions` | `QR_PERM_*` bits. The host grants what it can offer, masked by these bits. A token without `QR_PERM_VIEW` is refused. |
-| `approval` | 0 = unattended. 1 = ask the PC's user first. The host refuses that for now, because the prompt isn't built yet. |
+| `approval` | 0 = unattended. 1 = ask the person at the PC first (see Ask first below). |
 | `not_before`, `expires` | Unix seconds. 60 s of clock difference is allowed either way. |
 | `tech` | The technician's name, UTF-8, at most 128 bytes. It is logged, and later shown on the PC. |
 
@@ -55,6 +55,30 @@ qr_host --device-id 228 --grant-key <130 hex digits> [--grant-key <next key>]
 - A viewer token can be used again until it expires, so a window can reconnect after a
   sign-out. `GrantVerifier::UseOnce` exists for host tokens, which must start one session only.
 
+## Ask first
+
+With `approval` 1, the host asks before it gives the session anything, including the picture.
+`qr/host/qr_ask.cpp` shows a small top-most prompt on the PC: "*tech* wants to connect to this
+PC", what they'll be able to do, a countdown, and **Allow** / **Don't allow** buttons.
+
+- **Asked only when someone can answer.** That means a user is signed in to the host's session
+  and it isn't locked (`CanAsk`, `WTSSessionInfoEx`). Otherwise the host refuses at once with
+  `QR_ERR_DENIED`: "nobody is signed in at the PC to ask", or "the PC is locked: its user has to
+  unlock it, then connect again".
+- **Never answered by a key.** The prompt doesn't take the focus (`WS_EX_NOACTIVATE`,
+  `MA_NOACTIVATE`) and has no default button. Enter or Space typed into another app can't answer
+  it; only a click does.
+- **Refused** when nobody answers in time (`--ask-seconds`, default 45), the person clicks Don't
+  allow or closes the prompt, or the PC locks or signs out while it's up. That last case stops
+  anyone at the lock screen from answering. The technician gets the reason.
+- **While it waits, the viewer gets a NOTICE**, and another every 10 s with the time left. The
+  session gets nothing else until Allow.
+- **The prompt runs on its own thread**, which calls `Host::grant` (the same path as an
+  unattended HELLO) or `Host::refuse`. `reap` drops the prompt, joining that thread, before it
+  releases the session, so the thread never uses a freed session.
+- `qr_askclick` (tools) finds the prompt, prints where it is and what it says, and clicks Allow
+  or Don't allow with a real mouse click. It's for test PCs nobody is using.
+
 ## Viewer
 
 ```
@@ -83,7 +107,6 @@ host token, another key's signature, no token, and the old secret.
 
 ## Not built yet
 
-- **Ask first** (approval 1): a prompt for the PC's user, and `QR_ERR_DENIED` when they say no.
 - **Host tokens:** the agent asks the service to listen for one session (named pipe), and the
   service checks the token with `UseOnce`.
 - **Managed mode without a LAN listener:** register with the relay for that session only.

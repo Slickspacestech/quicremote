@@ -51,6 +51,7 @@
 // Prints the certificate fingerprint (the viewer's --pin), then stats every 2 s: frames,
 // bitrate, encode and acknowledgement delay, and this process's CPU use.
 #include "qr_audio_sender.h"
+#include "qr_ask.h"
 #include "qr_grant.h"
 #include "qr_privacy.h"
 #include "qr_clipboard.h"
@@ -139,6 +140,7 @@ struct Args {
     bool fixed = false, stamp = true, once = false, bbr = false, logAdapt = false, control = false, logInput = false;
     bool audioTone = false;
     bool encoderWarmup = true; // pick each display's encoder at start, not when the first viewer comes
+    int askSeconds = 45;       // Ask first: how long the PC's user has to answer
 };
 
 bool parse(int argc, char **argv, Args &a) {
@@ -164,6 +166,7 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--secret") a.secret = v;
         else if (k == "--device-id") a.deviceId = _strtoui64(v.c_str(), nullptr, 10);
         else if (k == "--grant-key") a.grantKeys.push_back(v);
+        else if (k == "--ask-seconds") a.askSeconds = atoi(v.c_str());
         else if (k == "--copy-files") a.copyFiles = v;
         else if (k == "--files-to") a.filesTo = v;
         else if (k == "--displays-change") {
@@ -298,6 +301,7 @@ struct Host : SessionHandler {
         std::chrono::steady_clock::time_point closeAt{}; // when main closes a refused session
         uint64_t closeCode = 0;
         std::string tech;                     // the technician's name, from the platform's token
+        std::shared_ptr<void> ask;            // Ask first: the prompt on the PC (dropped in reap, before Release)
     };
     std::vector<Entry> sessions; // each held (Retain) until main drops it
     std::atomic<int> connections{0}, closedCount{0};
@@ -460,13 +464,13 @@ struct Host : SessionHandler {
 
     // Says why in an ERROR and has main close the session 2 s later: closing now would throw away
     // the ERROR still on its way (a QUIC close aborts every stream). The viewer ends on the ERROR.
-    void refuse(Session &s, uint64_t code, const std::string &why, const qr_bytes &viewer) {
+    void refuse(Session &s, uint64_t code, const std::string &why, const std::string &viewer) {
         qr_msg e{};
         e.type = QR_MSG_ERROR;
         e.u.error.code = code;
         e.u.error.message = {(const uint8_t *)why.data(), std::min<size_t>(why.size(), QR_MAX_STRING)};
         s.SendControl(e);
-        std::printf("HELLO from %.*s refused: %s\n", (int)viewer.n, (const char *)viewer.p, why.c_str());
+        std::printf("HELLO from %s refused: %s\n", viewer.c_str(), why.c_str());
         std::fflush(stdout);
         std::lock_guard lock(mu);
         for (auto &en : sessions)
@@ -475,6 +479,71 @@ struct Host : SessionHandler {
                 en.closeCode = code;
                 en.closeAt = std::chrono::steady_clock::now() + std::chrono::seconds(2);
             }
+    }
+
+    // Accepts a HELLO: the session gets its permissions and what goes with them, then WELCOME.
+    // From a callback, or from the Ask-first prompt's thread (the session is alive: reap joins
+    // that thread before releasing it). Nothing if the session is gone or was refused meanwhile.
+    void grant(Session &s, uint64_t perms, const std::string &tech, const std::string &viewer, std::shared_ptr<void> user,
+               const std::wstring &folder) {
+        qr_msg r;
+        memset(&r, 0, sizeof r);
+        std::printf("HELLO from %s%s%s: %s (permissions 0x%llx)\n", viewer.c_str(),
+                    tech.empty() ? "" : ", technician ", tech.c_str(),
+                    (perms & QR_PERM_CONTROL) ? "view and control" : "view only", (unsigned long long)perms);
+        std::fflush(stdout);
+        bool found = false;
+        {
+            std::lock_guard lock(mu);
+            for (auto &e : sessions) {
+                if (e.s != &s || e.perms || e.refused) continue;
+                found = true;
+                e.perms = perms;
+                e.tech = tech;
+                Session *sp = &s;
+                if (perms & QR_PERM_CONTROL) {
+                    std::map<uint64_t, RECT> rects;
+                    for (const auto &di : displays) rects[di.id] = di.display.bounds;
+                    e.input = std::make_shared<InputInjector>(rects, [sp](const qr_msg &msg) { sp->SendControl(msg); }, a.logInput);
+                }
+                if (perms & QR_PERM_CLIPBOARD) {
+                    e.clip = std::make_shared<ClipboardSync>(
+                        [sp](uint64_t id, uint64_t format, const std::vector<uint8_t> &data) {
+                            qr_bulk b{QR_BULK_CLIPBOARD, id, format, 0};
+                            sp->SendBulk(b, data.data(), data.size());
+                        },
+                        nullptr, "the technician's PC", a.logInput);
+                }
+                if (perms & QR_PERM_FILES) {
+                    // What the PC sends is the technician's to read: say it in the viewer too.
+                    const bool log = a.logInput;
+                    HANDLE as = (HANDLE)user.get();
+                    e.filesOut = std::make_shared<FileSender>(s, false, [sp, log](const std::string &t) { notice(*sp, t); }, log, as);
+                    e.filesIn = std::make_shared<FileReceiver>(s, nullptr, log, as);
+                    e.filesIn->Open(folder, ~0ull);
+                    e.user = user;
+                    std::printf("files: saved to %ls%s\n", folder.c_str(), as ? " as the signed-in user" : "");
+                }
+                if (perms & QR_PERM_AUDIO) {
+                    e.audio = std::make_shared<AudioSender>(s, a.audioTone, [sp](uint64_t state, const std::string &why) {
+                        qr_msg st{};
+                        st.type = QR_MSG_AUDIO_STATE;
+                        st.u.audio_state.state = state;
+                        st.u.audio_state.message = {(const uint8_t *)why.data(), why.size()};
+                        sp->SendControl(st);
+                    });
+                }
+            }
+        }
+        if (!found) return;
+        r.type = QR_MSG_WELCOME;
+        r.u.welcome.permissions = perms;
+        r.u.welcome.features = QR_FEATURE_DISPLAYS | QR_FEATURE_AUDIO | QR_FEATURE_PRIVACY;
+        {
+            std::lock_guard lock(mu);
+            r.u.welcome.display_count = fillDisplays(r.u.welcome.displays);
+        }
+        s.SendControl(r);
     }
 
     // Before a HELLO the host accepted, a session gets nothing (not even the picture: with the
@@ -519,31 +588,35 @@ struct Host : SessionHandler {
         if (m.type != QR_MSG_HELLO && m.type != QR_MSG_PING && !accepted(s)) return;
         switch (m.type) {
         case QR_MSG_HELLO: {
+            const std::string viewer((const char *)m.u.hello.viewer_name.p, m.u.hello.viewer_name.n);
             {
                 std::lock_guard lock(mu);
                 bool again = false;
                 for (const auto &e : sessions)
-                    if (e.s == &s) again = e.perms || e.refused;
+                    if (e.s == &s) again = e.perms || e.refused || e.ask;
                 if (again) break; // a second HELLO changes nothing
             }
             // With the platform's keys: its token for this PC, or no session. The token says what
-            // the technician may do; the secret is not used.
+            // the technician may do and whether the PC's user is asked first; the secret is not used.
             qr_token tok{};
             std::string tech;
+            bool ask = false;
             if (grants.HasKeys()) {
                 std::string why;
                 if (!grants.Verify(m.u.hello.grant.p, m.u.hello.grant.n, QR_TOKEN_VIEWER, a.deviceId, UnixNow(), tok, why)) {
-                    refuse(s, QR_ERR_GRANT, why, m.u.hello.viewer_name);
-                    break;
-                }
-                if (tok.approval == QR_APPROVAL_ASK) {
-                    refuse(s, QR_ERR_DENIED, "this PC asks its user before a session starts, and this host can't ask yet",
-                           m.u.hello.viewer_name);
+                    refuse(s, QR_ERR_GRANT, why, viewer);
                     break;
                 }
                 if (!(tok.permissions & QR_PERM_VIEW)) {
-                    refuse(s, QR_ERR_GRANT, "the token doesn't allow seeing the screen", m.u.hello.viewer_name);
+                    refuse(s, QR_ERR_GRANT, "the token doesn't allow seeing the screen", viewer);
                     break;
+                }
+                if (tok.approval == QR_APPROVAL_ASK) {
+                    if (!CanAsk(why)) {
+                        refuse(s, QR_ERR_DENIED, why, viewer);
+                        break;
+                    }
+                    ask = true;
                 }
                 tech.assign((const char *)tok.tech.p, tok.tech.n);
             }
@@ -568,59 +641,34 @@ struct Host : SessionHandler {
             if (full && (a.source == "desktop" || a.audioTone)) perms |= QR_PERM_AUDIO;
             if (perms & QR_PERM_CONTROL) perms |= QR_PERM_PRIVACY; // whoever may drive the PC may blank it
             if (grants.HasKeys()) perms &= tok.permissions;    // never more than the platform allowed
-            std::printf("HELLO from %.*s%s%s: %s (permissions 0x%llx)\n", (int)m.u.hello.viewer_name.n,
-                        (const char *)m.u.hello.viewer_name.p, tech.empty() ? "" : ", technician ", tech.c_str(),
-                        (perms & QR_PERM_CONTROL) ? "view and control" : "view only", (unsigned long long)perms);
+            if (!ask) {
+                grant(s, perms, tech, viewer, user, folder);
+                break;
+            }
+            // Ask first: nothing for the viewer (not even the picture) until a click on Allow.
+            std::printf("HELLO from %s, technician %s: asking the person at the PC (up to %d s)\n", viewer.c_str(),
+                        tech.empty() ? "(no name)" : tech.c_str(), a.askSeconds);
             std::fflush(stdout);
-            {
-                std::lock_guard lock(mu);
-                for (auto &e : sessions) {
-                    if (e.s != &s || e.perms) continue; // a second HELLO changes nothing
-                    e.perms = perms;
-                    e.tech = tech;
-                    Session *sp = &s;
-                    if (perms & QR_PERM_CONTROL) {
-                        std::map<uint64_t, RECT> rects;
-                        for (const auto &di : displays) rects[di.id] = di.display.bounds;
-                        e.input = std::make_shared<InputInjector>(rects, [sp](const qr_msg &msg) { sp->SendControl(msg); }, a.logInput);
+            notice(s, "Waiting for the person at the PC to allow the session");
+            Session *sp = &s;
+            // Both run on the prompt's thread, which reap joins before releasing the session.
+            auto prompt = AskUser(
+                tech, perms, a.askSeconds,
+                [this, sp, perms, tech, viewer, user, folder](AskAnswer answer, const std::string &why) {
+                    if (answer != AskAnswer::Allowed) {
+                        refuse(*sp, QR_ERR_DENIED, why, viewer);
+                        return;
                     }
-                    if (perms & QR_PERM_CLIPBOARD) {
-                        e.clip = std::make_shared<ClipboardSync>(
-                            [sp](uint64_t id, uint64_t format, const std::vector<uint8_t> &data) {
-                                qr_bulk b{QR_BULK_CLIPBOARD, id, format, 0};
-                                sp->SendBulk(b, data.data(), data.size());
-                            },
-                            nullptr, "the technician's PC", a.logInput);
-                    }
-                    if (perms & QR_PERM_FILES) {
-                        // What the PC sends is the technician's to read: say it in the viewer too.
-                        const bool log = a.logInput;
-                        HANDLE as = (HANDLE)user.get();
-                        e.filesOut = std::make_shared<FileSender>(s, false, [sp, log](const std::string &t) { notice(*sp, t); }, log, as);
-                        e.filesIn = std::make_shared<FileReceiver>(s, nullptr, log, as);
-                        e.filesIn->Open(folder, ~0ull);
-                        e.user = user;
-                        std::printf("files: saved to %ls%s\n", folder.c_str(), as ? " as the signed-in user" : "");
-                    }
-                    if (perms & QR_PERM_AUDIO) {
-                        e.audio = std::make_shared<AudioSender>(s, a.audioTone, [sp](uint64_t state, const std::string &why) {
-                            qr_msg st{};
-                            st.type = QR_MSG_AUDIO_STATE;
-                            st.u.audio_state.state = state;
-                            st.u.audio_state.message = {(const uint8_t *)why.data(), why.size()};
-                            sp->SendControl(st);
-                        });
-                    }
-                }
-            }
-            r.type = QR_MSG_WELCOME;
-            r.u.welcome.permissions = perms;
-            r.u.welcome.features = QR_FEATURE_DISPLAYS | QR_FEATURE_AUDIO | QR_FEATURE_PRIVACY;
-            {
-                std::lock_guard lock(mu);
-                r.u.welcome.display_count = fillDisplays(r.u.welcome.displays);
-            }
-            s.SendControl(r);
+                    std::printf("the person at the PC allowed the session\n");
+                    grant(*sp, perms, tech, viewer, user, folder);
+                },
+                [sp](int left) {
+                    if (left % 10 == 0)
+                        notice(*sp, "Waiting for the person at the PC to allow the session (" + std::to_string(left) + " s left)");
+                });
+            std::lock_guard lock(mu);
+            for (auto &e : sessions)
+                if (e.s == &s) e.ask = prompt;
             break;
         }
         case QR_MSG_SUBSCRIBE: {
@@ -893,6 +941,7 @@ struct Host : SessionHandler {
         }
         old.clear();
         for (auto &e : done) {
+            e.ask.reset();    // closes the prompt and joins its thread, which may still use the session
             e.input.reset();  // releases held keys and buttons, joins its thread
             e.clip.reset();   // these three join their threads too
             e.filesOut.reset();
@@ -1139,10 +1188,13 @@ int main(int argc, char **argv) {
             host.retired.clear();
         }
         for (auto &e : left) {
+            e.ask.reset(); // before the release: the prompt's thread may still use the session
             e.input.reset();
             e.clip.reset();
             e.filesOut.reset();
             e.filesIn.reset();
+            e.audio.reset();
+            e.privacy.reset();
             e.senders.clear();
             e.s->Release();
         }

@@ -121,6 +121,7 @@ Platform tokens (build 16, `qr/protocol/qr_token.c`, `qr/host/qr_grant.cpp`, [do
 
 - **Refuse with an ERROR, close 2 s later** (`Host::refuse`, closed in `reap`): a QUIC close aborts every stream, so closing at once would drop the ERROR that says why. The viewer ends on the ERROR (`Receiver::Refused`), shows the reason and never reconnects.
 - **Nothing before an accepted HELLO** (`Host::accepted`, checked at the top of `OnControl`; pings excepted). SUBSCRIBE never checked permissions, which was fine while view-only was free; with a key, seeing the screen needs a token too.
+- **Ask first** (token `approval` 1, `qr/host/qr_ask.cpp`): a prompt on the PC, asked only when a user is signed in and unlocked, closed (refused) if the PC locks while it's up. It never takes the focus and has no default button, so a key can't answer it. Its thread calls `grant`/`refuse`; **`reap` drops the prompt before releasing the session** (its thread holds the raw `Session*`).
 - **Signatures are `r || s`**, what `BCryptVerifySignature` takes; Erlang's `:crypto.sign` gives DER, converted with `:public_key.der_decode(:"ECDSA-Sig-Value", ...)`. `qr/tests/mint_token.exs` mints tokens with a **public test key**: for tests only.
 
 Service facts from build 8 (`qr/host/qr_service.cpp`):
