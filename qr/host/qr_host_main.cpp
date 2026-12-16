@@ -702,6 +702,7 @@ struct Host : SessionHandler {
     }
 
     std::vector<std::shared_ptr<VideoSender>> retired;
+    uint64_t idleReports = 0; // printStats: idle passes since a viewer was last streaming
 
     // Main thread: stop senders of closed sessions, then let the sessions go.
     void reap() {
@@ -738,7 +739,9 @@ struct Host : SessionHandler {
             std::lock_guard lock(mu);
             if (!sessions.empty()) snds = sessions.front().senders;
         }
-        if (snds.empty()) std::printf("cpu %.1f%% (%.0f%% of a core), waiting for a viewer\n", total, core);
+        // Idle: once, then every 10 minutes (the service's host runs for days; its log is a file).
+        if (snds.empty() && idleReports++ % 300 == 0) std::printf("cpu %.1f%% (%.0f%% of a core), waiting for a viewer\n", total, core);
+        if (!snds.empty()) idleReports = 0;
         for (const auto &[id, snd] : snds) {
             SenderStats st = snd->Stats();
             char cap[32] = "", which[32] = "";

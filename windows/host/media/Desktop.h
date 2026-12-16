@@ -69,6 +69,8 @@ public:
     const char* cursorShape() const { return cursorShape_; }
     const char* captureMode() const;
     const char* colorConvertMode() const { return colorConvertMode_; }
+    // QuicRemote: the last DuplicateOutput result (S_OK when none failed), for logs.
+    HRESULT lastDuplicateResult() const { return lastDupHr_; }
 
 private:
     Desktop() = default;
@@ -85,6 +87,7 @@ private:
     bool bridgeUnsupported_ = false;
     bool openDefaultCapture(bool showCursor);
     HRESULT duplicateOutput(const char** opOut = nullptr);
+    HRESULT lastDupHr_ = S_OK;
     bool ensureCompositedSurface(UINT width, UINT height);
     void drawCursorOnDc(HDC hdc, UINT width, UINT height);
     void resetCachedCaptureState();

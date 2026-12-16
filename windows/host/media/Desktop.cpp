@@ -567,6 +567,7 @@ HRESULT Desktop::duplicateOutput(const char** opOut) {
         }
     }
     if (FAILED(hr) && opOut) *opOut = "Duplicate desktop output";
+    lastDupHr_ = hr;
     return hr;
 }
 } // namespace tv

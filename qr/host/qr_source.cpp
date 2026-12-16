@@ -13,8 +13,11 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cwchar>
 #include <cwctype>
+#include <map>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -38,6 +41,18 @@ bool ListDisplays(std::vector<DisplayInfo> &out, std::string &err) {
 // ------------------------------------------------------------------ desktop
 
 namespace {
+
+// How long a display on software capture waits between tries of the hardware path. Upstream
+// falls back to GDI for good once DuplicateOutput is refused, and as SYSTEM it is refused on a
+// locked session (E_ACCESSDENIED) but works again after the unlock: without a retry the
+// service stayed on GDI, ~10 pictures a second on the software encoder, until the viewer
+// reconnected. A try that worked but whose reopened source still came back in software backs
+// off (per display, kept across reopens), so a capture path that only half works can't make
+// the sender reopen every two seconds.
+std::mutex g_probeMu;
+std::map<std::wstring, uint64_t> g_probeEveryUs; // display name -> current interval
+constexpr uint64_t kProbeFirstUs = 2000000, kProbeMaxUs = 64000000;
+
 class DesktopSource final : public FrameSource {
 public:
     std::unique_ptr<tv::Desktop> desk;
@@ -45,6 +60,45 @@ public:
     SourceFrame last;
     bool showCursor = true, cursorVisible = true, cursorHere = true;
     RECT bounds{};
+    std::wstring name;
+    ComPtr<IDXGIAdapter1> adapter;
+    ComPtr<IDXGIOutput1> output;
+    ComPtr<ID3D11Device> probeDev; // made on the first try, kept for the next ones
+    uint64_t nextProbeUs = 0, probeEveryUs = kProbeFirstUs;
+    bool probeDisabled = false;
+
+    // Would DuplicateOutput work now? Cheap when it is still refused (no device made twice).
+    bool hardwareBack() {
+        if (probeDisabled || !output) return false;
+        HRESULT hr = S_OK;
+        if (!probeDev) {
+            hr = D3D11CreateDevice(adapter.Get(), adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
+                                   D3D11_SDK_VERSION, &probeDev, nullptr, nullptr);
+            if (FAILED(hr)) {
+                probeDisabled = true; // no device on this adapter: nothing a retry can change
+                std::fprintf(stderr, "capture: %ls stays in software (no probe device, 0x%08lx)\n", name.c_str(), (unsigned long)hr);
+                return false;
+            }
+        }
+        ComPtr<IDXGIOutputDuplication> dup;
+        hr = output->DuplicateOutput(probeDev.Get(), &dup);
+        return SUCCEEDED(hr);
+    }
+
+    SourceResult probe() {
+        const uint64_t now = NowUs();
+        if (!nextProbeUs) nextProbeUs = now + probeEveryUs;
+        if (now < nextProbeUs) return SourceResult::NoChange;
+        nextProbeUs = now + probeEveryUs;
+        if (!hardwareBack()) return SourceResult::NoChange;
+        {
+            std::lock_guard lock(g_probeMu);
+            uint64_t &every = g_probeEveryUs[name];
+            every = std::min(kProbeMaxUs, std::max(kProbeFirstUs, every) * 2); // undone once hardware sticks
+        }
+        std::fprintf(stderr, "capture: %ls hardware capture works again; reopening\n", name.c_str());
+        return SourceResult::Recreate;
+    }
 
     ID3D11Device *Device() const override { return desk->device(); }
     UINT Vendor() const override { return vendor; }
@@ -61,6 +115,7 @@ public:
         const bool got = GetCursorInfo(&ci) != FALSE;
         cursorVisible = got && (ci.flags & CURSOR_SHOWING);
         cursorHere = !got || PtInRect(&bounds, ci.ptScreenPos);
+        if (desk->isSoftwareCapture() && probe() == SourceResult::Recreate) return SourceResult::Recreate;
         switch (desk->captureFrame(timeoutMs, showCursor, &err)) {
         case tv::CaptureResult::Frame:
             last.nv12 = desk->texture();
@@ -88,6 +143,19 @@ std::unique_ptr<FrameSource> OpenDesktopSource(const tv::Display &display, std::
     if (!s->desk) return nullptr;
     s->vendor = display.vendor;
     s->bounds = display.bounds;
+    s->name = display.name;
+    s->adapter = display.adapter;
+    s->output = display.output;
+    std::lock_guard lock(g_probeMu);
+    uint64_t &every = g_probeEveryUs[display.name];
+    if (s->desk->isSoftwareCapture()) { // the slow way: say why, for the logs
+        s->probeEveryUs = std::max(kProbeFirstUs, every);
+        std::fprintf(stderr, "capture: %ls in software (GDI); DuplicateOutput 0x%08lx, adapter %s; trying the hardware every %llu s\n",
+                     display.name.c_str(), (unsigned long)s->desk->lastDuplicateResult(), display.gpu.empty() ? "?" : display.gpu.c_str(),
+                     (unsigned long long)(s->probeEveryUs / 1000000));
+    } else {
+        every = 0; // hardware stuck: the next fallback starts from two seconds again
+    }
     return s;
 }
 
