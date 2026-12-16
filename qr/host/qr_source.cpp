@@ -46,12 +46,19 @@ namespace {
 // falls back to GDI for good once DuplicateOutput is refused, and as SYSTEM it is refused on a
 // locked session (E_ACCESSDENIED) but works again after the unlock: without a retry the
 // service stayed on GDI, ~10 pictures a second on the software encoder, until the viewer
-// reconnected. A try that worked but whose reopened source still came back in software backs
-// off (per display, kept across reopens), so a capture path that only half works can't make
-// the sender reopen every two seconds.
+// reconnected. A try only counts when a picture comes out (a locked PC's second monitor accepts
+// DuplicateOutput but never delivers a frame, and upstream then drops to GDI again mid-capture).
+// Each reopen a try caused doubles the wait (per display, kept across reopens) until hardware
+// capture has run for 30 s, so a path that only half works can't make the sender reopen every
+// two seconds.
 std::mutex g_probeMu;
-std::map<std::wstring, uint64_t> g_probeEveryUs; // display name -> current interval
-constexpr uint64_t kProbeFirstUs = 2000000, kProbeMaxUs = 64000000;
+std::map<std::wstring, uint64_t> g_probeEveryUs; // display name -> current interval, 0 = first
+constexpr uint64_t kProbeFirstUs = 2000000, kProbeMaxUs = 64000000, kHardwareProvenUs = 30000000;
+
+uint64_t ProbeEvery(const std::wstring &name) {
+    std::lock_guard lock(g_probeMu);
+    return std::max(kProbeFirstUs, g_probeEveryUs[name]);
+}
 
 class DesktopSource final : public FrameSource {
 public:
@@ -64,10 +71,11 @@ public:
     ComPtr<IDXGIAdapter1> adapter;
     ComPtr<IDXGIOutput1> output;
     ComPtr<ID3D11Device> probeDev; // made on the first try, kept for the next ones
-    uint64_t nextProbeUs = 0, probeEveryUs = kProbeFirstUs;
-    bool probeDisabled = false;
+    uint64_t openUs = 0, nextProbeUs = 0;
+    bool probeDisabled = false, softwareAtOpen = false, hardwareProven = false;
 
-    // Would DuplicateOutput work now? Cheap when it is still refused (no device made twice).
+    // Would the hardware path give a picture now? Cheap while DuplicateOutput is still refused
+    // (the device is made once); otherwise at most a 30 ms wait for the first frame.
     bool hardwareBack() {
         if (probeDisabled || !output) return false;
         HRESULT hr = S_OK;
@@ -81,23 +89,41 @@ public:
             }
         }
         ComPtr<IDXGIOutputDuplication> dup;
-        hr = output->DuplicateOutput(probeDev.Get(), &dup);
+        if (FAILED(output->DuplicateOutput(probeDev.Get(), &dup))) return false;
+        DXGI_OUTDUPL_FRAME_INFO info{};
+        ComPtr<IDXGIResource> res;
+        hr = dup->AcquireNextFrame(30, &info, &res);
+        if (SUCCEEDED(hr)) dup->ReleaseFrame();
         return SUCCEEDED(hr);
     }
 
     SourceResult probe() {
         const uint64_t now = NowUs();
-        if (!nextProbeUs) nextProbeUs = now + probeEveryUs;
+        if (!nextProbeUs) { // the first pass in software: at open, or upstream fell back mid-capture
+            const uint64_t every = ProbeEvery(name);
+            nextProbeUs = now + every;
+            if (!softwareAtOpen)
+                std::fprintf(stderr, "capture: %ls fell back to software (GDI); trying the hardware every %llu s\n", name.c_str(),
+                             (unsigned long long)(every / 1000000));
+        }
         if (now < nextProbeUs) return SourceResult::NoChange;
-        nextProbeUs = now + probeEveryUs;
+        nextProbeUs = now + ProbeEvery(name);
         if (!hardwareBack()) return SourceResult::NoChange;
         {
             std::lock_guard lock(g_probeMu);
             uint64_t &every = g_probeEveryUs[name];
-            every = std::min(kProbeMaxUs, std::max(kProbeFirstUs, every) * 2); // undone once hardware sticks
+            every = std::min(kProbeMaxUs, std::max(kProbeFirstUs, every) * 2); // undone once hardware has run for 30 s
         }
         std::fprintf(stderr, "capture: %ls hardware capture works again; reopening\n", name.c_str());
         return SourceResult::Recreate;
+    }
+
+    // Hardware capture that has delivered pictures for 30 s: a later fallback starts over at 2 s.
+    void noteHardwareFrame() {
+        if (hardwareProven || desk->isSoftwareCapture() || NowUs() - openUs < kHardwareProvenUs) return;
+        hardwareProven = true;
+        std::lock_guard lock(g_probeMu);
+        g_probeEveryUs[name] = 0;
     }
 
     ID3D11Device *Device() const override { return desk->device(); }
@@ -118,6 +144,7 @@ public:
         if (desk->isSoftwareCapture() && probe() == SourceResult::Recreate) return SourceResult::Recreate;
         switch (desk->captureFrame(timeoutMs, showCursor, &err)) {
         case tv::CaptureResult::Frame:
+            noteHardwareFrame();
             last.nv12 = desk->texture();
             last.nv12Data = desk->nv12Data();
             last.captureUs = NowUs();
@@ -146,16 +173,12 @@ std::unique_ptr<FrameSource> OpenDesktopSource(const tv::Display &display, std::
     s->name = display.name;
     s->adapter = display.adapter;
     s->output = display.output;
-    std::lock_guard lock(g_probeMu);
-    uint64_t &every = g_probeEveryUs[display.name];
-    if (s->desk->isSoftwareCapture()) { // the slow way: say why, for the logs
-        s->probeEveryUs = std::max(kProbeFirstUs, every);
+    s->openUs = NowUs();
+    s->softwareAtOpen = s->desk->isSoftwareCapture();
+    if (s->softwareAtOpen) // the slow way: say why, for the logs
         std::fprintf(stderr, "capture: %ls in software (GDI); DuplicateOutput 0x%08lx, adapter %s; trying the hardware every %llu s\n",
                      display.name.c_str(), (unsigned long)s->desk->lastDuplicateResult(), display.gpu.empty() ? "?" : display.gpu.c_str(),
-                     (unsigned long long)(s->probeEveryUs / 1000000));
-    } else {
-        every = 0; // hardware stuck: the next fallback starts from two seconds again
-    }
+                     (unsigned long long)(ProbeEvery(display.name) / 1000000));
     return s;
 }
 

@@ -340,6 +340,7 @@ void VideoSender::run() {
     };
 
     HDESK desk = nullptr; // the input desktop this thread is on, once it has moved
+    const char *shownSource = nullptr; // what Stats says the capture is (upstream can change it mid-source)
     DWORD lastDeskError = 0;
     while (!stop_ && !s_.closed()) {
         std::string err;
@@ -383,7 +384,7 @@ void VideoSender::run() {
             valid = dirty = false;
             keyPending_ = true;
             std::lock_guard lock(mu_);
-            stats_.source = src->Name();
+            stats_.source = shownSource = src->Name();
             stats_.width = src->Width();
             stats_.height = src->Height();
         }
@@ -436,6 +437,10 @@ void VideoSender::run() {
             continue;
         }
         if (r == SourceResult::Frame) {
+            if (const char *nm = src->Name(); nm != shownSource) { // e.g. DXGI that fell back to GDI
+                std::lock_guard lock(mu_);
+                stats_.source = shownSource = nm;
+            }
             if (dirty) { // the last picture never went out
                 std::lock_guard lock(mu_);
                 stats_.skipped++;
