@@ -241,10 +241,19 @@ bool InputInjector::sendInputs(UINT n, INPUT *in) {
     return SendInput(n, in, sizeof(INPUT)) == n;
 }
 
+void InputInjector::SetDisplays(std::map<uint64_t, RECT> displays) {
+    std::lock_guard lock(dmu_);
+    displays_ = std::move(displays);
+}
+
 void InputInjector::mouse(const qr_mouse &m) {
-    auto it = displays_.find(m.display_id);
-    if (it == displays_.end()) return;
-    const RECT r = it->second;
+    RECT r;
+    {
+        std::lock_guard lock(dmu_);
+        auto it = displays_.find(m.display_id);
+        if (it == displays_.end()) return;
+        r = it->second;
+    }
     const LONG x = r.left + (LONG)std::min<uint64_t>(m.x, (uint64_t)std::max<LONG>(0, r.right - r.left - 1));
     const LONG y = r.top + (LONG)std::min<uint64_t>(m.y, (uint64_t)std::max<LONG>(0, r.bottom - r.top - 1));
     POINT before{};

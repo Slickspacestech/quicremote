@@ -58,6 +58,8 @@ public:
     VideoSender(const VideoSender &) = delete;
 
     void RequestKeyframe() { keyPending_ = true; }
+    // The display moved or changed size: capture it again through open (a keyframe follows).
+    void Reopen(OpenSource open);
     void SetShowCursor(bool show) { showCursor_ = show; }
     // From SessionHandler::OnFrameAcked.
     void OnAcked(uint64_t seq, uint64_t sentUs, size_t bytes, bool delivered);
@@ -71,6 +73,8 @@ private:
     Session &s_;
     uint64_t displayId_;
     OpenSource open_;
+    OpenSource reopen_; // under mu_: Reopen's, taken by the sender thread
+    std::atomic<bool> reopenPending_{false};
     SenderConfig cfg_;
     std::atomic<bool> stop_{false}, done_{false}, keyPending_{true}, showCursor_{true};
     std::thread thread_;

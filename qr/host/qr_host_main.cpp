@@ -8,7 +8,7 @@
 //           [--max-bitrate 20000000] [--vbv-frames 1] [--capture-min-ms MS] [--source-fps N]
 //           [--once] [--seconds N] [--bbr] [--log-adapt] [--gpu-priority normal|high|realtime]
 //           [--control | --secret HEX] [--log-input] [--copy-files PATH;PATH] [--log PATH]
-//           [--files-to DIR] [--no-bulk-pacing]
+//           [--files-to DIR] [--no-bulk-pacing] [--displays-change S:N]
 //   qr_host --install-service ARGS | --uninstall-service      (see qr_service.h)
 //
 // --control: let a viewer drive the mouse and keyboard, paste keystrokes, share the clipboard
@@ -22,6 +22,12 @@
 // a viewer's files in DIR instead, and allows files with the synthetic source too (benchmarks of
 // file transfers beside video). --no-bulk-pacing sends files with the old fixed 16 MB window
 // instead of pacing them by the round trip (A/B tests; see qr_bulk_pacer.h).
+//
+// Displays plugged in, removed or resized during a session: the host lists them again every 2 s
+// and sends viewers DISPLAYS. A display keeps its id while it is plugged in (ids follow Windows'
+// display names, never list positions); a removed one stops streaming, a resized one is captured
+// again at its new size. --displays-change S:N tests this with the synthetic source: after S
+// seconds there are N synthetic displays instead of --displays.
 //
 // --gpu-priority: the GPU scheduling class of this process (D3DKMTSetProcessSchedulingPriorityClass)
 // and the capture device's GPU thread priority, so a game or a browser scrolling at 165 Hz does
@@ -117,6 +123,7 @@ struct Args {
     std::string secret; // hex; empty = view only
     std::string copyFiles;
     std::string filesTo;              // tests: save files here, and allow them with --source synthetic
+    int displaysChangeAt = 0, displaysChangeTo = 0; // tests: --displays-change S:N
     std::string log;                  // append stdout and stderr here
     std::string stopEvent, sasEvent;  // from the service: when to exit; how to ask for Ctrl+Alt+Del
     uintptr_t certHandle = 0;         // from the service: the pipe with the certificate
@@ -144,6 +151,11 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--secret") a.secret = v;
         else if (k == "--copy-files") a.copyFiles = v;
         else if (k == "--files-to") a.filesTo = v;
+        else if (k == "--displays-change") {
+            if (sscanf_s(v.c_str(), "%d:%d", &a.displaysChangeAt, &a.displaysChangeTo) != 2 || a.displaysChangeTo < 1 ||
+                a.displaysChangeTo > QR_MAX_DISPLAYS)
+                return false;
+        }
         else if (k == "--log") a.log = v;
         else if (k == "--stop-event") a.stopEvent = v;
         else if (k == "--sas-event") a.sasEvent = v;
@@ -246,7 +258,10 @@ bool SameSecret(const std::vector<uint8_t> &want, const qr_bytes &got) {
 
 struct Host : SessionHandler {
     Args a;
-    std::vector<DisplayInfo> displays;
+    std::vector<DisplayInfo> displays; // under mu: the watcher replaces it
+    int syntheticCount = 1;            // under mu: the synthetic source's displays
+    std::map<std::wstring, uint64_t> idByName; // a display's id, kept while the host runs
+    uint64_t nextDisplayId = 1;
     std::vector<uint8_t> secret; // the control secret; empty = nobody gets control
     std::wstring downloads;      // where files from a viewer are saved (run by hand)
     bool system = false;         // the service's host: files go as the session's user
@@ -264,6 +279,125 @@ struct Host : SessionHandler {
     };
     std::vector<Entry> sessions; // each held (Retain) until main drops it
     std::atomic<int> connections{0}, closedCount{0};
+
+    // Each display gets the id it had before (by Windows' name for it), a new one if it is new.
+    void nameDisplays(std::vector<DisplayInfo> &list) {
+        for (size_t i = 0; i < list.size(); i++) {
+            const std::wstring key = list[i].display.name.empty() ? L"#" + std::to_wstring(i) : list[i].display.name;
+            auto it = idByName.find(key);
+            if (it == idByName.end()) it = idByName.emplace(key, nextDisplayId++).first;
+            list[i].id = it->second;
+        }
+    }
+
+    // The display list of WELCOME and DISPLAYS. Under mu.
+    uint32_t fillDisplays(qr_display *out) {
+        uint32_t n = 0;
+        if (a.source == "synthetic") {
+            for (int i = 0; i < syntheticCount && n < QR_MAX_DISPLAYS; i++) {
+                qr_display &d = out[n++];
+                d = qr_display{};
+                d.id = (uint64_t)i + 1;
+                d.x = (int64_t)i * a.width;
+                d.width = (uint64_t)a.width;
+                d.height = (uint64_t)a.height;
+                d.dpi = 96;
+                d.primary = i == 0 ? 1 : 0;
+            }
+            return n;
+        }
+        for (const auto &di : displays) {
+            if (n >= QR_MAX_DISPLAYS) break;
+            qr_display &d = out[n++];
+            d = qr_display{};
+            d.id = di.id;
+            d.x = di.display.bounds.left;
+            d.y = di.display.bounds.top;
+            d.width = (uint64_t)(di.display.bounds.right - di.display.bounds.left);
+            d.height = (uint64_t)(di.display.bounds.bottom - di.display.bounds.top);
+            d.dpi = di.display.dpi;
+            d.primary = di.display.primary ? 1 : 0;
+        }
+        return n;
+    }
+
+    VideoSender::OpenSource openFor(const DisplayInfo &di) {
+        tv::Display d = di.display;
+        return [d](std::string &err) { return OpenDesktopSource(d, err); };
+    }
+
+    // Main thread, every 2 s: list the displays again; when anything changed, stop the senders
+    // of displays that are gone, capture resized or moved ones again, move the input's map and
+    // tell every viewer (DISPLAYS).
+    void watchDisplays(double elapsedSec) {
+        std::vector<DisplayInfo> now;
+        bool synthetic = a.source == "synthetic";
+        int count = 0;
+        if (synthetic) {
+            std::lock_guard lock(mu);
+            if (!a.displaysChangeAt || elapsedSec < a.displaysChangeAt || syntheticCount == a.displaysChangeTo) return;
+            count = a.displaysChangeTo;
+        } else {
+            std::string err;
+            if (!ListDisplays(now, err)) return; // a moment between modes: try again in 2 s
+            nameDisplays(now);
+        }
+        auto same = [](const DisplayInfo &x, const DisplayInfo &y) {
+            return x.id == y.id && EqualRect(&x.display.bounds, &y.display.bounds) && x.display.primary == y.display.primary &&
+                   x.display.dpi == y.display.dpi;
+        };
+        std::lock_guard lock(mu);
+        if (!synthetic) {
+            bool changed = now.size() != displays.size();
+            for (size_t i = 0; !changed && i < now.size(); i++) changed = !same(now[i], displays[i]);
+            if (!changed) return;
+        }
+        std::vector<DisplayInfo> before = displays;
+        if (synthetic) syntheticCount = count;
+        else displays = now;
+        qr_msg m;
+        memset(&m, 0, sizeof m);
+        m.type = QR_MSG_DISPLAYS;
+        m.u.displays.display_count = fillDisplays(m.u.displays.displays);
+        std::string list;
+        for (uint32_t i = 0; i < m.u.displays.display_count; i++) {
+            const qr_display &d = m.u.displays.displays[i];
+            char buf[96];
+            std::snprintf(buf, sizeof buf, "%s%llu %llux%llu at %lld,%lld%s", i ? ", " : "", (unsigned long long)d.id,
+                          (unsigned long long)d.width, (unsigned long long)d.height, (long long)d.x, (long long)d.y,
+                          d.primary ? " (main)" : "");
+            list += buf;
+        }
+        std::printf("displays changed: %s\n", list.empty() ? "none" : list.c_str());
+        std::fflush(stdout);
+        std::map<uint64_t, RECT> rects;
+        for (const auto &di : displays) rects[di.id] = di.display.bounds;
+        for (auto &e : sessions) {
+            if (!e.perms) continue; // no WELCOME yet: it will carry the new list
+            for (auto it = e.senders.begin(); it != e.senders.end();) {
+                bool gone = false;
+                if (synthetic) {
+                    gone = it->first > (uint64_t)syntheticCount;
+                } else {
+                    const DisplayInfo *now_ = nullptr, *was = nullptr;
+                    for (const auto &d : displays)
+                        if (d.id == it->first) now_ = &d;
+                    for (const auto &d : before)
+                        if (d.id == it->first) was = &d;
+                    gone = !now_;
+                    if (now_ && (!was || !same(*now_, *was))) it->second->Reopen(openFor(*now_));
+                }
+                if (gone) { // stopped by reap(), never under the lock
+                    retired.push_back(it->second);
+                    it = e.senders.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            if (e.input && !synthetic) e.input->SetDisplays(rects);
+            e.s->SendControl(m);
+        }
+    }
 
     std::shared_ptr<VideoSender> senderFor(Session &s, uint64_t displayId) {
         std::lock_guard lock(mu);
@@ -387,28 +521,9 @@ struct Host : SessionHandler {
             r.type = QR_MSG_WELCOME;
             r.u.welcome.permissions = perms;
             r.u.welcome.features = QR_FEATURE_DISPLAYS;
-            if (a.source == "synthetic") {
-                for (int i = 0; i < a.syntheticDisplays; i++) {
-                    auto &d = r.u.welcome.displays[r.u.welcome.display_count++];
-                    d.id = (uint64_t)i + 1;
-                    d.x = (int64_t)i * a.width;
-                    d.width = (uint64_t)a.width;
-                    d.height = (uint64_t)a.height;
-                    d.dpi = 96;
-                    d.primary = i == 0 ? 1 : 0;
-                }
-            } else {
-                for (const auto &di : displays) {
-                    if (r.u.welcome.display_count >= QR_MAX_DISPLAYS) break;
-                    auto &d = r.u.welcome.displays[r.u.welcome.display_count++];
-                    d.id = di.id;
-                    d.x = di.display.bounds.left;
-                    d.y = di.display.bounds.top;
-                    d.width = (uint64_t)(di.display.bounds.right - di.display.bounds.left);
-                    d.height = (uint64_t)(di.display.bounds.bottom - di.display.bounds.top);
-                    d.dpi = di.display.dpi;
-                    d.primary = di.display.primary ? 1 : 0;
-                }
+            {
+                std::lock_guard lock(mu);
+                r.u.welcome.display_count = fillDisplays(r.u.welcome.displays);
             }
             s.SendControl(r);
             break;
@@ -430,13 +545,22 @@ struct Host : SessionHandler {
             }
             if (mode != QR_SUBSCRIBE_ONLY && mode != QR_SUBSCRIBE_ADD) break; // a mode from a newer viewer
             VideoSender::OpenSource open;
+            // A display that isn't there (unplugged just before the viewer asked): the list
+            // again instead of an error, which would end the session.
+            auto noSuchDisplay = [&] {
+                std::lock_guard lock(mu);
+                r.type = QR_MSG_DISPLAYS;
+                r.u.displays.display_count = fillDisplays(r.u.displays.displays);
+                s.SendControl(r);
+            };
             if (a.source == "synthetic") {
-                if (id < 1 || id > (uint64_t)a.syntheticDisplays) {
-                    r.type = QR_MSG_ERROR;
-                    r.u.error.code = QR_ERR_PROTOCOL;
-                    static const char msg[] = "no such display";
-                    r.u.error.message = {(const uint8_t *)msg, sizeof msg - 1};
-                    s.SendControl(r);
+                int count;
+                {
+                    std::lock_guard lock(mu);
+                    count = syntheticCount;
+                }
+                if (id < 1 || id > (uint64_t)count) {
+                    noSuchDisplay();
                     break;
                 }
                 SyntheticOptions so;
@@ -446,19 +570,15 @@ struct Host : SessionHandler {
                 so.stamp = a.stamp;
                 open = [so](std::string &err) { return OpenSyntheticSource(so, err); };
             } else {
-                const DisplayInfo *pick = nullptr;
-                for (const auto &d : displays)
-                    if (d.id == id) pick = &d;
-                if (!pick) {
-                    r.type = QR_MSG_ERROR;
-                    r.u.error.code = QR_ERR_PROTOCOL;
-                    static const char msg[] = "no such display";
-                    r.u.error.message = {(const uint8_t *)msg, sizeof msg - 1};
-                    s.SendControl(r);
+                {
+                    std::lock_guard lock(mu);
+                    for (const auto &d : displays)
+                        if (d.id == id) open = openFor(d);
+                }
+                if (!open) {
+                    noSuchDisplay();
                     break;
                 }
-                tv::Display d = pick->display;
-                open = [d](std::string &err) { return OpenDesktopSource(d, err); };
             }
             SenderConfig cfg;
             cfg.fps = a.fps;
@@ -717,10 +837,12 @@ int main(int argc, char **argv) {
         }
     }
     if (!a.copyFiles.empty()) std::printf("copy-files: %s\n", CopyFilesToClipboard(a.copyFiles) ? "on the clipboard" : "failed");
+    host.syntheticCount = a.syntheticDisplays;
     if (a.source == "desktop" && (!ListDisplays(host.displays, err) || host.displays.empty())) {
         std::fprintf(stderr, "no displays: %s\n", err.c_str());
         return 1;
     }
+    host.nameDisplays(host.displays);
     if (!QuicInit(err)) {
         std::fprintf(stderr, "QuicInit: %s\n", err.c_str());
         return 1;
@@ -776,6 +898,7 @@ int main(int argc, char **argv) {
         auto now = std::chrono::steady_clock::now();
         if (now - lastStats >= std::chrono::seconds(2)) {
             host.printStats(cpu);
+            host.watchDisplays(std::chrono::duration<double>(now - start).count());
             lastStats = now;
         }
         if (a.once && host.closedCount > 0) break;

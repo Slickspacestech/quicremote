@@ -58,6 +58,7 @@ struct RemoteDisplay {
 // Posted to ViewerOptions::notify.
 constexpr UINT kMsgCursor = WM_APP + 2;      // the PC's pointer shape changed
 constexpr UINT kMsgPermissions = WM_APP + 3; // WELCOME arrived: what this viewer may do, the displays
+constexpr UINT kMsgDisplays = WM_APP + 4;    // the PC's displays changed (plugged in, removed, resized)
 
 // A decoded picture of one display, with what its delay is measured from.
 struct Picture {
@@ -91,7 +92,9 @@ public:
     void OnBulk(Session &s, const qr_bulk &h, const uint8_t *payload, size_t len) override;
     void OnClosed(Session &s, QUIC_STATUS transportStatus, uint64_t appError) override;
 
-    void SendPing(); // every ~250 ms from the owner's thread
+    // Every ~250 ms from the owner's thread. Headless, it also follows a change of the PC's
+    // displays (a window's viewer does that in its layout, on kMsgDisplays).
+    void SendPing();
     bool Finished() const { return finished_; }
     bool Connected() const { return connected_; }
     QUIC_STATUS CloseStatus() const { return closeStatus_; }
@@ -154,6 +157,7 @@ private:
     std::atomic<QUIC_STATUS> closeStatus_{0};
     Session *session_ = nullptr;
     std::atomic<uint64_t> features_{0};
+    std::atomic<bool> displaysChanged_{false}; // DISPLAYS came; headless: reconcile in SendPing
 
     // The displays streaming, in the order Show gave (under stmu_). A stream's thread is joined
     // outside the lock: OnFrame holds a reference while it queues.

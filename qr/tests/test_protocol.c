@@ -486,6 +486,41 @@ static void test_relay_vectors(void) {
     CHECK(r.kind == QR_RELAY_REJECT && r.code == QR_RELAY_REJECT_EXPIRED && memcmp(r.nonce, nonce, 8) == 0);
 }
 
+/* DISPLAYS: the list after a monitor was plugged in or removed. */
+static void test_displays_message(void) {
+    uint8_t buf[512];
+    qr_msg m, d;
+    memset(&m, 0, sizeof m);
+    m.type = QR_MSG_DISPLAYS;
+    m.u.displays.display_count = 2;
+    m.u.displays.displays[0].id = 1;
+    m.u.displays.displays[0].width = 2560;
+    m.u.displays.displays[0].height = 1440;
+    m.u.displays.displays[0].dpi = 120;
+    m.u.displays.displays[0].primary = 1;
+    m.u.displays.displays[0].name = S("\\\\.\\DISPLAY1");
+    m.u.displays.displays[1].id = 3; /* ids are never reused: 2 was unplugged */
+    m.u.displays.displays[1].x = -1920;
+    m.u.displays.displays[1].y = 200;
+    m.u.displays.displays[1].width = 1920;
+    m.u.displays.displays[1].height = 1080;
+    m.u.displays.displays[1].dpi = 96;
+    size_t n = encode(&m, buf, sizeof buf);
+    CHECK(qr_msg_decode(buf, n, &d) == QR_OK);
+    CHECK(d.type == QR_MSG_DISPLAYS && d.u.displays.display_count == 2);
+    CHECK(d.u.displays.displays[0].primary == 1 && d.u.displays.displays[0].dpi == 120);
+    CHECK(d.u.displays.displays[0].name.n == 12);
+    CHECK(d.u.displays.displays[1].id == 3 && d.u.displays.displays[1].x == -1920 && d.u.displays.displays[1].y == 200);
+    for (size_t k = 0; k < n; k++) CHECK(qr_msg_decode(buf, k, &d) == QR_E_TRUNCATED);
+    m.u.displays.display_count = 0; /* every display gone (a moment between modes) */
+    n = encode(&m, buf, sizeof buf);
+    CHECK(qr_msg_decode(buf, n, &d) == QR_OK && d.u.displays.display_count == 0);
+    m.u.displays.display_count = QR_MAX_DISPLAYS + 1;
+    qr_writer w;
+    qr_writer_init(&w, buf, sizeof buf);
+    CHECK(qr_msg_encode(&w, &m) == QR_E_TOO_BIG);
+}
+
 int main(void) {
     test_varint();
     test_utf8();
@@ -494,6 +529,7 @@ int main(void) {
     test_small_messages();
     test_input_messages();
     test_file_messages();
+    test_displays_message();
     test_stream_of_messages();
     test_forward_compat_and_errors();
     test_relay_framing();

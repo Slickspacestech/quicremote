@@ -166,6 +166,25 @@ static int rd_str(qr_reader *r, qr_bytes *b) {
     return qr_utf8_valid(b->p, b->n) ? QR_OK : QR_E_INVALID;
 }
 
+/* The display list of WELCOME and DISPLAYS. */
+static int rd_display_list(qr_reader *r, uint32_t *n, qr_display *ds) {
+    uint64_t count;
+    TRY(rd_u_max(r, &count, QR_MAX_DISPLAYS));
+    *n = (uint32_t)count;
+    for (uint32_t i = 0; i < *n; i++) {
+        qr_display *d = &ds[i];
+        TRY(rd_u(r, &d->id));
+        TRY(rd_s(r, &d->x));
+        TRY(rd_s(r, &d->y));
+        TRY(rd_u_max(r, &d->width, QR_MAX_DIMENSION));
+        TRY(rd_u_max(r, &d->height, QR_MAX_DIMENSION));
+        TRY(rd_u(r, &d->dpi));
+        TRY(rd_u_max(r, &d->primary, 1));
+        TRY(rd_str(r, &d->name));
+    }
+    return QR_OK;
+}
+
 static int rd_text(qr_reader *r, qr_bytes *b, size_t max) {
     TRY(rd_blob(r, b, max));
     return qr_utf8_valid(b->p, b->n) ? QR_OK : QR_E_INVALID;
@@ -196,26 +215,15 @@ static int decode_body(uint64_t type, qr_reader *r, qr_msg *m) {
     case QR_MSG_WELCOME: {
         qr_welcome *w = &m->u.welcome;
         const uint8_t *sid;
-        uint64_t count;
         TRY(rd_u(r, &w->version));
         TRY(body_err(read_bytes(r, 16, &sid)));
         memcpy(w->session_id, sid, 16);
         TRY(rd_u(r, &w->permissions));
-        TRY(rd_u_max(r, &count, QR_MAX_DISPLAYS));
-        w->display_count = (uint32_t)count;
-        for (uint32_t i = 0; i < w->display_count; i++) {
-            qr_display *d = &w->displays[i];
-            TRY(rd_u(r, &d->id));
-            TRY(rd_s(r, &d->x));
-            TRY(rd_s(r, &d->y));
-            TRY(rd_u_max(r, &d->width, QR_MAX_DIMENSION));
-            TRY(rd_u_max(r, &d->height, QR_MAX_DIMENSION));
-            TRY(rd_u(r, &d->dpi));
-            TRY(rd_u_max(r, &d->primary, 1));
-            TRY(rd_str(r, &d->name));
-        }
+        TRY(rd_display_list(r, &w->display_count, w->displays));
         return rd_u_opt(r, &w->features);
     }
+    case QR_MSG_DISPLAYS:
+        return rd_display_list(r, &m->u.displays.display_count, m->u.displays.displays);
     case QR_MSG_ERROR:
         TRY(rd_u(r, &m->u.error.code));
         return rd_str(r, &m->u.error.message);
@@ -328,6 +336,21 @@ static void wr_blob(qr_writer *w, qr_bytes b, size_t max) {
     put(w, b.p, b.n);
 }
 
+static void wr_display_list(qr_writer *w, uint32_t n, const qr_display *ds) {
+    qr_write_varint(w, n);
+    for (uint32_t i = 0; i < n; i++) {
+        const qr_display *d = &ds[i];
+        qr_write_varint(w, d->id);
+        qr_write_varint(w, zigzag(d->x));
+        qr_write_varint(w, zigzag(d->y));
+        qr_write_varint(w, d->width);
+        qr_write_varint(w, d->height);
+        qr_write_varint(w, d->dpi);
+        qr_write_varint(w, d->primary);
+        wr_blob(w, d->name, QR_MAX_STRING);
+    }
+}
+
 static void encode_body(qr_writer *w, const qr_msg *m) {
     switch (m->type) {
     case QR_MSG_HELLO:
@@ -345,21 +368,17 @@ static void encode_body(qr_writer *w, const qr_msg *m) {
         qr_write_varint(w, wl->version);
         put(w, wl->session_id, 16);
         qr_write_varint(w, wl->permissions);
-        qr_write_varint(w, wl->display_count);
-        for (uint32_t i = 0; i < wl->display_count; i++) {
-            const qr_display *d = &wl->displays[i];
-            qr_write_varint(w, d->id);
-            qr_write_varint(w, zigzag(d->x));
-            qr_write_varint(w, zigzag(d->y));
-            qr_write_varint(w, d->width);
-            qr_write_varint(w, d->height);
-            qr_write_varint(w, d->dpi);
-            qr_write_varint(w, d->primary);
-            wr_blob(w, d->name, QR_MAX_STRING);
-        }
+        wr_display_list(w, wl->display_count, wl->displays);
         qr_write_varint(w, wl->features);
         break;
     }
+    case QR_MSG_DISPLAYS:
+        if (m->u.displays.display_count > QR_MAX_DISPLAYS) {
+            if (!w->err) w->err = QR_E_TOO_BIG;
+            return;
+        }
+        wr_display_list(w, m->u.displays.display_count, m->u.displays.displays);
+        break;
     case QR_MSG_ERROR:
         qr_write_varint(w, m->u.error.code);
         wr_blob(w, m->u.error.message, QR_MAX_STRING);

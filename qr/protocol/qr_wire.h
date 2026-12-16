@@ -75,6 +75,7 @@ typedef enum {
     QR_MSG_FILE_RESULT = 0x1A, /* receiver -> sender: saved, refused, failed or cancelled */
     QR_MSG_FILE_CANCEL = 0x1B, /* either side: stop this transfer */
     QR_MSG_FILE_REQUEST = 0x1C, /* viewer -> host: send the files copied on the PC; no body */
+    QR_MSG_DISPLAYS = 0x1D,     /* host -> viewer: the PC's displays changed (plugged in, removed, resized) */
     QR_MSG_FRAME = 0x40, /* first message of every video stream */
     QR_MSG_BULK = 0x41   /* first message of a bulk stream (clipboard, file pieces), either way */
 } qr_msg_type;
@@ -91,6 +92,8 @@ enum {
 /* Host features, in WELCOME. */
 enum {
     QR_FEATURE_DISPLAYS = 1u << 0 /* several displays at once (SUBSCRIBE ADD / REMOVE) */
+    /* A display's id stays its own while it is plugged in (it is never reused for another in the
+       session), and DISPLAYS says when the list changes. */
 };
 
 enum { QR_CODEC_H264 = 1, QR_CODEC_HEVC = 2, QR_CODEC_AV1 = 3 };
@@ -137,6 +140,13 @@ typedef struct {
     qr_display displays[QR_MAX_DISPLAYS];
     uint64_t features; /* QR_FEATURE_x the host supports; appended, absent = 0 */
 } qr_welcome;
+
+/* DISPLAYS: the whole list again, as in WELCOME. A display missing from it is gone, and the host
+   has stopped streaming it; one whose size changed streams on at its new size (a keyframe). */
+typedef struct {
+    uint32_t display_count;
+    qr_display displays[QR_MAX_DISPLAYS];
+} qr_displays;
 
 typedef struct {
     uint64_t code;
@@ -263,6 +273,7 @@ typedef struct {
     union {
         qr_hello hello;
         qr_welcome welcome;
+        qr_displays displays;
         qr_error error;
         qr_subscribe subscribe;
         qr_keyframe_request keyframe_request;

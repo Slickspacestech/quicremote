@@ -353,6 +353,40 @@ void Receiver::OnControl(Session &s, const qr_msg &m) {
     qr_msg r;
     memset(&r, 0, sizeof r);
     switch (m.type) {
+    case QR_MSG_DISPLAYS: {
+        // A display plugged in, removed or resized. The host already stopped the removed ones;
+        // the streams are changed on the owner's thread (never join a decode thread here).
+        const qr_displays &dl = m.u.displays;
+        std::vector<RemoteDisplay> next;
+        for (uint32_t i = 0; i < dl.display_count; i++) {
+            const auto &d = dl.displays[i];
+            next.push_back({d.id, (int)d.x, (int)d.y, (int)d.width, (int)d.height, d.primary != 0});
+        }
+        bool welcomed;
+        {
+            std::lock_guard lock(smu_);
+            welcomed = !displays_.empty();
+            if (welcomed) displays_ = next;
+        }
+        if (!welcomed) break;
+        {
+            std::lock_guard lock(stmu_);
+            for (auto &st : streams_)
+                for (const auto &d : next)
+                    if (d.id == st->id) {
+                        st->displayW = d.width;
+                        st->displayH = d.height;
+                    }
+        }
+        std::string list;
+        for (const auto &d : next) list += (list.empty() ? "" : ", ") + std::to_string(d.width) + "x" + std::to_string(d.height);
+        note("the PC's displays changed: " + (list.empty() ? std::string("none") : list), 6000000);
+        std::printf("displays changed: %zu (%s)\n", next.size(), list.c_str());
+        std::fflush(stdout);
+        displaysChanged_ = true;
+        if (o_.notify) PostMessageW(o_.notify, kMsgDisplays, 0, 0);
+        break;
+    }
     case QR_MSG_WELCOME: {
         const qr_welcome &w = m.u.welcome;
         {
@@ -518,6 +552,22 @@ void Receiver::OnClosed(Session &, QUIC_STATUS st, uint64_t) {
 }
 
 void Receiver::SendPing() {
+    if (!sink_ && displaysChanged_.exchange(false)) {
+        // Keep the displays still there; with every display asked for, add the new ones; with
+        // none left, the main one.
+        const auto known = Displays();
+        auto has = [&](uint64_t id) { return std::any_of(known.begin(), known.end(), [&](const RemoteDisplay &d) { return d.id == id; }); };
+        std::vector<uint64_t> ids;
+        for (uint64_t id : Shown())
+            if (has(id)) ids.push_back(id);
+        if (o_.allDisplays)
+            for (const auto &d : known)
+                if (std::find(ids.begin(), ids.end(), d.id) == ids.end()) ids.push_back(d.id);
+        if (ids.empty())
+            for (const auto &d : known)
+                if (d.primary || (ids.empty() && &d == &known.back())) ids.assign(1, d.id);
+        if (!ids.empty()) Show(ids);
+    }
     if (!connected_ || !session_) return;
     qr_msg m;
     memset(&m, 0, sizeof m);

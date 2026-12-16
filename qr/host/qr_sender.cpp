@@ -99,6 +99,14 @@ void VideoSender::OnAcked(uint64_t, uint64_t sentUs, size_t bytes, bool delivere
     }
 }
 
+void VideoSender::Reopen(OpenSource open) {
+    {
+        std::lock_guard lock(mu_);
+        reopen_ = std::move(open);
+    }
+    reopenPending_ = true;
+}
+
 SenderStats VideoSender::Stats() {
     std::lock_guard lock(mu_);
     uint64_t now = NowUs();
@@ -335,6 +343,12 @@ void VideoSender::run() {
     DWORD lastDeskError = 0;
     while (!stop_ && !s_.closed()) {
         std::string err;
+        if (reopenPending_.exchange(false)) {
+            std::lock_guard lock(mu_);
+            if (reopen_) open_ = std::move(reopen_);
+            src.reset();
+            errors = 0;
+        }
         if (!src) {
             // Capture where the screen's input is: the sign-in screen and UAC prompts are the
             // Winlogon desktop, and a source on the wrong desktop sees nothing (DXGI) or a stale

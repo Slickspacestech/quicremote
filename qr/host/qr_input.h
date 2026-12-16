@@ -44,6 +44,7 @@ public:
     void TypeText(uint64_t mode, uint64_t intervalMs, const uint8_t *utf8, size_t len);
     void AbortTyping();
     void ReleaseAll(); // the viewer lost focus, or is going away
+    void SetDisplays(std::map<uint64_t, RECT> displays); // a monitor was plugged in, removed or resized
 
 private:
     struct Event {
@@ -66,6 +67,7 @@ private:
     void notice(uint64_t level, const std::string &text);
     void finishTyping(uint64_t status);
 
+    std::mutex dmu_; // displays_
     std::map<uint64_t, RECT> displays_;
     Send send_;
     bool log_;

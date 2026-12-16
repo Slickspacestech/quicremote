@@ -666,6 +666,7 @@ void ApplyLayout() {
             if (auto made = MakeDisplayWindow(i + 1, own[i], DisplayTitle(displays, own[i]))) g_ui.extras[own[i]] = std::move(made);
         auto it = g_ui.extras.find(own[i]);
         if (it == g_ui.extras.end()) continue;
+        SetWindowTextW(it->second->Hwnd(), DisplayTitle(displays, own[i]).c_str()); // its number may have changed
         it->second->SetDisplays({*d});
         it->second->SetScale(g_ui.scale);
     }
@@ -913,6 +914,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         UpdateMenu();
         return 0;
     case kMsgLayout:
+    case kMsgDisplays: // a display plugged in, removed or resized: streams and windows follow
         ApplyLayout();
         return 0;
     case WM_DROPFILES: {
