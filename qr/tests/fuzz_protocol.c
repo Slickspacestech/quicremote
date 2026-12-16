@@ -42,6 +42,15 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         }
         off += total;
     }
+    qr_audio_packet ap;
+    if (qr_audio_packet_decode(data, size, &ap) == QR_OK) { /* round trip, like the messages */
+        qr_writer w;
+        qr_writer_init(&w, g_out1, sizeof g_out1);
+        if (qr_audio_packet_encode(&w, &ap) != QR_OK) abort();
+        qr_audio_packet ap2;
+        if (qr_audio_packet_decode(g_out1, w.len, &ap2) != QR_OK || ap2.timestamp != ap.timestamp || ap2.packet.n != ap.packet.n)
+            abort();
+    }
     qr_relay_reply r;
     (void)qr_relay_parse_reply(data, size, &r);
     (void)qr_utf8_valid(data, size);

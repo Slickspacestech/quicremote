@@ -273,6 +273,11 @@ static int decode_body(uint64_t type, qr_reader *r, qr_msg *m) {
         return rd_str(r, &m->u.notice.message);
     case QR_MSG_CURSOR_MODE:
         return rd_flag(r, &m->u.cursor_mode.show);
+    case QR_MSG_AUDIO:
+        return rd_flag(r, &m->u.audio.on);
+    case QR_MSG_AUDIO_STATE:
+        TRY(rd_enum(r, &m->u.audio_state.state, QR_AUDIO_OFF, QR_AUDIO_REFUSED));
+        return rd_str(r, &m->u.audio_state.message);
     case QR_MSG_CURSOR:
         TRY(rd_text(r, &m->u.cursor.shape, 32));
         return rd_flag(r, &m->u.cursor.visible);
@@ -434,6 +439,13 @@ static void encode_body(qr_writer *w, const qr_msg *m) {
     case QR_MSG_CURSOR_MODE:
         qr_write_varint(w, m->u.cursor_mode.show);
         break;
+    case QR_MSG_AUDIO:
+        qr_write_varint(w, m->u.audio.on);
+        break;
+    case QR_MSG_AUDIO_STATE:
+        qr_write_varint(w, m->u.audio_state.state);
+        wr_blob(w, m->u.audio_state.message, QR_MAX_STRING);
+        break;
     case QR_MSG_CURSOR:
         wr_blob(w, m->u.cursor.shape, 32);
         qr_write_varint(w, m->u.cursor.visible);
@@ -491,4 +503,35 @@ int qr_msg_encode(qr_writer *w, const qr_msg *m) {
     qr_write_varint(w, count.len);
     encode_body(w, m);
     return w->err;
+}
+
+/* ---- datagrams ---- */
+
+int qr_audio_packet_encode(qr_writer *w, const qr_audio_packet *a) {
+    if (!a->packet.n || a->packet.n > QR_MAX_AUDIO_PACKET) {
+        if (!w->err) w->err = QR_E_TOO_BIG;
+        return w->err;
+    }
+    qr_write_varint(w, QR_DGRAM_AUDIO);
+    qr_write_varint(w, a->timestamp);
+    qr_write_varint(w, a->codec);
+    put(w, a->packet.p, a->packet.n);
+    return w->err;
+}
+
+int qr_audio_packet_decode(const uint8_t *buf, size_t n, qr_audio_packet *out) {
+    qr_reader r;
+    uint64_t kind, ts;
+    qr_reader_init(&r, buf, n);
+    TRY(body_err(qr_read_varint(&r, &kind)));
+    if (kind != QR_DGRAM_AUDIO) return QR_E_UNKNOWN;
+    TRY(rd_u(&r, &ts));
+    if (ts > 0xFFFFFFFFull) return QR_E_INVALID;
+    TRY(rd_u(&r, &out->codec));
+    if (out->codec != QR_AUDIO_OPUS) return QR_E_UNKNOWN;
+    out->timestamp = (uint32_t)ts;
+    out->packet.p = buf + r.off;
+    out->packet.n = n - r.off;
+    if (!out->packet.n) return QR_E_INVALID;
+    return out->packet.n > QR_MAX_AUDIO_PACKET ? QR_E_TOO_BIG : QR_OK;
 }

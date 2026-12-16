@@ -521,6 +521,51 @@ static void test_displays_message(void) {
     CHECK(qr_msg_encode(&w, &m) == QR_E_TOO_BIG);
 }
 
+static void test_audio(void) {
+    uint8_t buf[2048];
+    qr_msg m, d;
+    memset(&m, 0, sizeof m);
+    m.type = QR_MSG_AUDIO;
+    m.u.audio.on = 1;
+    size_t n = encode(&m, buf, sizeof buf);
+    CHECK(qr_msg_decode(buf, n, &d) == QR_OK && d.type == QR_MSG_AUDIO && d.u.audio.on == 1);
+    buf[n - 1] = 2; /* on is a flag */
+    CHECK(qr_msg_decode(buf, n, &d) == QR_E_INVALID);
+
+    memset(&m, 0, sizeof m);
+    m.type = QR_MSG_AUDIO_STATE;
+    m.u.audio_state.state = QR_AUDIO_FAILED;
+    m.u.audio_state.message = S("no speaker");
+    n = encode(&m, buf, sizeof buf);
+    CHECK(qr_msg_decode(buf, n, &d) == QR_OK && d.u.audio_state.state == QR_AUDIO_FAILED && d.u.audio_state.message.n == 10);
+    m.u.audio_state.state = 9; /* a state this build doesn't know: skipped, not fatal */
+    n = encode(&m, buf, sizeof buf);
+    CHECK(qr_msg_decode(buf, n, &d) == QR_E_UNKNOWN);
+
+    /* Datagrams. */
+    uint8_t opus[300];
+    for (size_t i = 0; i < sizeof opus; i++) opus[i] = (uint8_t)i;
+    qr_audio_packet a = {0xFFFFFC40u, QR_AUDIO_OPUS, {opus, sizeof opus}}, b;
+    qr_writer w;
+    qr_writer_init(&w, buf, sizeof buf);
+    CHECK(qr_audio_packet_encode(&w, &a) == QR_OK);
+    CHECK(qr_audio_packet_decode(buf, w.len, &b) == QR_OK);
+    CHECK(b.timestamp == 0xFFFFFC40u && b.codec == QR_AUDIO_OPUS && b.packet.n == sizeof opus);
+    CHECK(memcmp(b.packet.p, opus, sizeof opus) == 0);
+    CHECK(qr_audio_packet_decode(buf, 3, &b) == QR_E_INVALID); /* header cut short */
+    uint8_t other[] = {0x02, 0x00, 0x01, 0xAA};          /* a kind this build doesn't know */
+    CHECK(qr_audio_packet_decode(other, sizeof other, &b) == QR_E_UNKNOWN);
+    uint8_t empty[] = {0x01, 0x00, 0x01};                /* no packet */
+    CHECK(qr_audio_packet_decode(empty, sizeof empty, &b) == QR_E_INVALID);
+    uint8_t codec[] = {0x01, 0x00, 0x07, 0xAA};          /* another codec */
+    CHECK(qr_audio_packet_decode(codec, sizeof codec, &b) == QR_E_UNKNOWN);
+    uint8_t big[1200] = {0x01, 0x00, 0x01};
+    CHECK(qr_audio_packet_decode(big, sizeof big, &b) == QR_E_TOO_BIG);
+    a.packet.n = 0;
+    qr_writer_init(&w, buf, sizeof buf);
+    CHECK(qr_audio_packet_encode(&w, &a) == QR_E_TOO_BIG);
+}
+
 int main(void) {
     test_varint();
     test_utf8();
@@ -530,6 +575,7 @@ int main(void) {
     test_input_messages();
     test_file_messages();
     test_displays_message();
+    test_audio();
     test_stream_of_messages();
     test_forward_compat_and_errors();
     test_relay_framing();

@@ -252,6 +252,82 @@ static void test_bulk(const qr::HostCert &cert) {
     server.Stop();
 }
 
+// Datagrams both ways: the viewer sends 50, the host echoes each. Loopback loses none; a
+// datagram bigger than the path allows is refused, and nothing is left waiting at the end.
+struct DgramHost : qr::SessionHandler {
+    Waiter w;
+    int got = 0;
+    void OnDatagram(qr::Session &s, const uint8_t *p, size_t n) override {
+        {
+            std::lock_guard lock(w.mu);
+            got++;
+        }
+        s.SendDatagram(p, n);
+        w.notify();
+    }
+};
+struct DgramViewer : qr::SessionHandler {
+    Waiter w;
+    bool connected = false;
+    int got = 0, bad = 0;
+    qr::Session *session = nullptr;
+    void OnConnected(qr::Session &s) override {
+        std::lock_guard lock(w.mu);
+        connected = true;
+        session = &s;
+        w.notify();
+    }
+    void OnDatagram(qr::Session &, const uint8_t *p, size_t n) override {
+        std::lock_guard lock(w.mu);
+        got++;
+        if (n != 300 || p[0] != p[299]) bad++;
+        w.notify();
+    }
+};
+
+static void test_datagrams(const qr::HostCert &cert) {
+    std::string err;
+    DgramHost host;
+    qr::Server server;
+    qr::TransportSettings ts;
+    CHECK(server.Start(cert, 0, &host, ts, err));
+    DgramViewer viewer;
+    qr::Client client;
+    CHECK(client.Connect("127.0.0.1", server.Port(), 0, cert.sha256.data(), &viewer, ts, err));
+    CHECK(viewer.w.wait([&] { return viewer.connected; }));
+    // Each side's permission to send (DATAGRAM_STATE_CHANGED) can come just after CONNECTED: probe
+    // until one round trip works, then count.
+    std::vector<uint8_t> d(300, 0xAB);
+    bool echoed = false;
+    for (int i = 0; i < 100 && !echoed; i++) {
+        viewer.session->SendDatagram(d.data(), d.size());
+        echoed = viewer.w.wait([&] { return viewer.got > 0; }, 20);
+    }
+    CHECK(echoed);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    {
+        std::scoped_lock lock(host.w.mu, viewer.w.mu);
+        host.got = viewer.got = 0;
+    }
+    for (int i = 0; i < 50; i++) {
+        d.assign(300, (uint8_t)i);
+        CHECK(viewer.session->SendDatagram(d.data(), d.size()));
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    viewer.w.wait([&] { return viewer.got == 50; }, 5000);
+    CHECK(host.got == 50 && viewer.got == 50 && viewer.bad == 0);
+    std::vector<uint8_t> big(8000, 1);
+    CHECK(!viewer.session->SendDatagram(big.data(), big.size()));
+    bool drained = false;
+    for (int i = 0; i < 100 && !drained; i++) {
+        drained = viewer.session->PendingDatagrams() == 0;
+        if (!drained) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(drained);
+    client.Close();
+    server.Stop();
+}
+
 static void test_wrong_pin(const qr::HostCert &cert) {
     std::string err;
     HostSide host;
@@ -352,6 +428,7 @@ int main(int argc, char **argv) {
         if (want("session")) test_session(cert);
         if (want("wrong_pin")) test_wrong_pin(cert);
         if (want("bulk")) test_bulk(cert);
+        if (want("datagrams")) test_datagrams(cert);
         if (want("hold")) test_session_hold(cert);
         if (want("stop_hold")) test_stop_waits_for_hold(cert);
     }

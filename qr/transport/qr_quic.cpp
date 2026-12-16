@@ -51,6 +51,9 @@ QUIC_SETTINGS make_settings(const TransportSettings &s, bool server) {
     // trip: a 4 MB file piece at 40 ms would crawl at 1.6 MB/s, and so would a big keyframe.
     q.StreamRecvWindowUnidiDefault = 1u << 20;
     q.IsSet.StreamRecvWindowUnidiDefault = 1;
+    // Audio goes as datagrams (late audio is worse than lost audio). Both ends take them.
+    q.DatagramReceiveEnabled = 1;
+    q.IsSet.DatagramReceiveEnabled = 1;
     if (s.bbr) {
         q.CongestionControlAlgorithm = QUIC_CONGESTION_CONTROL_ALGORITHM_BBR;
         q.IsSet.CongestionControlAlgorithm = 1;
@@ -61,6 +64,7 @@ QUIC_SETTINGS make_settings(const TransportSettings &s, bool server) {
 struct SendBuf {
     QUIC_BUFFER qb[1];
     std::vector<uint8_t> data;
+    bool sent = false; // a datagram that has left (counted out of Session::datagramsOut_)
 };
 } // namespace
 
@@ -345,6 +349,21 @@ void Session::Release() {
     if (--holds_ == 0 && owner) owner->WakeReaper();
 }
 
+bool Session::SendDatagram(const uint8_t *data, size_t len) {
+    if (closed_ || !connected_ || !len || len > maxDatagram_.load()) return false;
+    auto *sb = new SendBuf;
+    sb->data.assign(data, data + len);
+    sb->qb[0].Buffer = sb->data.data();
+    sb->qb[0].Length = (uint32_t)len;
+    datagramsOut_++;
+    if (QUIC_FAILED(g_api->DatagramSend(conn_, sb->qb, 1, QUIC_SEND_FLAG_NONE, sb))) {
+        datagramsOut_--;
+        delete sb;
+        return false;
+    }
+    return true;
+}
+
 void Session::Close(uint64_t appError) {
     if (!closed_) g_api->ConnectionShutdown(conn_, QUIC_CONNECTION_SHUTDOWN_FLAG_NONE, appError);
 }
@@ -517,6 +536,24 @@ QUIC_STATUS Session::OnConnectionEvent(QUIC_CONNECTION_EVENT *ev) {
         }
         g_api->SetCallbackHandler(s, (void *)StreamCb, st);
         if (!accept) g_api->StreamShutdown(s, QUIC_STREAM_SHUTDOWN_FLAG_ABORT, QR_ERR_PROTOCOL);
+        break;
+    }
+    case QUIC_CONNECTION_EVENT_DATAGRAM_STATE_CHANGED:
+        maxDatagram_ = ev->DATAGRAM_STATE_CHANGED.SendEnabled ? ev->DATAGRAM_STATE_CHANGED.MaxSendLength : 0;
+        break;
+    case QUIC_CONNECTION_EVENT_DATAGRAM_RECEIVED: {
+        const QUIC_BUFFER *b = ev->DATAGRAM_RECEIVED.Buffer;
+        if (b && b->Length) handler_->OnDatagram(*this, b->Buffer, b->Length);
+        break;
+    }
+    case QUIC_CONNECTION_EVENT_DATAGRAM_SEND_STATE_CHANGED: {
+        // Waiting counts only until it leaves (SENT or any later state): in flight is not waiting.
+        auto *sb = static_cast<SendBuf *>(ev->DATAGRAM_SEND_STATE_CHANGED.ClientContext);
+        if (!sb->sent && ev->DATAGRAM_SEND_STATE_CHANGED.State != QUIC_DATAGRAM_SEND_UNKNOWN) {
+            sb->sent = true;
+            datagramsOut_--;
+        }
+        if (QUIC_DATAGRAM_SEND_STATE_IS_FINAL(ev->DATAGRAM_SEND_STATE_CHANGED.State)) delete sb;
         break;
     }
     case QUIC_CONNECTION_EVENT_SHUTDOWN_INITIATED_BY_TRANSPORT:

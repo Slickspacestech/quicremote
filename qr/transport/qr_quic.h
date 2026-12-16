@@ -42,6 +42,8 @@ struct SessionHandler {
     // numbers its own frames). Runs on an msquic worker: keep it short.
     virtual void OnFrameAcked(Session &, uint64_t /*displayId*/, uint64_t /*seq*/, uint64_t /*sentUs*/, size_t /*bytes*/,
                               bool /*delivered*/) {}
+    // A QUIC datagram (unreliable, unordered; today only audio). Runs on an msquic worker.
+    virtual void OnDatagram(Session &, const uint8_t * /*data*/, size_t /*len*/) {}
     // Connection is gone. transportStatus is nonzero when the transport ended it
     // (handshake failure, pin mismatch, idle timeout); appError is the peer's or ours.
     // A server frees the Session soon after this returns unless it is held (Session::Retain).
@@ -100,6 +102,11 @@ public:
     bool SendBulk(const qr_bulk &h, const uint8_t *data, size_t len);
     // Bulk bytes sent and not yet acknowledged: a file sender waits while this is high.
     size_t PendingBulkBytes();
+    // One QUIC datagram: never retransmitted, so for data that is worthless late (audio).
+    // False when the peer takes none or it is bigger than the path allows. Thread-safe.
+    bool SendDatagram(const uint8_t *data, size_t len);
+    // Datagrams waiting to leave (the congestion window is full); in flight ones don't count.
+    int PendingDatagrams() const { return datagramsOut_.load(); }
     // Starts a graceful shutdown; OnClosed follows. Safe from any thread or callback.
     void Close(uint64_t appError = 0);
     // Backpressure: what the host has sent of one display that is not acknowledged yet. Thread-safe.
@@ -156,6 +163,8 @@ private:
     uint8_t pin_[32]{};
     QUIC_STATUS transportStatus_ = 0;
     uint64_t appError_ = 0;
+    std::atomic<uint32_t> maxDatagram_{0}; // 0 until the peer allows datagrams
+    std::atomic<int> datagramsOut_{0};
 };
 
 // Host side: listens on a UDP port and accepts viewer sessions.

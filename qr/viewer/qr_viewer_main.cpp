@@ -9,6 +9,7 @@
 //                    [--secret HEX] [--remote-cursor] [--input-test] [--no-clipboard]
 //                    [--send PATH]... [--get FOLDER] [--clip-picture]
 //                    [--device KEY] [--no-remember] [--send-at S] [--status-log] [--no-bulk-pacing]
+//                    [--sound] [--sound-to-speaker]
 //
 // --secret: the host's control secret (qr_host --control prints it); without it the session
 // only watches. --remote-cursor: start with the PC's pointer drawn into the picture (the menu
@@ -37,6 +38,11 @@
 // The view mode, the display shown and where each window was are remembered per device (--device
 // KEY, else the address connected to) and used the next time; anything given on the command line
 // wins. --no-remember leaves them alone (tests).
+//
+// Sound: off at the start of every session. "Sound: off" on the menu bar turns the PC's sound on
+// (the host captures nothing until then) and off again; a reconnect keeps the choice. --sound
+// starts with it on; headless, it is decoded and counted but not played unless
+// --sound-to-speaker.
 //
 // Shortcuts (Options > Viewer shortcuts turns them off, so the PC gets these keys too):
 // Ctrl+Shift+V types the clipboard, Ctrl+Shift+1..9 show the PC's first to ninth display (in a
@@ -95,6 +101,7 @@ struct Args {
     int seconds = 0;
     bool headless = false, sameClock = false, stamp = false, softwareDecode = false, bbr = false;
     bool remoteCursor = false, inputTest = false, noClipboard = false, clipPicture = false;
+    bool sound = false, soundToSpeaker = false;
     int testIntervalMs = 20;
     int sasAt = 0;                 // --sas-at S: send Ctrl+Alt+Del S seconds after connecting (tests)
     int sendAt = 0;                // --send-at S: send the --send paths S seconds after connecting
@@ -122,6 +129,8 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--remote-cursor") a.remoteCursor = true;
         else if (k == "--input-test") a.inputTest = true;
         else if (k == "--no-clipboard") a.noClipboard = true;
+        else if (k == "--sound") a.sound = true;
+        else if (k == "--sound-to-speaker") a.soundToSpeaker = true;
         else if (k == "--clip-picture") a.clipPicture = true;
         else if (k == "--no-remember") a.remember = false;
         else if (k == "--status-log") a.statusLog = true;
@@ -200,6 +209,7 @@ enum : UINT {
     kCmdArrangeAll,
     kCmdArrangeWindows,
     kCmdToggleAll,
+    kCmdSound,
     kCmdDisplayFirst = 200, // + index in the PC's display list, up to QR_MAX_DISPLAYS
 };
 
@@ -216,6 +226,7 @@ struct Ui {
     bool shortcuts = true;
     std::set<uint32_t> swallowed; // virtual keys of shortcuts: their releases stay here too
     bool remoteCursor = false;
+    bool sound = false; // the technician's choice; the receiver says whether it is really on
     uint64_t typeIntervalMs = 20;
     std::set<uint32_t> keysDown; // scan codes (0x1000 | vk for Pause) the PC has as held
     uint32_t buttons = 0;        // QR_BUTTON_x bits the PC has as held
@@ -730,6 +741,9 @@ void UpdateMenu() {
     UpdateDisplayMenu();
     const UINT speed = g_ui.typeIntervalMs <= 5 ? kCmdSpeedFast : g_ui.typeIntervalMs >= 60 ? kCmdSpeedSlow : kCmdSpeedNormal;
     CheckMenuRadioItem(g_ui.menu, kCmdSpeedFast, kCmdSpeedSlow, speed, MF_BYCOMMAND);
+    const bool hear = g_receiver && g_receiver->CanHearSound();
+    ModifyMenuW(g_ui.menu, kCmdSound, MF_BYCOMMAND | MF_STRING | (hear ? MF_ENABLED : MF_GRAYED), kCmdSound,
+                hear && g_receiver->SoundOn() ? L"Sound: on" : L"Sound: off");
     DrawMenuBar(g_ui.hwnd);
 }
 
@@ -764,6 +778,7 @@ HMENU BuildMenu() {
     AppendMenuW(bar, MF_POPUP, (UINT_PTR)g_ui.displayMenu, L"Display");
     AppendMenuW(bar, MF_POPUP, (UINT_PTR)g_ui.viewMenu, L"View");
     AppendMenuW(bar, MF_POPUP, (UINT_PTR)options, L"Options");
+    AppendMenuW(bar, MF_STRING | MF_GRAYED, kCmdSound, L"Sound: off"); // a button on the bar, not a menu
     return bar;
 }
 
@@ -794,6 +809,13 @@ void OnCommand(UINT id) {
         if (g_receiver) g_receiver->SetShareClipboard(g_ui.shareClipboard);
         break;
     case kCmdShortcuts: g_ui.shortcuts = !g_ui.shortcuts; break;
+    case kCmdSound:
+        if (g_receiver && g_receiver->CanHearSound()) {
+            g_ui.sound = !g_receiver->SoundOn();
+            g_receiver->SetSound(g_ui.sound);
+            UpdateMenu();
+        }
+        break;
     case kCmdSendFiles:
         if (g_receiver && g_receiver->CanTransferFiles()) {
             auto files = PickFiles(g_ui.hwnd);
@@ -911,6 +933,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case kMsgPermissions: // WELCOME: the displays are known, and what this session may do
         ApplyLayout();
+        UpdateMenu();
+        return 0;
+    case kMsgSound: // the host turned the sound on, off, or couldn't
+        if (g_receiver && !g_receiver->SoundOn()) g_ui.sound = false;
         UpdateMenu();
         return 0;
     case kMsgLayout:
@@ -1148,7 +1174,8 @@ int main(int argc, char **argv) {
                              "       [--headless --seconds N] [--same-clock] [--stamp] [--software-decode] [--bbr] [--name TEXT]\n"
                              "       [--csv FILE] [--secret HEX] [--remote-cursor] [--no-clipboard]\n"
                              "       [--input-test [--test-interval MS] [--send PATH]... [--get FOLDER] [--clip-picture]]\n"
-                             "       [--device KEY] [--no-remember] [--send-at S] [--status-log] [--no-bulk-pacing]\n");
+                             "       [--device KEY] [--no-remember] [--send-at S] [--status-log] [--no-bulk-pacing]\n"
+                             "       [--sound] [--sound-to-speaker]\n");
         return 2;
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -1241,6 +1268,9 @@ int main(int argc, char **argv) {
     vo.showRemoteCursor = a.remoteCursor;
     vo.notify = hwnd;
     vo.shareClipboard = !a.noClipboard;
+    vo.sound = a.sound;
+    vo.soundToSpeaker = !a.headless || a.soundToSpeaker;
+    g_ui.sound = a.sound;
     if (hwnd) {
         // Every key while the window is in front, the Windows key and Alt+Tab included.
         g_ui.hook = SetWindowsHookExW(WH_KEYBOARD_LL, KeyboardHook, GetModuleHandleW(nullptr), 0);
@@ -1283,6 +1313,7 @@ int main(int argc, char **argv) {
         if (hwnd) { // carry the window's choices into the new connection
             vo.showRemoteCursor = g_ui.remoteCursor;
             vo.shareClipboard = g_ui.shareClipboard;
+            vo.sound = g_ui.sound;
         }
         Receiver rx(vo, dev.Get(), a.headless ? nullptr : &g_ui.view);
         g_receiver = &rx;

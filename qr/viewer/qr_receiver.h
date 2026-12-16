@@ -13,6 +13,7 @@
 // reports when each reached the screen (RecordShown). Headless, each display's picture is drawn
 // into an offscreen texture on its decode thread.
 #pragma once
+#include "qr_audio_player.h"
 #include "qr_clipboard.h"
 #include "qr_decoder.h"
 #include "qr_files.h"
@@ -46,6 +47,8 @@ struct ViewerOptions {
     bool showRemoteCursor = false; // ask the host to draw its pointer into the picture
     HWND notify = nullptr;         // gets kMsgCursor / kMsgPermissions when those change
     bool shareClipboard = true;    // copy and paste both ways, when the host allows it
+    bool sound = false;            // ask for the PC's sound at WELCOME (a reconnect keeps the choice)
+    bool soundToSpeaker = true;    // false: decode and count, play nothing (headless tests)
 };
 
 // One of the PC's displays, as WELCOME described it (the PC's pixels, virtual-desktop position).
@@ -59,6 +62,7 @@ struct RemoteDisplay {
 constexpr UINT kMsgCursor = WM_APP + 2;      // the PC's pointer shape changed
 constexpr UINT kMsgPermissions = WM_APP + 3; // WELCOME arrived: what this viewer may do, the displays
 constexpr UINT kMsgDisplays = WM_APP + 4;    // the PC's displays changed (plugged in, removed, resized)
+constexpr UINT kMsgSound = WM_APP + 5;       // the PC's sound went on or off (AUDIO_STATE)
 
 // A decoded picture of one display, with what its delay is measured from.
 struct Picture {
@@ -90,6 +94,7 @@ public:
     void OnControl(Session &s, const qr_msg &m) override;
     void OnFrame(Session &s, const qr_frame_header &h, const uint8_t *payload, size_t len) override;
     void OnBulk(Session &s, const qr_bulk &h, const uint8_t *payload, size_t len) override;
+    void OnDatagram(Session &s, const uint8_t *data, size_t len) override;
     void OnClosed(Session &s, QUIC_STATUS transportStatus, uint64_t appError) override;
 
     // Every ~250 ms from the owner's thread. Headless, it also follows a change of the PC's
@@ -133,6 +138,11 @@ public:
     bool GetCopiedFiles(const std::wstring &folder); // what is copied in Explorer on the PC, into folder
     void CancelFiles();
     std::vector<std::string> Notes(); // every status line so far (the last 200), for tests
+
+    // The PC's sound: off unless asked for. CanHearSound: the host offers it and allows it here.
+    bool CanHearSound() const { return (perms_ & QR_PERM_AUDIO) && (features_ & QR_FEATURE_AUDIO); }
+    bool SoundOn() const { return soundOn_; }
+    void SetSound(bool on);
 
 private:
     struct Pending; // a frame waiting for its turn to be decoded
@@ -189,6 +199,10 @@ private:
     std::unique_ptr<ClipboardSync> clip_;
     std::unique_ptr<FileSender> filesOut_;
     std::unique_ptr<FileReceiver> filesIn_;
+    std::unique_ptr<AudioPlayer> player_; // while the sound is on
+    std::atomic<bool> soundOn_{false};
+    AudioPlayStats soundTotals_; // the last player's, for Report
+    bool soundUsed_ = false;
     // For the title: the last second.
     uint64_t winStartUs_ = 0, winFrames_ = 0, winBytes_ = 0;
     std::vector<int64_t> winShown_;

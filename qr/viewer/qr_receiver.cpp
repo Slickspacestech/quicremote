@@ -86,11 +86,18 @@ void Receiver::Stop() {
         std::unique_ptr<ClipboardSync> clip;
         std::unique_ptr<FileSender> out;
         std::unique_ptr<FileReceiver> in;
+        std::unique_ptr<AudioPlayer> player;
         {
             std::lock_guard lock(xmu_);
             clip.swap(clip_);
             out.swap(filesOut_);
             in.swap(filesIn_);
+            player.swap(player_);
+        }
+        if (player) {
+            player->Stop();
+            std::lock_guard lock(xmu_);
+            soundTotals_ = player->Stats();
         }
     }
     stop_ = true;
@@ -442,7 +449,21 @@ void Receiver::OnControl(Session &s, const qr_msg &m) {
         }
         for (const auto &x : msgs) s.SendControl(x);
         SetShowRemoteCursor(showRemoteCursor_);
+        if (o_.sound && CanHearSound()) SetSound(true);
         if (o_.notify) PostMessageW(o_.notify, kMsgPermissions, 0, 0);
+        break;
+    }
+    case QR_MSG_AUDIO_STATE: {
+        const qr_audio_state &a = m.u.audio_state;
+        std::string why((const char *)a.message.p, a.message.n);
+        if (a.state == QR_AUDIO_ON) {
+            note("sound on", 3000000);
+        } else if (a.state != QR_AUDIO_OFF || soundOn_) {
+            // Failed, refused, or the host stopped it on its own: the player stops too.
+            if (soundOn_) SetSound(false);
+            note(why.empty() ? std::string("sound off") : "no sound: " + why, 8000000);
+        }
+        if (o_.notify) PostMessageW(o_.notify, kMsgSound, 0, 0);
         break;
     }
     case QR_MSG_CURSOR: {
@@ -543,6 +564,42 @@ void Receiver::OnFrame(Session &, const qr_frame_header &h, const uint8_t *paylo
         st->queue[h.seq] = std::move(p);
     }
     st->qcv.notify_one();
+}
+
+void Receiver::SetSound(bool on) {
+    Session *sp = session_;
+    if (on && !CanHearSound()) return;
+    std::unique_ptr<AudioPlayer> old;
+    {
+        std::lock_guard lock(xmu_);
+        if (on == soundOn_) return;
+        soundOn_ = on;
+        if (on) {
+            player_ = std::make_unique<AudioPlayer>(o_.soundToSpeaker);
+            player_->Start();
+            soundUsed_ = true;
+        } else {
+            old.swap(player_);
+        }
+    }
+    if (old) {
+        old->Stop();
+        std::lock_guard lock(xmu_);
+        soundTotals_ = old->Stats();
+    }
+    if (sp) {
+        qr_msg m{};
+        m.type = QR_MSG_AUDIO;
+        m.u.audio.on = on ? 1 : 0;
+        sp->SendControl(m);
+    }
+}
+
+void Receiver::OnDatagram(Session &, const uint8_t *data, size_t len) {
+    qr_audio_packet a;
+    if (qr_audio_packet_decode(data, len, &a) != QR_OK) return;
+    std::lock_guard lock(xmu_);
+    if (player_) player_->Push(a.timestamp, a.packet.p, a.packet.n);
 }
 
 void Receiver::OnClosed(Session &, QUIC_STATUS st, uint64_t) {
@@ -840,6 +897,23 @@ std::string Receiver::Title() {
 }
 
 std::string Receiver::Report() {
+    // Sound first, outside smu_ (xmu_ is never taken under it).
+    std::string sound;
+    {
+        std::lock_guard lock(xmu_);
+        if (soundUsed_) {
+            const AudioPlayStats st = player_ ? player_->Stats() : soundTotals_;
+            char abuf[320];
+            snprintf(abuf, sizeof abuf,
+                     "sound       %llu packets: %llu played, %llu concealed (lost), %llu late, %llu ran dry, %llu pauses, "
+                     "%llu skipped; buffer %d ms; %llu slots of silence%s%s\n",
+                     (unsigned long long)st.jitter.received, (unsigned long long)st.played, (unsigned long long)st.concealed,
+                     (unsigned long long)st.jitter.late, (unsigned long long)st.jitter.underruns, (unsigned long long)st.jitter.pauses,
+                     (unsigned long long)st.jitter.skipped,
+                     st.jitter.target * 20, (unsigned long long)st.silent, st.device.empty() ? "" : "; speaker: ", st.device.c_str());
+            sound = abuf;
+        }
+    }
     std::lock_guard lock(smu_);
     std::string r;
     char buf[320];
@@ -901,6 +975,7 @@ std::string Receiver::Report() {
     snprintf(buf, sizeof buf, "problems    %llu decode errors, %llu gaps skipped%s%s\n", (unsigned long long)decodeErrors_,
              (unsigned long long)gaps_, lastError_.empty() ? "" : ", last: ", lastError_.c_str());
     r += buf;
+    r += sound;
     return r;
 }
 

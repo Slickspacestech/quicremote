@@ -126,6 +126,49 @@ if(QR_TRANSPORT AND WIN32)
   qr_strict(qr_spike)
   qr_with_msquic(qr_spike)
 
+  # ---- libopus (BSD-3-Clause), for the viewer's audio decoder. The host encodes with upstream's
+  # own CELT encoder (shared/TailOpus.c); the browser decodes it upstream, so nothing there decodes.
+  set(QR_OPUS_VERSION "1.5.2")
+  set(QR_OPUS_SHA256 "65c1d2f78b9f2fb20082c38cbe47c951ad5839345876e46941612ee87f9a7ce1")
+  set(QR_OPUS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/.deps/opus-${QR_OPUS_VERSION}")
+  set(_qr_ostamp "")
+  if(EXISTS "${QR_OPUS_DIR}/.stamp")
+    file(READ "${QR_OPUS_DIR}/.stamp" _qr_ostamp)
+  endif()
+  if(NOT _qr_ostamp STREQUAL QR_OPUS_SHA256)
+    set(_qr_otar "${CMAKE_CURRENT_SOURCE_DIR}/.deps/opus-${QR_OPUS_VERSION}.tar.gz")
+    message(STATUS "Fetching libopus ${QR_OPUS_VERSION}")
+    # xiph's own server, then the same file from GitHub's release. As for msquic: when this
+    # CMake can't verify TLS, the SHA-256 pin below vouches for the bytes.
+    set(_qr_ocode 1)
+    foreach(_qr_ourl "https://downloads.xiph.org/releases/opus/opus-${QR_OPUS_VERSION}.tar.gz"
+                     "https://github.com/xiph/opus/releases/download/v${QR_OPUS_VERSION}/opus-${QR_OPUS_VERSION}.tar.gz")
+      foreach(_qr_overify ON OFF)
+        if(NOT _qr_ocode EQUAL 0)
+          file(DOWNLOAD "${_qr_ourl}" "${_qr_otar}" TLS_VERIFY ${_qr_overify} STATUS _qr_ostatus)
+          list(GET _qr_ostatus 0 _qr_ocode)
+        endif()
+      endforeach()
+    endforeach()
+    if(NOT _qr_ocode EQUAL 0)
+      list(GET _qr_ostatus 1 _qr_omsg)
+      message(FATAL_ERROR "libopus download failed: ${_qr_omsg}")
+    endif()
+    file(SHA256 "${_qr_otar}" _qr_ogot)
+    if(NOT _qr_ogot STREQUAL QR_OPUS_SHA256)
+      file(REMOVE "${_qr_otar}")
+      message(FATAL_ERROR "libopus ${QR_OPUS_VERSION}: SHA-256 ${_qr_ogot}, expected ${QR_OPUS_SHA256}")
+    endif()
+    file(REMOVE_RECURSE "${QR_OPUS_DIR}")
+    file(ARCHIVE_EXTRACT INPUT "${_qr_otar}" DESTINATION "${CMAKE_CURRENT_SOURCE_DIR}/.deps")
+    file(REMOVE "${_qr_otar}")
+    file(WRITE "${QR_OPUS_DIR}/.stamp" "${QR_OPUS_SHA256}")
+  endif()
+  set(OPUS_STATIC_RUNTIME ON CACHE BOOL "" FORCE)
+  set(OPUS_INSTALL_PKG_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
+  set(OPUS_INSTALL_CMAKE_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
+  add_subdirectory("${QR_OPUS_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/opus" EXCLUDE_FROM_ALL)
+
   # ---- upstream's capture and encoder, compiled unchanged (windows/host/media) ----
   set(QR_UPSTREAM_HOST "${CMAKE_CURRENT_SOURCE_DIR}/../windows/host")
   add_library(qr_upstream_media STATIC
@@ -135,10 +178,12 @@ if(QR_TRANSPORT AND WIN32)
     ${QR_UPSTREAM_HOST}/media/DesktopColor.cpp
     ${QR_UPSTREAM_HOST}/media/DesktopGdi.cpp
     ${QR_UPSTREAM_HOST}/media/Encoder.cpp
-    ${QR_UPSTREAM_HOST}/media/EncoderSelection.cpp)
+    ${QR_UPSTREAM_HOST}/media/EncoderSelection.cpp
+    ${QR_UPSTREAM_HOST}/rtc/Loopback.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../shared/TailOpus.c)
   # Not NoEhStubs.cpp: it only trims the C++ EH runtime out of upstream's release binaries, and
   # its __CxxFrameHandler4 clashes with libvcruntime once anything else pulls that runtime in.
-  target_include_directories(qr_upstream_media PUBLIC ${QR_UPSTREAM_HOST})
+  target_include_directories(qr_upstream_media PUBLIC ${QR_UPSTREAM_HOST} ${CMAKE_CURRENT_SOURCE_DIR}/../shared)
   target_compile_definitions(qr_upstream_media PUBLIC _HAS_STATIC_RTTI=0)
   target_link_libraries(qr_upstream_media PUBLIC advapi32 d3d11 d3dcompiler dxgi shcore windowsapp mfplat mfuuid ole32 oleaut32 user32 gdi32)
 
@@ -149,7 +194,7 @@ if(QR_TRANSPORT AND WIN32)
   qr_strict(qr_common)
 
   # ---- host: frame sources, the capture -> encode -> QUIC sender, qr_host ----
-  add_library(qr_host_core STATIC host/qr_source.cpp host/qr_sender.cpp host/qr_input.cpp host/qr_service.cpp)
+  add_library(qr_host_core STATIC host/qr_source.cpp host/qr_sender.cpp host/qr_input.cpp host/qr_service.cpp host/qr_audio_sender.cpp)
   target_include_directories(qr_host_core PUBLIC host)
   target_link_libraries(qr_host_core PUBLIC qr_transport qr_common qr_upstream_media qr_bench d2d1 dwrite wtsapi32 advapi32)
   qr_strict(qr_host_core)
@@ -160,9 +205,10 @@ if(QR_TRANSPORT AND WIN32)
   qr_with_msquic(qr_host)
 
   # ---- viewer: decoder, renderer, session, QuicRemoteViewer ----
-  add_library(qr_viewer_core STATIC viewer/qr_decoder.cpp viewer/qr_render.cpp viewer/qr_receiver.cpp viewer/qr_view.cpp)
+  add_library(qr_viewer_core STATIC viewer/qr_decoder.cpp viewer/qr_render.cpp viewer/qr_receiver.cpp viewer/qr_view.cpp
+                                    viewer/qr_audio_player.cpp)
   target_include_directories(qr_viewer_core PUBLIC viewer)
-  target_link_libraries(qr_viewer_core PUBLIC qr_transport qr_common qr_bench d3d11 dxgi mfplat mfuuid wmcodecdspuuid ole32)
+  target_link_libraries(qr_viewer_core PUBLIC qr_transport qr_common qr_bench opus d3d11 dxgi mfplat mfuuid wmcodecdspuuid ole32)
   qr_strict(qr_viewer_core)
 
   add_executable(QuicRemoteViewer viewer/qr_viewer_main.cpp)
@@ -174,6 +220,10 @@ if(QR_TRANSPORT AND WIN32)
   add_executable(qr_impair tools/qr_impair.cpp)
   target_link_libraries(qr_impair PRIVATE ws2_32 winmm)
   qr_strict(qr_impair)
+
+  add_executable(qr_playtest tools/qr_playtest.cpp)
+  target_link_libraries(qr_playtest PRIVATE ole32)
+  qr_strict(qr_playtest)
 
   add_executable(qr_stampwin tools/qr_stampwin.cpp)
   target_link_libraries(qr_stampwin PRIVATE qr_bench ws2_32 d3d11 dxgi user32 shcore)
@@ -213,6 +263,12 @@ if(QR_BUILD_TESTS)
     qr_strict(test_transport)
     qr_with_msquic(test_transport)
     add_test(NAME test_transport COMMAND test_transport)
+
+    add_executable(test_audio tests/test_audio.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../shared/TailOpus.c)
+    target_include_directories(test_audio PRIVATE common ${CMAKE_CURRENT_SOURCE_DIR}/../shared)
+    target_link_libraries(test_audio PRIVATE opus)
+    qr_strict(test_audio)
+    add_test(NAME test_audio COMMAND test_audio)
 
     add_executable(test_files tests/test_files.cpp)
     target_link_libraries(test_files PRIVATE qr_common)

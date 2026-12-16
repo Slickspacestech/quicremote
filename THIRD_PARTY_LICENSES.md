@@ -8,6 +8,14 @@ TailRemote links against the following third-party open-source library:
 |---|---|---|---|
 | **Mbed TLS** | macOS, Windows | Apache-2.0 OR GPL-2.0-or-later | https://github.com/Mbed-TLS/mbedtls |
 
+QuicRemote's own programs (`qr/`: `qr_host`, `QuicRemoteViewer`) add:
+
+| Component | Used by | License | Source |
+|---|---|---|---|
+| **MsQuic** (`msquic.dll`, shipped beside the programs) | host, viewer | MIT | https://github.com/microsoft/msquic |
+| **OpenSSL** (linked into that `msquic.dll`) | host, viewer | Apache-2.0 | https://github.com/openssl/openssl |
+| **libopus** (statically linked, decoder only) | viewer | BSD-3-Clause (the notice below) | https://opus-codec.org |
+
 ### Optional Runtime Downloads (Not Bundled)
 
 - **Virtual Display Driver** (Windows, MIT, https://github.com/VirtualDrivers/Virtual-Display-Driver): optionally downloaded and installed on demand when the user enables virtual displays.

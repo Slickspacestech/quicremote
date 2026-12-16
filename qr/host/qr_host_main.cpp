@@ -8,7 +8,7 @@
 //           [--max-bitrate 20000000] [--vbv-frames 1] [--capture-min-ms MS] [--source-fps N]
 //           [--once] [--seconds N] [--bbr] [--log-adapt] [--gpu-priority normal|high|realtime]
 //           [--control | --secret HEX] [--log-input] [--copy-files PATH;PATH] [--log PATH]
-//           [--files-to DIR] [--no-bulk-pacing] [--displays-change S:N]
+//           [--files-to DIR] [--no-bulk-pacing] [--displays-change S:N] [--audio-tone]
 //   qr_host --install-service ARGS | --uninstall-service      (see qr_service.h)
 //
 // --control: let a viewer drive the mouse and keyboard, paste keystrokes, share the clipboard
@@ -22,6 +22,10 @@
 // a viewer's files in DIR instead, and allows files with the synthetic source too (benchmarks of
 // file transfers beside video). --no-bulk-pacing sends files with the old fixed 16 MB window
 // instead of pacing them by the round trip (A/B tests; see qr_bulk_pacer.h).
+//
+// Sound: a viewer with the secret may turn on the PC's sound (AUDIO); it is off at the start of
+// every session and nothing is captured until then (qr_audio_sender.h). --audio-tone sends a
+// test tone instead of the speaker, and allows sound with the synthetic source too.
 //
 // Displays plugged in, removed or resized during a session: the host lists them again every 2 s
 // and sends viewers DISPLAYS. A display keeps its id while it is plugged in (ids follow Windows'
@@ -46,6 +50,7 @@
 //
 // Prints the certificate fingerprint (the viewer's --pin), then stats every 2 s: frames,
 // bitrate, encode and acknowledgement delay, and this process's CPU use.
+#include "qr_audio_sender.h"
 #include "qr_clipboard.h"
 #include "qr_files.h"
 #include "qr_input.h"
@@ -128,6 +133,7 @@ struct Args {
     std::string stopEvent, sasEvent;  // from the service: when to exit; how to ask for Ctrl+Alt+Del
     uintptr_t certHandle = 0;         // from the service: the pipe with the certificate
     bool fixed = false, stamp = true, once = false, bbr = false, logAdapt = false, control = false, logInput = false;
+    bool audioTone = false;
 };
 
 bool parse(int argc, char **argv, Args &a) {
@@ -147,6 +153,7 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--control") a.control = true;
         else if (k == "--log-input") a.logInput = true;
         else if (k == "--no-bulk-pacing") FileSender::Pacing = false;
+        else if (k == "--audio-tone") a.audioTone = true;
         else if (!val(v)) return false;
         else if (k == "--secret") a.secret = v;
         else if (k == "--copy-files") a.copyFiles = v;
@@ -276,6 +283,7 @@ struct Host : SessionHandler {
         std::shared_ptr<FileSender> filesOut; // when perms has FILES
         std::shared_ptr<FileReceiver> filesIn;
         std::shared_ptr<void> user;           // the files' identity, as the service (a token)
+        std::shared_ptr<AudioSender> audio;   // when perms has AUDIO
     };
     std::vector<Entry> sessions; // each held (Retain) until main drops it
     std::atomic<int> connections{0}, closedCount{0};
@@ -484,6 +492,7 @@ struct Host : SessionHandler {
                 perms |= QR_PERM_CONTROL | QR_PERM_KEYPASTE | QR_PERM_CLIPBOARD | (folder.empty() ? 0 : QR_PERM_FILES);
             else if (!a.filesTo.empty() && !folder.empty() && SameSecret(secret, m.u.hello.grant))
                 perms |= QR_PERM_FILES; // a benchmark: files beside the synthetic picture
+            if (SameSecret(secret, m.u.hello.grant) && (a.source == "desktop" || a.audioTone)) perms |= QR_PERM_AUDIO;
             std::printf("HELLO from %.*s: %s\n", (int)m.u.hello.viewer_name.n, (const char *)m.u.hello.viewer_name.p,
                         (perms & QR_PERM_CONTROL) ? "view and control" : "view only");
             std::fflush(stdout);
@@ -516,11 +525,20 @@ struct Host : SessionHandler {
                         e.user = user;
                         std::printf("files: saved to %ls%s\n", folder.c_str(), as ? " as the signed-in user" : "");
                     }
+                    if (perms & QR_PERM_AUDIO) {
+                        e.audio = std::make_shared<AudioSender>(s, a.audioTone, [sp](uint64_t state, const std::string &why) {
+                            qr_msg st{};
+                            st.type = QR_MSG_AUDIO_STATE;
+                            st.u.audio_state.state = state;
+                            st.u.audio_state.message = {(const uint8_t *)why.data(), why.size()};
+                            sp->SendControl(st);
+                        });
+                    }
                 }
             }
             r.type = QR_MSG_WELCOME;
             r.u.welcome.permissions = perms;
-            r.u.welcome.features = QR_FEATURE_DISPLAYS;
+            r.u.welcome.features = QR_FEATURE_DISPLAYS | QR_FEATURE_AUDIO;
             {
                 std::lock_guard lock(mu);
                 r.u.welcome.display_count = fillDisplays(r.u.welcome.displays);
@@ -673,6 +691,24 @@ struct Host : SessionHandler {
             }
             break;
         }
+        case QR_MSG_AUDIO: {
+            std::shared_ptr<AudioSender> au;
+            {
+                std::lock_guard lock(mu);
+                for (auto &e : sessions)
+                    if (e.s == &s) au = e.audio;
+            }
+            if (au) {
+                au->Set(m.u.audio.on != 0);
+            } else if (m.u.audio.on) {
+                static const char why[] = "this session may not hear the PC";
+                r.type = QR_MSG_AUDIO_STATE;
+                r.u.audio_state.state = QR_AUDIO_REFUSED;
+                r.u.audio_state.message = {(const uint8_t *)why, sizeof why - 1};
+                s.SendControl(r);
+            }
+            break;
+        }
         case QR_MSG_FILE_REQUEST: {
             std::shared_ptr<FileSender> out;
             std::shared_ptr<FileReceiver> in;
@@ -703,6 +739,7 @@ struct Host : SessionHandler {
 
     std::vector<std::shared_ptr<VideoSender>> retired;
     uint64_t idleReports = 0; // printStats: idle passes since a viewer was last streaming
+    AudioStats lastAudio;     // printStats: the audio counters at the last pass
 
     // Main thread: stop senders of closed sessions, then let the sessions go.
     void reap() {
@@ -726,6 +763,7 @@ struct Host : SessionHandler {
             e.clip.reset();   // these three join their threads too
             e.filesOut.reset();
             e.filesIn.reset(); // and deletes unfinished parts
+            e.audio.reset();   // stops capture, joins its thread
             e.senders.clear(); // joins their threads
             e.s->Release();
         }
@@ -735,9 +773,13 @@ struct Host : SessionHandler {
         double total, core;
         cpu.sample(total, core);
         std::map<uint64_t, std::shared_ptr<VideoSender>> snds;
+        std::shared_ptr<AudioSender> au;
         {
             std::lock_guard lock(mu);
-            if (!sessions.empty()) snds = sessions.front().senders;
+            if (!sessions.empty()) {
+                snds = sessions.front().senders;
+                au = sessions.front().audio;
+            }
         }
         // Idle: once, then every 10 minutes (the service's host runs for days; its log is a file).
         if (snds.empty() && idleReports++ % 300 == 0) std::printf("cpu %.1f%% (%.0f%% of a core), waiting for a viewer\n", total, core);
@@ -752,6 +794,15 @@ struct Host : SessionHandler {
                         which, st.source.c_str(), st.width, st.height, st.encoder.empty() ? "-" : st.encoder.c_str(), st.fps, cap, st.mbps,
                         st.bitrate / 1e6, st.encodeMsP50, st.encodeMsP95, st.ackMsP50, st.ackMsP95, (unsigned long long)st.skipped,
                         total, core, st.error.empty() ? "" : " | ", st.error.c_str());
+        }
+        if (au) {
+            const AudioStats st = au->Stats();
+            if (st.on || st.packets != lastAudio.packets)
+                std::printf("audio | %.0f packets/s %.0f kbit/s | dropped %llu\n", (st.packets - lastAudio.packets) / 2.0,
+                            (double)(st.bytes - lastAudio.bytes) * 8 / 2000.0, (unsigned long long)(st.dropped - lastAudio.dropped));
+            lastAudio = st;
+        } else {
+            lastAudio = {};
         }
         std::fflush(stdout);
     }

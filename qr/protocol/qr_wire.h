@@ -76,6 +76,8 @@ typedef enum {
     QR_MSG_FILE_CANCEL = 0x1B, /* either side: stop this transfer */
     QR_MSG_FILE_REQUEST = 0x1C, /* viewer -> host: send the files copied on the PC; no body */
     QR_MSG_DISPLAYS = 0x1D,     /* host -> viewer: the PC's displays changed (plugged in, removed, resized) */
+    QR_MSG_AUDIO = 0x1E,        /* viewer -> host: start or stop the PC's sound */
+    QR_MSG_AUDIO_STATE = 0x1F,  /* host -> viewer: sound is on, off, failed or refused */
     QR_MSG_FRAME = 0x40, /* first message of every video stream */
     QR_MSG_BULK = 0x41   /* first message of a bulk stream (clipboard, file pieces), either way */
 } qr_msg_type;
@@ -86,14 +88,16 @@ enum {
     QR_PERM_CONTROL = 1u << 1, /* mouse + keyboard */
     QR_PERM_CLIPBOARD = 1u << 2,
     QR_PERM_FILES = 1u << 3,
-    QR_PERM_KEYPASTE = 1u << 4 /* paste clipboard as keystrokes */
+    QR_PERM_KEYPASTE = 1u << 4, /* paste clipboard as keystrokes */
+    QR_PERM_AUDIO = 1u << 5     /* hear the PC's sound (still off until the viewer asks) */
 };
 
 /* Host features, in WELCOME. */
 enum {
-    QR_FEATURE_DISPLAYS = 1u << 0 /* several displays at once (SUBSCRIBE ADD / REMOVE) */
+    QR_FEATURE_DISPLAYS = 1u << 0, /* several displays at once (SUBSCRIBE ADD / REMOVE) */
     /* A display's id stays its own while it is plugged in (it is never reused for another in the
        session), and DISPLAYS says when the list changes. */
+    QR_FEATURE_AUDIO = 1u << 1 /* the PC's sound on request (AUDIO, AUDIO_STATE, audio datagrams) */
 };
 
 enum { QR_CODEC_H264 = 1, QR_CODEC_HEVC = 2, QR_CODEC_AV1 = 3 };
@@ -233,6 +237,18 @@ typedef struct {
     uint64_t show; /* 1 = draw the PC's cursor into the picture */
 } qr_cursor_mode;
 
+/* The PC's sound. Off at the start of every session: nothing is captured until the viewer
+   sends AUDIO on, and capture stops at AUDIO off or when the viewer leaves. */
+typedef struct {
+    uint64_t on; /* 1 = start, 0 = stop */
+} qr_audio;
+
+enum { QR_AUDIO_OFF = 0, QR_AUDIO_ON = 1, QR_AUDIO_FAILED = 2, QR_AUDIO_REFUSED = 3 };
+typedef struct {
+    uint64_t state;   /* QR_AUDIO_x */
+    qr_bytes message; /* why, for FAILED and REFUSED (may be empty) */
+} qr_audio_state;
+
 typedef struct {
     qr_bytes shape;   /* a CSS cursor name: "default", "text", "pointer", "ew-resize", ... */
     uint64_t visible; /* 0 = the PC shows no cursor */
@@ -287,6 +303,8 @@ typedef struct {
         qr_notice notice;
         qr_cursor_mode cursor_mode;
         qr_cursor cursor;
+        qr_audio audio;
+        qr_audio_state audio_state;
         qr_file_offer file_offer;
         qr_file_result file_result;
         qr_file_cancel file_cancel;
@@ -328,6 +346,25 @@ int qr_msg_decode(const uint8_t *buf, size_t n, qr_msg *out);
 
 /* Append one framed message to w. Returns QR_OK or the writer's error. */
 int qr_msg_encode(qr_writer *w, const qr_msg *m);
+
+/* ---- datagrams ----
+ * A QUIC datagram: kind (varint) | fields. Unknown kinds are dropped. Today only audio:
+ *   QR_DGRAM_AUDIO | timestamp (varint, 48 kHz samples, wraps at 2^32) | codec (varint) | packet
+ * One 20 ms Opus packet (48 kHz stereo) per datagram. A lost one is never sent again. */
+enum { QR_DGRAM_AUDIO = 1 };
+enum { QR_AUDIO_OPUS = 1 };
+#define QR_MAX_AUDIO_PACKET 1000u
+
+typedef struct {
+    uint32_t timestamp; /* first sample, 48 kHz clock */
+    uint64_t codec;     /* QR_AUDIO_OPUS */
+    qr_bytes packet;
+} qr_audio_packet;
+
+/* Write an audio datagram into w. Returns QR_OK or the writer's error. */
+int qr_audio_packet_encode(qr_writer *w, const qr_audio_packet *a);
+/* Decode a datagram: QR_OK (an audio packet), QR_E_UNKNOWN (another kind: drop it) or an error. */
+int qr_audio_packet_decode(const uint8_t *buf, size_t n, qr_audio_packet *out);
 
 #ifdef __cplusplus
 }

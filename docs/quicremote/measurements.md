@@ -305,6 +305,25 @@ Loopback bench: synthetic host, headless viewer, `qr_impair --delay 10 --rate 20
   can't tell the direction apart. So the file got 4–8 Mbit/s of the idle 20 Mbit/s uplink. An
   office desktop's video is usually a few Mbit/s, which leaves files far more.
 
+## Sound (build 12)
+
+Loopback, synthetic host with `--audio-tone` (a 20 ms Opus packet per QUIC datagram, 128 kbit/s),
+headless viewer `--sound` (decoded and counted against the clock, played nowhere), 15 s each,
+video streaming beside it:
+
+| Link (`qr_impair`) | Packets | Concealed (lost) | Ran dry | Skipped | Buffer at the end |
+|---|---|---|---|---|---|
+| Direct | 751 | 0 | 0 | 0 | 60 ms |
+| 20 ms delay, 10 ms jitter, 3% loss | 723 | 19 | 1 | 0 | 80 ms |
+| 15 ms delay, 4 Mbit/s, 100 ms queue | 743 | 2 | 1 | 0 | 80 ms |
+| 120 ms delay, 20 ms jitter | 712 | 0 | 0 | 0 | 60 ms |
+| 300 ms stall every 4 s | 747 | 0 | 3 | 31 | 120 ms |
+
+A stall longer than the buffer always leaves a gap; after it the backlog beyond 240 ms is skipped
+so the sound doesn't stay late. Between the test laptops, the SYSTEM service's real loopback
+capture (the PC playing digital silence from session 0 through `qr_playtest`) sent 750 packets
+in 15 s, all played, none lost.
+
 ## Open items
 
 - **Thin links.** The frame rate now steps down (item 11). Dropping to 720p is still open, and
