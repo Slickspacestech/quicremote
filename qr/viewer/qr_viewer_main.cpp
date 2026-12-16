@@ -8,6 +8,7 @@
 //                    [--software-decode] [--bbr] [--name TEXT] [--csv FILE]
 //                    [--secret HEX] [--remote-cursor] [--input-test] [--no-clipboard]
 //                    [--send PATH]... [--get FOLDER] [--clip-picture]
+//                    [--device KEY] [--no-remember]
 //
 // --secret: the host's control secret (qr_host --control prints it); without it the session
 // only watches. --remote-cursor: start with the PC's pointer drawn into the picture (the menu
@@ -29,6 +30,10 @@
 // across the PC's screen). One display at a time, all displays in one window (placed as they are
 // on the PC), or a window per display (on this PC's other monitors when it has them; closing one
 // stops that display). --layout and --scale start in those modes; --display N with the N-th.
+//
+// The view mode, the display shown and where each window was are remembered per device (--device
+// KEY, else the address connected to) and used the next time; anything given on the command line
+// wins. --no-remember leaves them alone (tests).
 //
 // Shortcuts (Options > Viewer shortcuts turns them off, so the PC gets these keys too):
 // Ctrl+Shift+V types the clipboard, Ctrl+Shift+1..9 show the PC's first to ninth display (in a
@@ -82,6 +87,8 @@ struct Args {
     std::string connect, relay, token, pin, name = "QuicRemote viewer", csv, secret;
     uint64_t display = 0;
     std::string layout = "one", scale = "fit";
+    std::string device;             // --device KEY: what the view is remembered under
+    bool layoutGiven = false, scaleGiven = false, remember = true;
     int seconds = 0;
     bool headless = false, sameClock = false, stamp = false, softwareDecode = false, bbr = false;
     bool remoteCursor = false, inputTest = false, noClipboard = false, clipPicture = false;
@@ -111,6 +118,7 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--input-test") a.inputTest = true;
         else if (k == "--no-clipboard") a.noClipboard = true;
         else if (k == "--clip-picture") a.clipPicture = true;
+        else if (k == "--no-remember") a.remember = false;
         else if (!val(v)) return false;
         else if (k == "--secret") a.secret = v;
         else if (k == "--send") a.send.push_back(v);
@@ -140,8 +148,9 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--name") a.name = v;
         else if (k == "--csv") a.csv = v;
         else if (k == "--display") a.display = strtoull(v.c_str(), nullptr, 10);
-        else if (k == "--layout") a.layout = v;
-        else if (k == "--scale") a.scale = v;
+        else if (k == "--layout") a.layout = v, a.layoutGiven = true;
+        else if (k == "--scale") a.scale = v, a.scaleGiven = true;
+        else if (k == "--device") a.device = v;
         else if (k == "--seconds") a.seconds = atoi(v.c_str());
         else return false;
     }
@@ -467,9 +476,94 @@ std::wstring DisplayTitle(const std::vector<RemoteDisplay> &displays, uint64_t i
     return L"QuicRemote";
 }
 
-// A window of its own for a display (a window per display): on another of this PC's monitors
-// when there is one, else stepped down from the main window.
-std::unique_ptr<ViewWindow> MakeDisplayWindow(size_t index, const std::wstring &title) {
+// ------------------------------------------------------------------ remembered per device
+// HKCU\Software\QuicRemote\Viewer\Devices\KEY: "layout" and "scale" (strings), "display" (the
+// display shown alone), "window" and "window N" (WINDOWPLACEMENT of the main window and of
+// display N's own window).
+std::wstring g_rememberKey; // empty: remember nothing
+
+HKEY DeviceKey(bool write) {
+    if (g_rememberKey.empty()) return nullptr;
+    const std::wstring path = L"Software\\QuicRemote\\Viewer\\Devices\\" + g_rememberKey;
+    HKEY k = nullptr;
+    const LSTATUS st = write ? RegCreateKeyExW(HKEY_CURRENT_USER, path.c_str(), 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr)
+                             : RegOpenKeyExW(HKEY_CURRENT_USER, path.c_str(), 0, KEY_QUERY_VALUE, &k);
+    return st == ERROR_SUCCESS ? k : nullptr;
+}
+
+bool ReadValue(const wchar_t *name, DWORD type, void *out, DWORD size) {
+    HKEY k = DeviceKey(false);
+    if (!k) return false;
+    DWORD t = 0, n = size;
+    const bool ok = RegQueryValueExW(k, name, nullptr, &t, static_cast<BYTE *>(out), &n) == ERROR_SUCCESS && t == type && n == size;
+    RegCloseKey(k);
+    return ok;
+}
+
+std::wstring ReadText(const wchar_t *name) {
+    HKEY k = DeviceKey(false);
+    if (!k) return {};
+    wchar_t buf[64]{};
+    DWORD t = 0, n = sizeof buf - sizeof(wchar_t);
+    const bool ok = RegQueryValueExW(k, name, nullptr, &t, reinterpret_cast<BYTE *>(buf), &n) == ERROR_SUCCESS && t == REG_SZ;
+    RegCloseKey(k);
+    return ok ? std::wstring(buf) : std::wstring();
+}
+
+void WriteValue(const wchar_t *name, DWORD type, const void *data, DWORD size) {
+    if (HKEY k = DeviceKey(true)) {
+        RegSetValueExW(k, name, 0, type, static_cast<const BYTE *>(data), size);
+        RegCloseKey(k);
+    }
+}
+
+std::wstring PlacementName(uint64_t display) { return display ? L"window " + std::to_wstring(display) : L"window"; }
+
+void SavePlacement(HWND h, uint64_t display) {
+    if (g_rememberKey.empty() || !h || !IsWindow(h)) return;
+    WINDOWPLACEMENT wp{sizeof wp};
+    if (!GetWindowPlacement(h, &wp)) return;
+    if (wp.showCmd != SW_SHOWMAXIMIZED) wp.showCmd = SW_SHOWNORMAL; // never come back minimized
+    wp.flags = 0;
+    WriteValue(PlacementName(display).c_str(), REG_BINARY, &wp, sizeof wp);
+}
+
+// Puts the window where it was and shows it (true), or does nothing (false). Windows moves a
+// window that would be off every monitor (one unplugged since) back onto one.
+bool RestorePlacement(HWND h, uint64_t display, bool activate) {
+    WINDOWPLACEMENT wp{};
+    if (!ReadValue(PlacementName(display).c_str(), REG_BINARY, &wp, sizeof wp) || wp.length != sizeof wp) return false;
+    wp.flags = 0;
+    if (wp.showCmd != SW_SHOWMAXIMIZED) wp.showCmd = activate ? SW_SHOWNORMAL : SW_SHOWNOACTIVATE;
+    if (!SetWindowPlacement(h, &wp)) return false;
+    std::printf("window%s placed as last time (%ld,%ld %ldx%ld%s)\n", display ? (" " + std::to_string(display)).c_str() : "",
+                wp.rcNormalPosition.left, wp.rcNormalPosition.top, wp.rcNormalPosition.right - wp.rcNormalPosition.left,
+                wp.rcNormalPosition.bottom - wp.rcNormalPosition.top, wp.showCmd == SW_SHOWMAXIMIZED ? ", maximized" : "");
+    return true;
+}
+
+const wchar_t *ArrangeName(Arrange a) { return a == Arrange::All ? L"all" : a == Arrange::Windows ? L"windows" : L"one"; }
+
+// The view mode and the display shown; the windows' places are saved as they move and close.
+void SaveView() {
+    if (g_rememberKey.empty()) return;
+    const std::wstring arrange = ArrangeName(g_ui.arrange), scale = g_ui.scale == ViewScale::Actual ? L"actual" : L"fit";
+    WriteValue(L"layout", REG_SZ, arrange.c_str(), (DWORD)((arrange.size() + 1) * sizeof(wchar_t)));
+    WriteValue(L"scale", REG_SZ, scale.c_str(), (DWORD)((scale.size() + 1) * sizeof(wchar_t)));
+    if (g_ui.oneDisplay) WriteValue(L"display", REG_QWORD, &g_ui.oneDisplay, sizeof g_ui.oneDisplay);
+}
+
+// A registry key name from the device key: no backslashes, at most 200 characters.
+std::wstring RememberKeyFor(const std::wstring &device) {
+    std::wstring k = device.substr(0, 200);
+    for (auto &c : k)
+        if (c == L'\\' || c < 32) c = L'_';
+    return k;
+}
+
+// A window of its own for a display (a window per display): where it was last time, else on
+// another of this PC's monitors when there is one, else stepped down from the main window.
+std::unique_ptr<ViewWindow> MakeDisplayWindow(size_t index, uint64_t display, const std::wstring &title) {
     std::vector<HMONITOR> others;
     const HMONITOR mainMon = MonitorFromWindow(g_ui.hwnd, MONITOR_DEFAULTTONEAREST);
     EnumDisplayMonitors(
@@ -503,13 +597,15 @@ std::unique_ptr<ViewWindow> MakeDisplayWindow(size_t index, const std::wstring &
         return nullptr;
     }
     DragAcceptFiles(h, g_receiver && g_receiver->CanTransferFiles());
-    ShowWindow(h, SW_SHOWNA); // the main window keeps the keyboard
+    if (!RestorePlacement(h, display, false)) ShowWindow(h, SW_SHOWNA); // the main window keeps the keyboard
+    else if (GetForegroundWindow() == h && g_ui.hwnd) SetForegroundWindow(g_ui.hwnd); // maximized: it took the keyboard
     return w;
 }
 
-void DropWindow(std::unique_ptr<ViewWindow> &w) {
+void DropWindow(uint64_t display, std::unique_ptr<ViewWindow> &w) {
     if (!w) return;
     HWND h = w->Hwnd();
+    SavePlacement(h, display);
     w.reset(); // its render thread stops first
     DestroyWindow(h);
 }
@@ -548,7 +644,7 @@ void ApplyLayout() {
     if (arr == Arrange::Windows) own.assign(ids.begin() + 1, ids.end());
     for (auto it = g_ui.extras.begin(); it != g_ui.extras.end();) {
         if (std::find(own.begin(), own.end(), it->first) == own.end()) {
-            DropWindow(it->second);
+            DropWindow(it->first, it->second);
             it = g_ui.extras.erase(it);
         } else {
             ++it;
@@ -559,7 +655,7 @@ void ApplyLayout() {
         if (!d) continue;
         // Into the map only once made: creating it sends messages that look windows up there.
         if (!g_ui.extras.count(own[i]))
-            if (auto made = MakeDisplayWindow(i + 1, DisplayTitle(displays, own[i]))) g_ui.extras[own[i]] = std::move(made);
+            if (auto made = MakeDisplayWindow(i + 1, own[i], DisplayTitle(displays, own[i]))) g_ui.extras[own[i]] = std::move(made);
         auto it = g_ui.extras.find(own[i]);
         if (it == g_ui.extras.end()) continue;
         it->second->SetDisplays({*d});
@@ -567,6 +663,7 @@ void ApplyLayout() {
     }
     std::string list, desc = arr == Arrange::One ? "one display" : arr == Arrange::All ? "all displays in one window" : "a window per display";
     for (uint64_t id : ids) list += (list.empty() ? "" : ",") + std::to_string(id);
+    SaveView(); // the chosen mode (g_ui.arrange), not the "one" a one-display PC is held to
     const std::string line = desc + " (" + list + "), " + (g_ui.scale == ViewScale::Fit ? "fit" : "actual size") + ", " +
                              std::to_string(1 + g_ui.extras.size()) + " window(s)";
     static std::string lastLine;
@@ -734,6 +831,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_ERASEBKGND:
         return 1;
+    case WM_EXITSIZEMOVE:
+        if (hwnd == g_ui.hwnd) SavePlacement(hwnd, 0);
+        else
+            for (auto &[id, w] : g_ui.extras)
+                if (w->Hwnd() == hwnd) SavePlacement(hwnd, id);
+        return 0;
     case WM_MOUSEMOVE:
         if (ViewWindow *w = WindowOf(hwnd)) w->PointerAt(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
         SendMouse(hwnd, QR_MOUSE_MOVE, GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
@@ -837,6 +940,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             PostMessageW(g_ui.hwnd, kMsgLayout, 0, 0);
             return 0;
         }
+        SavePlacement(hwnd, 0);
+        for (auto &[id, w] : g_ui.extras) SavePlacement(w->Hwnd(), id);
         return DefWindowProcW(hwnd, msg, wp, lp);
     case WM_DESTROY:
         if (hwnd == g_ui.hwnd) PostQuitMessage(0);
@@ -1032,7 +1137,8 @@ int main(int argc, char **argv) {
                              "       [--layout one|all|windows] [--scale fit|actual]\n"
                              "       [--headless --seconds N] [--same-clock] [--stamp] [--software-decode] [--bbr] [--name TEXT]\n"
                              "       [--csv FILE] [--secret HEX] [--remote-cursor] [--no-clipboard]\n"
-                             "       [--input-test [--test-interval MS] [--send PATH]... [--get FOLDER] [--clip-picture]]\n");
+                             "       [--input-test [--test-interval MS] [--send PATH]... [--get FOLDER] [--clip-picture]]\n"
+                             "       [--device KEY] [--no-remember]\n");
         return 2;
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -1077,6 +1183,16 @@ int main(int argc, char **argv) {
     g_ui.dev = dev.Get();
     g_ui.arrange = a.layout == "all" ? Arrange::All : a.layout == "windows" ? Arrange::Windows : Arrange::One;
     g_ui.scale = a.scale == "actual" ? ViewScale::Actual : ViewScale::Fit;
+    if (a.remember && !a.headless) {
+        g_rememberKey = RememberKeyFor(widen(!a.device.empty() ? a.device : !a.connect.empty() ? a.connect : ""));
+        const std::wstring layout = ReadText(L"layout"), scale = ReadText(L"scale");
+        uint64_t display = 0;
+        if (!a.layoutGiven && !layout.empty()) g_ui.arrange = layout == L"all" ? Arrange::All : layout == L"windows" ? Arrange::Windows : Arrange::One;
+        if (!a.scaleGiven && !scale.empty()) g_ui.scale = scale == L"actual" ? ViewScale::Actual : ViewScale::Fit;
+        if (!a.display && ReadValue(L"display", REG_QWORD, &display, sizeof display)) a.display = display;
+        if (!layout.empty())
+            std::printf("remembered for this device: %ls, %ls, display %llu\n", layout.c_str(), scale.c_str(), (unsigned long long)display);
+    }
     if (!a.headless) {
         WNDCLASSEXW wc{sizeof wc};
         wc.lpfnWndProc = WndProc;
@@ -1100,7 +1216,7 @@ int main(int argc, char **argv) {
             std::fprintf(stderr, "window: %s\n", err.c_str());
             return 1;
         }
-        ShowWindow(hwnd, SW_SHOWNORMAL);
+        if (!RestorePlacement(hwnd, 0, true)) ShowWindow(hwnd, SW_SHOWNORMAL);
     }
 
     ViewerOptions vo;
@@ -1290,7 +1406,8 @@ int main(int argc, char **argv) {
         }
     }
     if (g_ui.hook) UnhookWindowsHookEx(g_ui.hook);
-    for (auto &[id, w] : g_ui.extras) DropWindow(w);
+    if (hwnd && IsWindow(hwnd)) SavePlacement(hwnd, 0); // ended by --seconds or a lost connection
+    for (auto &[id, w] : g_ui.extras) DropWindow(id, w);
     g_ui.extras.clear();
     g_ui.mainWin.reset();
     if (hwnd) DestroyWindow(hwnd);
