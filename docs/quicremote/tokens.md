@@ -97,7 +97,7 @@ after a refusal.
   random tokens.
 - **By hand:** `elixir qr/tests/mint_token.exs --pub` prints the test key, and
   `elixir qr/tests/mint_token.exs --device 228 --out t.hex` mints a token
-  (`--perms`, `--approval`, `--kind`, `--ttl`, `--not-before-offset`, `--tech`). **The test key is
+  (`--perms`, `--approval`, `--kind`, `--ttl`, `--not-before-offset`, `--tech`, `--session`). **The test key is
   derived from a public string: anyone can mint tokens for it.** Never give it to a PC that
   matters.
 
@@ -105,9 +105,48 @@ Loopback run (synthetic source, 2026-12-16): a good token was accepted, and a vi
 gave view only. The host refused, each with its own reason: wrong device, expired, Ask first, a
 host token, another key's signature, no token, and the old secret.
 
+## Sessions through the relay (build 17)
+
+A managed PC needs no open port. For each session the platform signs a **host token** (kind 2,
+for this PC, with a fresh 16-byte session id) and gives it to the agent, which asks the service
+to listen for that one session:
+
+```
+agent ──pipe──▶ service (SYSTEM) ──inherited pipe──▶ qr_host (console session)
+                  checks the host token              binds to the relay for that session,
+                  (UseOnce)                          accepts only that session's viewer
+```
+
+- **`\\.\pipe\QuicRemoteHost`** belongs to the service: SYSTEM and Administrators only, this
+  PC only, one instance created first-instance (so nobody else can take the name), one request
+  per connection. Messages are `key=value` lines ending with a blank line
+  (`qr/host/qr_ctl.h`); a reply has `ok=1`, or `ok=0` and `error=`.
+- **`op=session_start`** `host_token=HEX relay=HOST:PORT relay_token=HEX`. The service checks the
+  token (kind, device, time, signature) and uses it once, then asks the host child to listen. The
+  reply has `session` and the relay's `port`.
+- **`op=session_end`** `session=HEX` closes that session's viewer and its listener.
+- **`op=status`** gives the fingerprint, whether the service is managed, the host child's pid and
+  session, and how many sessions and listeners the child has.
+- **The host child gets its own channel**: the service makes a SYSTEM-only, first-instance pipe
+  under a random name, opens its client end inheritable, and passes it as `--control-handle`
+  (the child inherits that handle and the certificate pipe and nothing else). The child takes
+  `op=listen` / `op=end` / `op=status` on it.
+- **A listener takes one viewer, for its own session.** The viewer's token must name the same
+  session, and the host token's `permissions` and `approval` bound what the viewer gets. A
+  listener nobody reaches within 45 s is closed, and so is one whose viewer left.
+- `--no-listen` runs the host with no LAN listener, so the relay is its only way in.
+  `--control-pipe NAME` gives a host started by hand the same channel, for tests.
+- `qr_ctl [--pipe NAME] key=value ...` sends one request (`key=@file` reads the value from a
+  file) and exits 0 when the reply has `ok=1`.
+
+Through the real service on a test PC (2026-12-16, relay on loopback): a token for another PC,
+a viewer token used as a host token and the same host token used twice were refused, each with
+its own reason. The right one started a listener; a headless viewer came through the relay and
+got the lock screen at 2560x1440; `session_end` closed both.
+
 ## Not built yet
 
-- **Host tokens:** the agent asks the service to listen for one session (named pipe), and the
-  service checks the token with `UseOnce`.
-- **Managed mode without a LAN listener:** register with the relay for that session only.
+- **The agent's side:** an SSE `rd_session_start` / `rd_session_end` that the agent hands to the
+  pipe, and the platform's context that signs both tokens and the relay tokens.
 - **The technician's name on the PC** (the privacy notice and a "connected" notice).
+- **A reason in the viewer when the platform ends a session** (it closes with code 0 now).

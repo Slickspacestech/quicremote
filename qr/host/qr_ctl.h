@@ -1,0 +1,52 @@
+// The local control protocol: the agent -> the service (\\.\pipe\QuicRemoteHost), and the
+// service -> its host child (an inherited pipe). SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// A message is "key=value" lines ending with an empty line. Keys are lower-case [a-z0-9_];
+// values are one line of printable text (hex for binary). Every request has "op"; every reply
+// has "ok" (1 or 0) and, when 0, "error". A message is at most kCtlMaxBytes.
+//
+//   op=status                                      -> ok, version, fingerprint, managed, device_id,
+//                                                     host_pid, host_session, sessions, listeners
+//   op=session_start host_token=HEX relay=H:P relay_token=HEX
+//                                                  -> ok, session, port   (service: checks the host
+//                                                     token, then asks the host to listen)
+//   op=session_end session=HEX                     -> ok                  (ends it: Elixir revoked it)
+//
+// The host child understands op=status, op=listen (the service's checked session_start: session,
+// relay, relay_token, permissions, approval, tech) and op=end.
+#pragma once
+#include <windows.h>
+
+#include <cstdint>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace qr {
+
+using CtlMsg = std::map<std::string, std::string>;
+constexpr size_t kCtlMaxBytes = 16 * 1024;
+constexpr wchar_t kCtlPipeName[] = L"\\\\.\\pipe\\QuicRemoteHost";
+
+std::string CtlEncode(const CtlMsg &m);
+
+// Parses complete messages out of buf (bytes read so far); a message is removed from buf once
+// parsed. 1 = one parsed into out, 0 = need more bytes, -1 = malformed or too long.
+int CtlParse(std::string &buf, CtlMsg &out);
+
+// Blocking helpers for a synchronous pipe handle. ReadMsg: false on EOF, error or a bad message.
+bool CtlReadMsg(HANDLE h, std::string &buf, CtlMsg &out);
+bool CtlWriteMsg(HANDLE h, const CtlMsg &m);
+
+// The reply for a failure.
+inline CtlMsg CtlError(const std::string &why) { return {{"ok", "0"}, {"error", why}}; }
+
+std::string HexOf(const uint8_t *p, size_t n);
+bool BytesOfHex(const std::string &hex, std::vector<uint8_t> &out);
+
+// SDDL for SYSTEM, Administrators and, when given, one more SID (string form).
+std::wstring CtlSddl(const std::wstring &extraSid = L"");
+// The current process user's SID as a string ("" if unknown).
+std::wstring CurrentUserSid();
+
+} // namespace qr

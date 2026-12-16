@@ -3,7 +3,7 @@
 #   elixir qr/tests/mint_token.exs --pub
 #       prints the test key's public key (hex), for qr_host --grant-key
 #   elixir qr/tests/mint_token.exs --device 228 [--perms 0x7F] [--approval 0] [--kind 1]
-#       [--ttl 3600] [--not-before-offset 0] [--tech "Test Tech"] [--out FILE]
+#       [--ttl 3600] [--not-before-offset 0] [--tech "Test Tech"] [--session HEX32] [--out FILE]
 #       prints (or writes) the token in hex, for QuicRemoteViewer --grant-file
 #
 # The key is derived from --seed (default: the test vectors' key 1), so anyone can mint tokens
@@ -56,6 +56,7 @@ end
       ttl: :string,
       not_before_offset: :string,
       tech: :string,
+      session: :string,
       out: :string
     ]
   )
@@ -70,7 +71,11 @@ else
 
   f = %{
     kind: Mint.int(Keyword.get(opts, :kind, "1")),
-    session: :crypto.strong_rand_bytes(16),
+    session:
+      (case opts[:session] do
+         nil -> :crypto.strong_rand_bytes(16)
+         hex -> Base.decode16!(hex, case: :mixed)
+       end),
     device: Mint.int(Keyword.fetch!(opts, :device)),
     perms: Mint.int(Keyword.get(opts, :perms, "0x7F")),
     approval: Mint.int(Keyword.get(opts, :approval, "0")),

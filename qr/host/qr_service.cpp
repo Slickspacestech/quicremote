@@ -3,6 +3,8 @@
 #include "qr_service.h"
 
 #include "qr_cert.h"
+#include "qr_ctl.h"
+#include "qr_grant.h"
 
 #include <aclapi.h>
 #include <sddl.h>
@@ -14,6 +16,8 @@
 #include <cstdarg>
 #include <cstdio>
 #include <ctime>
+#include <mutex>
+#include <thread>
 
 namespace qr {
 namespace {
@@ -152,7 +156,19 @@ HANDLE gStop = nullptr, gSessionChanged = nullptr;
 std::vector<std::wstring> gHostArgs;
 FILE *gLog = nullptr;
 
+// The host child's end of the control channel (qr_ctl.h), and what status reports about it.
+std::mutex gChildMu;
+HANDLE gChildCtl = nullptr; // overlapped; ours to close when the child goes
+std::string gChildBuf;      // bytes read past the last reply
+DWORD gChildPid = 0, gChildSession = 0xFFFFFFFF;
+std::string gFingerprint;
+GrantVerifier *gGrants = nullptr; // the platform's keys, from --grant-key (none = unmanaged)
+uint64_t gDeviceId = 0;
+
+std::mutex gLogMu; // the control thread logs too
+
 void Log(const char *fmt, ...) {
+    std::lock_guard lock(gLogMu);
     if (!gLog) return;
     time_t t = time(nullptr);
     tm lt{};
@@ -223,7 +239,7 @@ void SendSas() {
 }
 
 // qr_host as SYSTEM in the session, with the certificate in an inherited pipe.
-HANDLE LaunchChild(DWORD session, const std::wstring &args, const HostCert &cert, std::string &err) {
+HANDLE LaunchChild(DWORD session, const std::wstring &args, const HostCert &cert, HANDLE &ctl, std::string &err) {
     auto fail = [&](const char *what) {
         err = std::string(what) + " failed (" + std::to_string(GetLastError()) + ")";
         return nullptr;
@@ -248,15 +264,33 @@ HANDLE LaunchChild(DWORD session, const std::wstring &args, const HostCert &cert
     if (!written) return fail("WriteFile(certificate)");
     wr.reset();
 
+    // The control channel: a pipe instance only SYSTEM can open, under a name nobody can guess,
+    // created first-instance (so nobody got there first), whose client end the child inherits.
+    uint8_t rnd[16];
+    RandomBytes(rnd, sizeof rnd);
+    const std::string tag = Hex(rnd, sizeof rnd);
+    const std::wstring ctlName = L"\\\\.\\pipe\\QuicRemoteHost.child." + std::to_wstring(GetCurrentProcessId()) + L"." + std::wstring(tag.begin(), tag.end());
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    ConvertStringSecurityDescriptorToSecurityDescriptorW(kSystemOnlySddl, SDDL_REVISION_1, &sd, nullptr);
+    SECURITY_ATTRIBUTES pipeSa{sizeof pipeSa, sd, FALSE};
+    Handle server(CreateNamedPipeW(ctlName.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                                   PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 16384, 16384, 0,
+                                   sd ? &pipeSa : nullptr));
+    if (sd) LocalFree(sd);
+    if (!server) return fail("CreateNamedPipe(control)");
+    Handle client(CreateFileW(ctlName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, &inherit, OPEN_EXISTING, 0, nullptr));
+    if (!client) return fail("CreateFile(control)");
+
     const std::wstring exe = OwnPath(), dir = DirOf(exe);
-    std::wstring cmd = QuoteArg(exe) + args + L" --cert-handle " + std::to_wstring((uintptr_t)rd.h);
+    std::wstring cmd = QuoteArg(exe) + args + L" --cert-handle " + std::to_wstring((uintptr_t)rd.h) + L" --control-handle " +
+                       std::to_wstring((uintptr_t)client.h);
 
     SIZE_T attrSize = 0;
     InitializeProcThreadAttributeList(nullptr, 1, 0, &attrSize);
     std::vector<uint8_t> attrBuf(attrSize);
     auto *attrs = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrBuf.data());
     if (!InitializeProcThreadAttributeList(attrs, 1, 0, &attrSize)) return fail("InitializeProcThreadAttributeList");
-    HANDLE only[1] = {rd.h}; // the child inherits this one handle and nothing else
+    HANDLE only[2] = {rd.h, client.h}; // the child inherits these two handles and nothing else
     if (!UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, only, sizeof only, nullptr, nullptr)) {
         DeleteProcThreadAttributeList(attrs);
         return fail("UpdateProcThreadAttribute");
@@ -276,10 +310,202 @@ HANDLE LaunchChild(DWORD session, const std::wstring &args, const HostCert &cert
         return fail("CreateProcessAsUser");
     }
     CloseHandle(pi.hThread);
+    ctl = server.h;
+    server.h = nullptr;
     return pi.hProcess;
 }
 
+// One request to the host child and its reply, under gChildMu. 15 s at most (a relay
+// registration takes up to 2 s).
+bool AskChild(const CtlMsg &req, CtlMsg &reply, std::string &err) {
+    std::lock_guard lock(gChildMu);
+    if (!gChildCtl) return err = "the host isn't running (nobody at the console yet, or it is restarting)", false;
+    Handle ev(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    auto io = [&](bool write, void *buf, DWORD len, DWORD &done) {
+        OVERLAPPED ov{};
+        ov.hEvent = ev;
+        ResetEvent(ev);
+        BOOL ok = write ? WriteFile(gChildCtl, buf, len, nullptr, &ov) : ReadFile(gChildCtl, buf, len, nullptr, &ov);
+        if (!ok && GetLastError() != ERROR_IO_PENDING) return false;
+        if (WaitForSingleObject(ev, 15000) != WAIT_OBJECT_0) {
+            CancelIoEx(gChildCtl, &ov);
+            GetOverlappedResult(gChildCtl, &ov, &done, TRUE);
+            SetLastError(WAIT_TIMEOUT);
+            return false;
+        }
+        return GetOverlappedResult(gChildCtl, &ov, &done, FALSE) != FALSE;
+    };
+    std::string out = CtlEncode(req);
+    DWORD done = 0;
+    if (!io(true, out.data(), (DWORD)out.size(), done) || done != out.size())
+        return err = "the host didn't take the request (" + std::to_string(GetLastError()) + ")", false;
+    for (;;) {
+        const int rc = CtlParse(gChildBuf, reply);
+        if (rc == 1) return true;
+        if (rc < 0) {
+            gChildBuf.clear();
+            return err = "the host's reply was unreadable", false;
+        }
+        char chunk[4096];
+        if (!io(false, chunk, sizeof chunk, done) || done == 0)
+            return err = "the host didn't answer (" + std::to_string(GetLastError()) + ")", false;
+        gChildBuf.append(chunk, done);
+    }
+}
+
+// What the agent (or an administrator's qr_ctl) asks the service.
+CtlMsg HandleRequest(const CtlMsg &req) {
+    auto get = [&](const char *k) {
+        auto it = req.find(k);
+        return it == req.end() ? std::string() : it->second;
+    };
+    const std::string op = get("op");
+    std::string err;
+    if (op == "status") {
+        CtlMsg r{{"ok", "1"}, {"fingerprint", gFingerprint}, {"managed", gGrants ? "1" : "0"}, {"device_id", std::to_string(gDeviceId)}};
+        {
+            std::lock_guard lock(gChildMu);
+            r["host_pid"] = std::to_string(gChildPid);
+            r["host_session"] = gChildSession == 0xFFFFFFFF ? "" : std::to_string(gChildSession);
+        }
+        CtlMsg child;
+        if (AskChild({{"op", "status"}}, child, err)) {
+            r["sessions"] = child["sessions"];
+            r["listeners"] = child["listeners"];
+        } else {
+            r["host_error"] = err;
+        }
+        return r;
+    }
+    if (op == "session_start") {
+        if (!gGrants) return CtlError("this PC's QuicRemote service has no platform key, so it takes no platform sessions");
+        std::vector<uint8_t> tokBytes;
+        if (!BytesOfHex(get("host_token"), tokBytes)) return CtlError("host_token must be hex");
+        qr_token tok{};
+        std::string why;
+        const uint64_t now = UnixNow();
+        if (!gGrants->Verify(tokBytes.data(), tokBytes.size(), QR_TOKEN_HOST, gDeviceId, now, tok, why)) {
+            Log("session refused: %s", why.c_str());
+            return CtlError(why);
+        }
+        const std::string session = HexOf(tok.session, 16), tech((const char *)tok.tech.p, tok.tech.n);
+        if (!gGrants->UseOnce(tok, now, why)) {
+            Log("session %s refused: %s", session.c_str(), why.c_str());
+            return CtlError(why);
+        }
+        CtlMsg reply;
+        if (!AskChild({{"op", "listen"},
+                       {"session", session},
+                       {"relay", get("relay")},
+                       {"relay_token", get("relay_token")},
+                       {"permissions", std::to_string(tok.permissions)},
+                       {"approval", std::to_string(tok.approval)}},
+                      reply, err)) {
+            Log("session %s: %s", session.c_str(), err.c_str());
+            return CtlError(err);
+        }
+        if (reply["ok"] == "1")
+            Log("session %s for %s: listening through the relay %s", session.c_str(), tech.c_str(), get("relay").c_str());
+        else
+            Log("session %s: the host refused: %s", session.c_str(), reply["error"].c_str());
+        return reply;
+    }
+    if (op == "session_end") {
+        CtlMsg reply;
+        if (!AskChild({{"op", "end"}, {"session", get("session")}}, reply, err)) return CtlError(err);
+        Log("session %s: ended by the platform (%s)", get("session").c_str(), reply["ok"] == "1" ? "done" : reply["error"].c_str());
+        return reply;
+    }
+    return CtlError("unknown op \"" + op + "\"");
+}
+
+// \\.\pipe\QuicRemoteHost: SYSTEM and Administrators, this PC only, one request per connection.
+// One instance, kept for the service's life (disconnected and reconnected, never closed), so
+// nobody can take the name between two clients.
+void ControlServer(HANDLE stop) {
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    ConvertStringSecurityDescriptorToSecurityDescriptorW(CtlSddl().c_str(), SDDL_REVISION_1, &sd, nullptr);
+    SECURITY_ATTRIBUTES sa{sizeof sa, sd, FALSE};
+    Handle pipe(CreateNamedPipeW(kCtlPipeName, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 16384, 16384, 0,
+                                 sd ? &sa : nullptr));
+    if (sd) LocalFree(sd);
+    if (!pipe) {
+        Log("control pipe: cannot create it (%lu); is another QuicRemote service running?", GetLastError());
+        return;
+    }
+    Handle ev(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    // Waits for an overlapped operation, the service's stop or a timeout. True = it finished.
+    auto wait = [&](OVERLAPPED &ov, DWORD ms, DWORD &done) {
+        HANDLE w[2] = {ev, stop};
+        const DWORD r = WaitForMultipleObjects(2, w, FALSE, ms);
+        if (r != WAIT_OBJECT_0) {
+            CancelIoEx(pipe, &ov);
+            GetOverlappedResult(pipe, &ov, &done, TRUE);
+            return false;
+        }
+        return GetOverlappedResult(pipe, &ov, &done, FALSE) != FALSE;
+    };
+    while (WaitForSingleObject(stop, 0) != WAIT_OBJECT_0) {
+        OVERLAPPED ov{};
+        ov.hEvent = ev;
+        ResetEvent(ev);
+        DWORD done = 0;
+        if (!ConnectNamedPipe(pipe, &ov)) {
+            const DWORD e = GetLastError();
+            if (e == ERROR_PIPE_CONNECTED) SetEvent(ev);
+            else if (e != ERROR_IO_PENDING) {
+                Log("control pipe: connect failed (%lu)", e);
+                Sleep(1000);
+                DisconnectNamedPipe(pipe);
+                continue;
+            }
+            if (!wait(ov, INFINITE, done)) break; // the service is stopping
+        }
+        ULONG clientPid = 0;
+        GetNamedPipeClientProcessId(pipe, &clientPid);
+        std::string buf;
+        CtlMsg req;
+        bool got = false;
+        while (!got) {
+            const int rc = CtlParse(buf, req);
+            if (rc != 0) {
+                got = rc == 1;
+                break;
+            }
+            char chunk[4096];
+            OVERLAPPED rov{};
+            rov.hEvent = ev;
+            ResetEvent(ev);
+            if (!ReadFile(pipe, chunk, sizeof chunk, nullptr, &rov) && GetLastError() != ERROR_IO_PENDING) break;
+            if (!wait(rov, 10000, done) || done == 0) break;
+            buf.append(chunk, done);
+        }
+        if (got) {
+            const CtlMsg reply = HandleRequest(req);
+            const std::string out = CtlEncode(reply);
+            OVERLAPPED wov{};
+            wov.hEvent = ev;
+            ResetEvent(ev);
+            if (WriteFile(pipe, out.data(), (DWORD)out.size(), nullptr, &wov) || GetLastError() == ERROR_IO_PENDING) wait(wov, 10000, done);
+            FlushFileBuffers(pipe);
+            if (req["op"] != "status") Log("control: %s from pid %lu -> %s", req["op"].c_str(), clientPid, reply.count("error") ? reply.at("error").c_str() : "ok");
+        }
+        DisconnectNamedPipe(pipe);
+    }
+}
+
+void DropChildChannel() {
+    std::lock_guard lock(gChildMu);
+    if (gChildCtl) CloseHandle(gChildCtl);
+    gChildCtl = nullptr;
+    gChildBuf.clear();
+    gChildPid = 0;
+    gChildSession = 0xFFFFFFFF;
+}
+
 void StopChild(Handle &child, HANDLE stopEvent) {
+    DropChildChannel();
     if (!child) return;
     SetEvent(stopEvent);
     if (WaitForSingleObject(child, 5000) == WAIT_TIMEOUT) {
@@ -337,6 +563,20 @@ void WINAPI ServiceMain(DWORD, LPWSTR *) {
     }
     uint64_t certMadeMs = GetTickCount64();
     Log("fingerprint %s", Hex(cert.sha256.data(), 32).c_str());
+    gFingerprint = Hex(cert.sha256.data(), 32);
+
+    // Managed: the platform's keys and this PC's id come from the host's own arguments.
+    GrantVerifier grants;
+    for (size_t i = 0; i + 1 < gHostArgs.size(); i++) {
+        const std::string v = Narrow(gHostArgs[i + 1]);
+        if (gHostArgs[i] == L"--device-id") gDeviceId = _strtoui64(v.c_str(), nullptr, 10);
+        if (gHostArgs[i] == L"--grant-key" && !grants.AddKeyHex(v, err)) Log("--grant-key: %s", err.c_str());
+    }
+    if (grants.HasKeys() && gDeviceId) {
+        gGrants = &grants;
+        Log("managed: platform sessions for device %llu", (unsigned long long)gDeviceId);
+    }
+    std::thread control(ControlServer, (HANDLE)stop);
 
     std::wstring args;
     for (const auto &a : gHostArgs) args += L" " + QuoteArg(a);
@@ -372,10 +612,18 @@ void WINAPI ServiceMain(DWORD, LPWSTR *) {
             StopChild(child, childStop);
         }
         if (!child && active != 0xFFFFFFFF && now >= retryAtMs) {
-            child.reset(LaunchChild(active, args, cert, err));
+            HANDLE ctl = nullptr;
+            child.reset(LaunchChild(active, args, cert, ctl, err));
             if (child) {
                 childSession = active;
                 childStartMs = now;
+                {
+                    std::lock_guard lock(gChildMu);
+                    gChildCtl = ctl;
+                    gChildBuf.clear();
+                    gChildPid = GetProcessId(child);
+                    gChildSession = active;
+                }
                 Log("host started in session %lu (pid %lu)", active, GetProcessId(child));
             } else {
                 Log("cannot start the host in session %lu: %s", active, err.c_str());
@@ -404,15 +652,21 @@ void WINAPI ServiceMain(DWORD, LPWSTR *) {
             GetExitCodeProcess(child, &code);
             const uint64_t ran = GetTickCount64() - childStartMs;
             Log("the host exited with code %lu after %llu s", code, (unsigned long long)(ran / 1000));
+            DropChildChannel();
             child.reset();
             quickExits = ran < 10000 ? quickExits + 1 : 0;
             retryAtMs = GetTickCount64() + std::min<uint64_t>(30000, 1000ull << std::min(quickExits, 5));
         }
     }
     StopChild(child, childStop);
+    if (control.joinable()) control.join(); // it ends on the stop event
+    gGrants = nullptr;
     Log("service stopped");
-    if (gLog) fclose(gLog);
-    gLog = nullptr;
+    {
+        std::lock_guard lock(gLogMu);
+        if (gLog) fclose(gLog);
+        gLog = nullptr;
+    }
     gStop = gSessionChanged = nullptr;
     Report(SERVICE_STOPPED);
 }

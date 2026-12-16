@@ -52,6 +52,8 @@
 // bitrate, encode and acknowledgement delay, and this process's CPU use.
 #include "qr_audio_sender.h"
 #include "qr_ask.h"
+#include "qr_ctl.h"
+#include "qr_relay.h"
 #include "qr_grant.h"
 #include "qr_privacy.h"
 #include "qr_clipboard.h"
@@ -65,10 +67,13 @@
 #include <shellapi.h>
 
 #include <shellscalingapi.h>
+#include <sddl.h>
 #include <shlobj.h>
 #include <timeapi.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -141,6 +146,9 @@ struct Args {
     bool audioTone = false;
     bool encoderWarmup = true; // pick each display's encoder at start, not when the first viewer comes
     int askSeconds = 45;       // Ask first: how long the PC's user has to answer
+    bool noListen = false;     // no listener of its own: sessions only through op=listen (managed)
+    uintptr_t controlHandle = 0; // from the service: its end of the control pipe (qr_ctl.h)
+    std::string controlPipe;   // tests: serve the control protocol on this pipe name
 };
 
 bool parse(int argc, char **argv, Args &a) {
@@ -162,11 +170,14 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--no-bulk-pacing") FileSender::Pacing = false;
         else if (k == "--audio-tone") a.audioTone = true;
         else if (k == "--no-encoder-warmup") a.encoderWarmup = false;
+        else if (k == "--no-listen") a.noListen = true;
         else if (!val(v)) return false;
         else if (k == "--secret") a.secret = v;
         else if (k == "--device-id") a.deviceId = _strtoui64(v.c_str(), nullptr, 10);
         else if (k == "--grant-key") a.grantKeys.push_back(v);
         else if (k == "--ask-seconds") a.askSeconds = atoi(v.c_str());
+        else if (k == "--control-handle") a.controlHandle = (uintptr_t)_strtoui64(v.c_str(), nullptr, 10);
+        else if (k == "--control-pipe") a.controlPipe = v;
         else if (k == "--copy-files") a.copyFiles = v;
         else if (k == "--files-to") a.filesTo = v;
         else if (k == "--displays-change") {
@@ -284,7 +295,22 @@ struct Host : SessionHandler {
     GrantVerifier grants;        // with the platform's keys, only its tokens get in (the secret is not used)
     std::wstring downloads;      // where files from a viewer are saved (run by hand)
     bool system = false;         // the service's host: files go as the session's user
+    HostCert cert;               // for the session listeners
+    TransportSettings ts;
     std::mutex mu;
+    // A listener for one platform session, registered with the relay (op=listen). One viewer,
+    // and only with a viewer token for this session; it goes when that session ends, or when
+    // nobody came within kListenerWait (the relay forgets an idle registration after 60 s).
+    struct Listener {
+        std::array<uint8_t, 16> session{};
+        std::unique_ptr<Server> server;
+        uint64_t perms = ~0ull;                        // from the host token: never more than this
+        uint64_t approval = QR_APPROVAL_UNATTENDED;    // from the host token: ASK wins over the viewer's
+        std::chrono::steady_clock::time_point started;
+        bool connected = false, ending = false;
+    };
+    static constexpr auto kListenerWait = std::chrono::seconds(45);
+    std::vector<std::shared_ptr<Listener>> listeners; // under mu
     struct Entry {
         Session *s;
         std::map<uint64_t, std::shared_ptr<VideoSender>> senders; // by display id
@@ -302,6 +328,7 @@ struct Host : SessionHandler {
         uint64_t closeCode = 0;
         std::string tech;                     // the technician's name, from the platform's token
         std::shared_ptr<void> ask;            // Ask first: the prompt on the PC (dropped in reap, before Release)
+        std::shared_ptr<Listener> via;        // the session listener it came through, if any
     };
     std::vector<Entry> sessions; // each held (Retain) until main drops it
     std::atomic<int> connections{0}, closedCount{0};
@@ -577,9 +604,106 @@ struct Host : SessionHandler {
         connections++;
         s.Retain(); // main releases it once the session is closed and its sender stopped
         std::lock_guard lock(mu);
+        std::shared_ptr<Listener> via;
+        for (auto &l : listeners)
+            if (l->server.get() == s.owner) via = l;
+        bool second = false;
+        if (via) {
+            for (const auto &e : sessions)
+                if (e.via == via && !e.s->closed()) second = true;
+            via->connected = true;
+        }
         sessions.push_back({&s, {}});
-        std::printf("viewer connected\n");
+        Entry &e = sessions.back();
+        e.via = via;
+        if (second || (via && via->ending)) { // one viewer per platform session
+            e.refused = true;
+            e.closeCode = QR_ERR_GRANT;
+            e.closeAt = std::chrono::steady_clock::now();
+        }
+        if (via)
+            std::printf("viewer connected through the relay for session %s%s\n", HexOf(via->session.data(), 16).c_str(),
+                        second ? ": refused, the session has its viewer" : "");
+        else
+            std::printf("viewer connected\n");
         std::fflush(stdout);
+    }
+
+    // The control protocol (qr_ctl.h): from the service (checked already), or a test's pipe.
+    CtlMsg control(const CtlMsg &req) {
+        auto get = [&](const char *k) {
+            auto it = req.find(k);
+            return it == req.end() ? std::string() : it->second;
+        };
+        const std::string op = get("op");
+        if (op == "status") {
+            std::lock_guard lock(mu);
+            return {{"ok", "1"},
+                    {"sessions", std::to_string(sessions.size())},
+                    {"listeners", std::to_string(listeners.size())},
+                    {"managed", grants.HasKeys() ? "1" : "0"},
+                    {"device_id", std::to_string(a.deviceId)}};
+        }
+        if (op == "listen") {
+            if (!grants.HasKeys()) return CtlError("this host has no platform key, so it takes no platform sessions");
+            std::vector<uint8_t> sid, rtok;
+            if (!BytesOfHex(get("session"), sid) || sid.size() != 16) return CtlError("session must be 32 hex digits");
+            if (!BytesOfHex(get("relay_token"), rtok) || rtok.size() != QR_RELAY_TOKEN_LEN) return CtlError("relay_token must be the relay's token in hex");
+            {
+                std::lock_guard lock(mu);
+                for (const auto &l : listeners)
+                    if (!memcmp(l->session.data(), sid.data(), 16) && !l->ending) return CtlError("already listening for this session");
+            }
+            std::string err;
+            Endpoint ep;
+            if (!ResolveEndpoint(get("relay"), ep, err)) return CtlError("relay: " + err);
+            RelayBindResult r;
+            if (!RelayBind(ep, rtok.data(), rtok.size(), 0, r, err)) return CtlError("relay: " + err);
+            if (r.role != QR_RELAY_ROLE_HOST) return CtlError("the relay token isn't a host's");
+            if (memcmp(r.session_id, sid.data(), 16)) return CtlError("the relay token is for another session");
+            auto l = std::make_shared<Listener>();
+            memcpy(l->session.data(), sid.data(), 16);
+            if (!get("permissions").empty()) l->perms = _strtoui64(get("permissions").c_str(), nullptr, 10);
+            if (!get("approval").empty()) l->approval = _strtoui64(get("approval").c_str(), nullptr, 10);
+            l->started = std::chrono::steady_clock::now();
+            l->server = std::make_unique<Server>();
+            // Listed before the listener starts, so a viewer that is quick finds it in OnConnected.
+            {
+                std::lock_guard lock(mu);
+                listeners.push_back(l);
+            }
+            if (!l->server->Start(cert, r.local_port, this, ts, err)) {
+                std::lock_guard lock(mu);
+                listeners.erase(std::remove(listeners.begin(), listeners.end(), l), listeners.end());
+                return CtlError("listen: " + err);
+            }
+            std::printf("session %s: listening through the relay %s (local port %u%s)\n", get("session").c_str(),
+                        ep.text.c_str(), r.local_port, r.peer_bound ? ", the viewer is there already" : "");
+            std::fflush(stdout);
+            return {{"ok", "1"}, {"session", get("session")}, {"port", std::to_string(r.local_port)}};
+        }
+        if (op == "end") {
+            std::vector<uint8_t> sid;
+            if (!BytesOfHex(get("session"), sid) || sid.size() != 16) return CtlError("session must be 32 hex digits");
+            std::lock_guard lock(mu);
+            bool found = false;
+            for (auto &l : listeners)
+                if (!memcmp(l->session.data(), sid.data(), 16)) {
+                    found = true;
+                    l->ending = true;
+                    for (auto &e : sessions)
+                        if (e.via == l && e.closeAt == std::chrono::steady_clock::time_point{}) {
+                            e.refused = true;
+                            e.closeCode = 0;
+                            e.closeAt = std::chrono::steady_clock::now();
+                        }
+                }
+            if (!found) return CtlError("no such session");
+            std::printf("session %s: ended by the platform\n", get("session").c_str());
+            std::fflush(stdout);
+            return {{"ok", "1"}};
+        }
+        return CtlError("unknown op \"" + op + "\"");
     }
 
     void OnControl(Session &s, const qr_msg &m) override {
@@ -610,6 +734,20 @@ struct Host : SessionHandler {
                 if (!(tok.permissions & QR_PERM_VIEW)) {
                     refuse(s, QR_ERR_GRANT, "the token doesn't allow seeing the screen", viewer);
                     break;
+                }
+                std::shared_ptr<Listener> via;
+                {
+                    std::lock_guard lock(mu);
+                    for (const auto &e : sessions)
+                        if (e.s == &s) via = e.via;
+                }
+                if (via) {
+                    if (memcmp(tok.session, via->session.data(), 16)) {
+                        refuse(s, QR_ERR_GRANT, "the token is for another session", viewer);
+                        break;
+                    }
+                    tok.permissions &= via->perms;
+                    if (via->approval == QR_APPROVAL_ASK) tok.approval = QR_APPROVAL_ASK;
                 }
                 if (tok.approval == QR_APPROVAL_ASK) {
                     if (!CanAsk(why)) {
@@ -951,6 +1089,29 @@ struct Host : SessionHandler {
             e.senders.clear(); // joins their threads
             e.s->Release();
         }
+        done.clear(); // drops their hold on a listener too
+        std::vector<std::shared_ptr<Listener>> stopping;
+        {
+            std::lock_guard lock(mu);
+            const auto now = std::chrono::steady_clock::now();
+            for (auto it = listeners.begin(); it != listeners.end();) {
+                const auto &l = *it;
+                bool live = false;
+                for (const auto &e : sessions)
+                    if (e.via == l) live = true;
+                const bool nobody = !l->connected && now - l->started > kListenerWait;
+                if (live || (!l->connected && !l->ending && !nobody)) {
+                    ++it;
+                    continue;
+                }
+                std::printf("session %s: %s\n", HexOf(l->session.data(), 16).c_str(),
+                            nobody ? "no viewer came through the relay in time" : "over, its listener is closed");
+                std::fflush(stdout);
+                stopping.push_back(l);
+                it = listeners.erase(it);
+            }
+        }
+        for (auto &l : stopping) l->server->Stop(); // outside mu: it waits for msquic
     }
 
     void printStats(CpuMeter &cpu) {
@@ -1027,8 +1188,8 @@ int main(int argc, char **argv) {
         for (int i = 2; i < argc; i++) rest.push_back(argv[i]);
         Args check;
         if (!parse((int)rest.size(), rest.data(), check) || !check.log.empty() || check.certHandle || !check.stopEvent.empty() ||
-            !check.sasEvent.empty()) {
-            std::fprintf(stderr, "%s: bad host arguments (the service sets --log, --cert-handle, --stop-event and --sas-event)\n", argv[1]);
+            !check.sasEvent.empty() || check.controlHandle || !check.controlPipe.empty()) {
+            std::fprintf(stderr, "%s: bad host arguments (the service sets --log, --cert-handle, --control-handle, --stop-event and --sas-event)\n", argv[1]);
             return 2;
         }
         int wargc = 0;
@@ -1131,12 +1292,52 @@ int main(int argc, char **argv) {
     Server server;
     TransportSettings ts;
     ts.bbr = a.bbr;
-    if (!server.Start(cert, port, &host, ts, err)) {
+    host.cert = cert;
+    host.ts = ts;
+    if (a.noListen && a.relay.empty()) {
+        std::printf("no listener of its own: sessions come through the relay (op=listen)\n");
+    } else if (!server.Start(cert, port, &host, ts, err)) {
         std::fprintf(stderr, "server: %s\n", err.c_str());
         return 1;
+    } else {
+        std::printf("listening on UDP %u\n", server.Port());
     }
-    std::printf("listening on UDP %u\n", server.Port());
     std::fflush(stdout);
+    // The control channel: the service's pipe, or for tests a pipe of our own.
+    std::thread control;
+    std::atomic<bool> controlStop{false}, controlDone{false};
+    if (a.controlHandle) {
+        control = std::thread([&host, &controlStop, &controlDone, h = (HANDLE)a.controlHandle] {
+            std::string buf;
+            CtlMsg req;
+            while (!controlStop && CtlReadMsg(h, buf, req))
+                if (!CtlWriteMsg(h, host.control(req))) break;
+            controlDone = true;
+        });
+    } else if (!a.controlPipe.empty()) {
+        const std::wstring name(a.controlPipe.begin(), a.controlPipe.end());
+        control = std::thread([&host, &controlStop, &controlDone, name] {
+            PSECURITY_DESCRIPTOR sd = nullptr;
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(CtlSddl(CurrentUserSid()).c_str(), SDDL_REVISION_1, &sd, nullptr);
+            SECURITY_ATTRIBUTES sa{sizeof sa, sd, FALSE};
+            while (!controlStop) {
+                HANDLE p = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                                            1, 16384, 16384, 0, sd ? &sa : nullptr);
+                if (p == INVALID_HANDLE_VALUE) break;
+                if (ConnectNamedPipe(p, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED) {
+                    std::string buf;
+                    CtlMsg req;
+                    while (CtlReadMsg(p, buf, req))
+                        if (!CtlWriteMsg(p, host.control(req))) break;
+                    DisconnectNamedPipe(p);
+                }
+                CloseHandle(p);
+            }
+            if (sd) LocalFree(sd);
+            controlDone = true;
+        });
+        std::printf("control pipe %s\n", a.controlPipe.c_str());
+    }
 
     CpuMeter cpu;
     double t, c;
@@ -1187,6 +1388,11 @@ int main(int argc, char **argv) {
             left.swap(host.sessions);
             host.retired.clear();
         }
+        std::vector<std::shared_ptr<Host::Listener>> listeners;
+        {
+            std::lock_guard lock(host.mu);
+            listeners.swap(host.listeners);
+        }
         for (auto &e : left) {
             e.ask.reset(); // before the release: the prompt's thread may still use the session
             e.input.reset();
@@ -1198,6 +1404,17 @@ int main(int argc, char **argv) {
             e.senders.clear();
             e.s->Release();
         }
+    }
+    if (control.joinable()) {
+        // Cancel a blocked read or ConnectNamedPipe, again until the thread notices (it may be
+        // between two calls the first time).
+        controlStop = true;
+        for (int i = 0; i < 40 && !controlDone; i++) {
+            CancelSynchronousIo(control.native_handle());
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        if (controlDone) control.join();
+        else control.detach();
     }
     server.Stop();
     QuicShutdown();
