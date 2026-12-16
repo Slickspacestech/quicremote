@@ -222,6 +222,16 @@ if(QR_TRANSPORT AND WIN32)
   qr_strict(QuicRemoteViewer)
   qr_with_msquic(QuicRemoteViewer)
 
+  # The same viewer without a console, for links: a browser that opens QuicRemoteViewer.exe
+  # leaves a console window beside the viewer. Installers register this one; the console build
+  # stays for scripts and tests that read its output and exit code.
+  add_executable(QuicRemoteViewerW WIN32 viewer/qr_viewer_main.cpp viewer/qr_link.cpp host/qr_grant.cpp)
+  target_include_directories(QuicRemoteViewerW PRIVATE host)
+  target_link_libraries(QuicRemoteViewerW PRIVATE qr_viewer_core user32 shcore winmm shell32 ole32 uuid bcrypt advapi32)
+  target_link_options(QuicRemoteViewerW PRIVATE /ENTRY:mainCRTStartup)
+  qr_strict(QuicRemoteViewerW)
+  qr_with_msquic(QuicRemoteViewerW)
+
   # ---- measurement tools: network impairment proxy, glass-to-glass stamp + reader ----
   add_executable(qr_impair tools/qr_impair.cpp)
   target_link_libraries(qr_impair PRIVATE ws2_32 winmm)
