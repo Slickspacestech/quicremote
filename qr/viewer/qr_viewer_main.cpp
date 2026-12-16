@@ -75,6 +75,7 @@ struct Args {
     bool headless = false, sameClock = false, stamp = false, softwareDecode = false, bbr = false;
     bool remoteCursor = false, inputTest = false, noClipboard = false, clipPicture = false;
     int testIntervalMs = 20;
+    int sasAt = 0;                 // --sas-at S: send Ctrl+Alt+Del S seconds after connecting (tests)
     std::vector<std::string> send; // --send, for the input test
     std::string get;               // --get
 };
@@ -102,6 +103,7 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--send") a.send.push_back(v);
         else if (k == "--get") a.get = v;
         else if (k == "--test-interval") a.testIntervalMs = atoi(v.c_str());
+        else if (k == "--sas-at") a.sasAt = atoi(v.c_str());
         else if (k == "--connect") a.connect = v;
         else if (k == "--relay") a.relay = v;
         else if (k == "--token") a.token = v;
@@ -869,92 +871,160 @@ int main(int argc, char **argv) {
     vo.showRemoteCursor = a.remoteCursor;
     vo.notify = hwnd;
     vo.shareClipboard = !a.noClipboard;
-    Receiver rx(vo, dev.Get(), a.headless ? nullptr : &windowRenderer);
-    g_receiver = &rx;
     if (hwnd) {
-        UpdateMenu();
         // Every key while the window is in front, the Windows key and Alt+Tab included.
         g_ui.hook = SetWindowsHookExW(WH_KEYBOARD_LL, KeyboardHook, GetModuleHandleW(nullptr), 0);
     }
-    if (!rx.Start(err)) {
-        std::fprintf(stderr, "decoder: %s\n", err.c_str());
-        return 1;
-    }
-
-    if (!a.relay.empty()) {
-        std::vector<uint8_t> token;
-        Endpoint ep;
-        RelayBindResult r;
-        if (!ParseHex(a.token, token) || !ResolveEndpoint(a.relay, ep, err) || !RelayBind(ep, token.data(), token.size(), 0, r, err)) {
-            std::fprintf(stderr, "relay bind failed: %s\n", err.empty() ? "bad --token" : err.c_str());
-            return 1;
-        }
-        localPort = r.local_port;
-    }
-    Client client;
-    TransportSettings ts;
-    ts.bbr = a.bbr;
-    if (!client.Connect(host, port, localPort, pin.data(), &rx, ts, err)) {
-        std::fprintf(stderr, "connect: %s\n", err.c_str());
-        return 1;
-    }
-
+    // A window whose connection drops after it worked (the PC's host restarted: a sign-out, the
+    // service updated) connects again every 2 s for 5 minutes, with the same pin and secret. Not
+    // through a relay: its token is for one session.
+    const bool reconnect = hwnd && a.relay.empty() && !a.inputTest && !a.seconds;
     const auto start = std::chrono::steady_clock::now();
-    auto lastPing = start;
-    std::string lastTitle;
-    bool everConnected = false;
+    auto lostAt = start;
+    bool everConnected = false, quit = false;
+    int rc = 0;
+    QUIC_STATUS closeStatus = 0;
     InputTest test;
     test.intervalMs = (uint64_t)std::clamp(a.testIntervalMs, 0, 1000);
     for (const auto &p : a.send) test.send.push_back(widen(p));
     test.get = widen(a.get);
     test.clipPicture = a.clipPicture;
-    for (;;) {
-        if (hwnd) {
+    // Waits ms with the window answering; false once it is closed.
+    auto pump = [&](int ms) {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+        while (std::chrono::steady_clock::now() < until) {
             MSG msg;
-            bool quit = false;
             while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-                if (msg.message == WM_QUIT) quit = true;
+                if (msg.message == WM_QUIT) return false;
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            if (quit) break;
             MsgWaitForMultipleObjects(0, nullptr, FALSE, 50, QS_ALLINPUT);
-        } else {
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
-        everConnected |= rx.Connected();
-        // In front no more without a deactivation (the secure desktop after Ctrl+Alt+Del,
-        // Win+L): the key releases go to the other desktop, so let go of everything now.
-        if (hwnd && GetForegroundWindow() != hwnd && !g_ui.keysDown.empty()) ReleaseAll();
-        if (a.inputTest && rx.Connected()) {
-            test.tick();
-            if (test.finished) break;
+        return true;
+    };
+
+    for (int attempt = 0; !quit; attempt++) {
+        if (attempt > 0) {
+            if (!reconnect || !everConnected || std::chrono::steady_clock::now() - lostAt > std::chrono::minutes(5)) break;
+            SetWindowTextW(hwnd, L"QuicRemote  connection lost: reconnecting...");
+            if (!pump(2000)) break;
         }
-        auto now = std::chrono::steady_clock::now();
-        if (now - lastPing >= std::chrono::milliseconds(250)) {
-            rx.SendPing();
-            lastPing = now;
+        if (hwnd) { // carry the window's choices into the new connection
+            vo.showRemoteCursor = g_ui.remoteCursor;
+            vo.shareClipboard = g_ui.shareClipboard;
+        }
+        Receiver rx(vo, dev.Get(), a.headless ? nullptr : &windowRenderer);
+        g_receiver = &rx;
+        if (hwnd) UpdateMenu();
+        if (!rx.Start(err)) {
+            std::fprintf(stderr, "decoder: %s\n", err.c_str());
+            g_receiver = nullptr;
+            rc = 1;
+            break;
+        }
+        localPort = 0;
+        if (!a.relay.empty()) {
+            std::vector<uint8_t> token;
+            Endpoint ep;
+            RelayBindResult r;
+            if (!ParseHex(a.token, token) || !ResolveEndpoint(a.relay, ep, err) || !RelayBind(ep, token.data(), token.size(), 0, r, err)) {
+                std::fprintf(stderr, "relay bind failed: %s\n", err.empty() ? "bad --token" : err.c_str());
+                rx.Stop();
+                g_receiver = nullptr;
+                rc = 1;
+                break;
+            }
+            localPort = r.local_port;
+        }
+        Client client;
+        TransportSettings ts;
+        ts.bbr = a.bbr;
+        if (!client.Connect(host, port, localPort, pin.data(), &rx, ts, err)) {
+            std::fprintf(stderr, "connect: %s\n", err.c_str());
+            rx.Stop();
+            g_receiver = nullptr;
+            if (attempt == 0) {
+                rc = 1;
+                break;
+            }
+            continue;
+        }
+
+        auto lastPing = std::chrono::steady_clock::now();
+        std::string lastTitle;
+        bool connected = false, sasSent = false;
+        auto connectedAt = std::chrono::steady_clock::time_point{};
+        for (;;) {
             if (hwnd) {
-                std::string t = rx.Title(), status = rx.Status();
-                if (!status.empty()) t = status + "  |  " + t;
-                if (!CanControl() && rx.Connected() && rx.Permissions()) t = "view only  |  " + t;
-                if (t != lastTitle) {
-                    lastTitle = t;
-                    SetWindowTextW(hwnd, widen("QuicRemote  " + t).c_str());
+                MSG msg;
+                while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                    if (msg.message == WM_QUIT) quit = true;
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                if (quit) break;
+                MsgWaitForMultipleObjects(0, nullptr, FALSE, 50, QS_ALLINPUT);
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            if (!connected && rx.Connected()) connectedAt = std::chrono::steady_clock::now();
+            connected |= rx.Connected();
+            if (a.sasAt && connected && !sasSent && rx.Permissions() &&
+                std::chrono::steady_clock::now() - connectedAt >= std::chrono::seconds(a.sasAt)) {
+                sasSent = true;
+                qr_msg m{};
+                m.type = QR_MSG_SAS;
+                rx.Send(m);
+                std::printf("sent Ctrl+Alt+Del\n");
+            }
+            // In front no more without a deactivation (the secure desktop after Ctrl+Alt+Del,
+            // Win+L): the key releases go to the other desktop, so let go of everything now.
+            if (hwnd && GetForegroundWindow() != hwnd && !g_ui.keysDown.empty()) ReleaseAll();
+            if (a.inputTest && rx.Connected()) {
+                test.tick();
+                if (test.finished) {
+                    quit = true;
+                    break;
                 }
             }
+            auto now = std::chrono::steady_clock::now();
+            if (now - lastPing >= std::chrono::milliseconds(250)) {
+                rx.SendPing();
+                lastPing = now;
+                if (hwnd) {
+                    std::string t = rx.Title(), status = rx.Status();
+                    if (!status.empty()) t = status + "  |  " + t;
+                    if (!CanControl() && rx.Connected() && rx.Permissions()) t = "view only  |  " + t;
+                    if (t != lastTitle) {
+                        lastTitle = t;
+                        SetWindowTextW(hwnd, widen("QuicRemote  " + t).c_str());
+                    }
+                }
+            }
+            if (rx.Finished()) break;
+            if (a.seconds && now - start >= std::chrono::seconds(a.seconds)) {
+                quit = true;
+                break;
+            }
         }
-        if (rx.Finished()) break;
-        if (a.seconds && now - start >= std::chrono::seconds(a.seconds)) break;
+        ReleaseAll();
+        if (rx.CurrentDisplay()) vo.displayId = rx.CurrentDisplay(); // reconnect to the same monitor
+        rx.Stop(); // the decode thread uses the session (keyframe requests): stop it first
+        client.Close();
+        g_receiver = nullptr;
+        if (hwnd) UpdateMenu();
+        std::printf("%s", rx.Report().c_str());
+        closeStatus = rx.CloseStatus();
+        if (connected) {
+            everConnected = true;
+            lostAt = std::chrono::steady_clock::now();
+            if (!quit && reconnect) std::printf("connection lost: reconnecting\n");
+        }
     }
     if (g_ui.hook) UnhookWindowsHookEx(g_ui.hook);
-    ReleaseAll();
-    rx.Stop(); // the decode thread uses the session (keyframe requests): stop it first
-    client.Close();
-    g_receiver = nullptr;
     if (hwnd) DestroyWindow(hwnd);
-    std::printf("%s", rx.Report().c_str());
-    if (!everConnected) std::fprintf(stderr, "never connected (transport status 0x%08lx)\n", (unsigned long)rx.CloseStatus());
+    if (!everConnected && rc == 0) std::fprintf(stderr, "never connected (transport status 0x%08lx)\n", (unsigned long)closeStatus);
     QuicShutdown();
-    return test.failed ? 4 : 0;
+    return rc ? rc : test.failed ? 4 : 0;
 }

@@ -1,6 +1,8 @@
 // Input from the technician, put into the PC. SPDX-License-Identifier: AGPL-3.0-or-later
 #include "qr_input.h"
 
+#include "qr_service.h"
+
 #include "media/DesktopSync.h"
 
 #include <algorithm>
@@ -30,16 +32,15 @@ LONG Normalize(LONG p, LONG origin, LONG extent) {
     return (LONG)std::clamp<long long>(v, 0, 65535);
 }
 
-bool RunningAsSystem() {
-    HANDLE token = nullptr;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
-    alignas(TOKEN_USER) uint8_t buf[256];
-    DWORD len = 0;
-    bool system = false;
-    if (GetTokenInformation(token, TokenUser, buf, sizeof buf, &len))
-        system = IsWellKnownSid(reinterpret_cast<TOKEN_USER *>(buf)->User.Sid, WinLocalSystemSid) != FALSE;
-    CloseHandle(token);
-    return system;
+std::mutex g_sasMu;
+std::wstring g_sasEvent;
+
+// Follow the input desktop; say when it changes (the sign-in screen, a UAC prompt, and back).
+void FollowInputDesktop() {
+    if (!tv::syncThreadInputDesktop()) return;
+    const std::wstring name = tv::desktopObjectName(GetThreadDesktop(GetCurrentThreadId()));
+    std::printf("input: now on the %ls desktop\n", name.empty() ? L"?" : name.c_str());
+    std::fflush(stdout);
 }
 
 // HKLM\...\Policies\System\SoftwareSASGeneration: 1 = services may send Ctrl+Alt+Del,
@@ -153,7 +154,7 @@ void InputInjector::ReleaseAll() {
 }
 
 void InputInjector::run() {
-    tv::syncThreadInputDesktop();
+    FollowInputDesktop();
     lastSyncMs_ = NowMs();
     std::unique_lock lock(mu_);
     for (;;) {
@@ -231,11 +232,11 @@ bool InputInjector::sendInputs(UINT n, INPUT *in) {
     if (!n) return true;
     const uint64_t now = NowMs();
     if (now - lastSyncMs_ >= 500) { // follow the input desktop (sign-in screen, UAC)
-        tv::syncThreadInputDesktop();
+        FollowInputDesktop();
         lastSyncMs_ = now;
     }
     if (SendInput(n, in, sizeof(INPUT)) == n) return true;
-    tv::syncThreadInputDesktop();
+    FollowInputDesktop();
     lastSyncMs_ = NowMs();
     return SendInput(n, in, sizeof(INPUT)) == n;
 }
@@ -358,7 +359,25 @@ void InputInjector::notice(uint64_t level, const std::string &text) {
     std::fflush(stdout);
 }
 
+void SetSasEvent(const std::wstring &name) {
+    std::lock_guard lock(g_sasMu);
+    g_sasEvent = name;
+}
+
 void InputInjector::sas() {
+    std::wstring event;
+    {
+        std::lock_guard lock(g_sasMu);
+        event = g_sasEvent;
+    }
+    if (!event.empty()) { // the service sends it
+        HANDLE e = OpenEventW(EVENT_MODIFY_STATE, FALSE, event.c_str());
+        const bool asked = e && SetEvent(e);
+        if (e) CloseHandle(e);
+        if (!asked) notice(QR_NOTICE_WARNING, "Ctrl+Alt+Del: the QuicRemote service did not answer.");
+        else if (log_) std::printf("input: Ctrl+Alt+Del asked of the service\n");
+        return;
+    }
     // Windows only takes Ctrl+Alt+Del from a service (SYSTEM), and only when policy allows it.
     if (!RunningAsSystem()) {
         notice(QR_NOTICE_WARNING, "Ctrl+Alt+Del needs QuicRemote to run as a service; this host runs as the signed-in user. "

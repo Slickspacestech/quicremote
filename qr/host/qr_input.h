@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
 // One thread per viewer does all the injecting, so it can follow the input desktop (the sign-in
-// and UAC screens are a different desktop; switching needs SYSTEM, which the service will have)
-// and so a slow keystroke paste never holds up an msquic callback.
+// and UAC screens are a different desktop; switching needs SYSTEM, which the service gives the
+// host) and so a slow keystroke paste never holds up an msquic callback.
 //
 // Keys travel as scan codes: the PC's own keyboard layout turns them into characters, the way a
 // keyboard plugged into it would. Keystroke paste types text in one of two ways: as Unicode
@@ -25,6 +25,10 @@
 #include <thread>
 
 namespace qr {
+
+// The service's event for Ctrl+Alt+Del (qr_host --sas-event): Windows takes it only from the
+// service process itself, so the host asks the service. Unset = try SendSAS here.
+void SetSasEvent(const std::wstring &name);
 
 class InputInjector {
 public:

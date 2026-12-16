@@ -1,19 +1,22 @@
-// qr_host: the QuicRemote host as a console program, for phase 2 measurements. It runs in
-// the signed-in user's session (no service yet) and serves one viewer at a time.
+// qr_host: the QuicRemote host. Run by hand it is a console program in the signed-in user's
+// session (the phase 2 measurements); installed as a service (qr_service.h) it runs as SYSTEM
+// in the console session and also reaches the sign-in screen, the lock screen and UAC.
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
 //   qr_host [--source desktop|synthetic] [--port N | --relay H:P --token HEX]
 //           [--fps 60] [--bitrate 6000000] [--fixed-bitrate] [--size 1920x1080] [--no-stamp]
 //           [--max-bitrate 20000000] [--vbv-frames 1] [--capture-min-ms MS] [--source-fps N]
 //           [--once] [--seconds N] [--bbr] [--log-adapt] [--gpu-priority normal|high|realtime]
-//           [--control | --secret HEX] [--log-input] [--copy-files PATH;PATH]
+//           [--control | --secret HEX] [--log-input] [--copy-files PATH;PATH] [--log PATH]
+//   qr_host --install-service ARGS | --uninstall-service      (see qr_service.h)
 //
 // --control: let a viewer drive the mouse and keyboard, paste keystrokes, share the clipboard
 // and send files both ways, if it presents the secret printed at start ("control-secret <hex>")
 // as its --secret; --secret HEX sets that secret instead of making one. Without either, every
 // viewer only watches. This stands in for the platform's signed grants until phase 4.
 // --log-input prints each input event, clipboard change and file. Files from the viewer go to
-// the signed-in user's Downloads folder. --copy-files puts those files on this PC's clipboard
+// the signed-in user's Downloads folder (as the service: read and written as that user, and
+// refused at the sign-in screen, where nobody is). --log appends everything printed to PATH. --copy-files puts those files on this PC's clipboard
 // as File Explorer's Copy does, for testing the viewer's "get the copied files".
 //
 // --gpu-priority: the GPU scheduling class of this process (D3DKMTSetProcessSchedulingPriorityClass)
@@ -34,8 +37,10 @@
 #include "qr_input.h"
 #include "qr_relay_bind.h"
 #include "qr_sender.h"
+#include "qr_service.h"
 
 #include <bcrypt.h>
+#include <shellapi.h>
 
 #include <shellscalingapi.h>
 #include <shlobj.h>
@@ -102,6 +107,9 @@ struct Args {
     std::string gpuPriority = "normal";
     std::string secret; // hex; empty = view only
     std::string copyFiles;
+    std::string log;                  // append stdout and stderr here
+    std::string stopEvent, sasEvent;  // from the service: when to exit; how to ask for Ctrl+Alt+Del
+    uintptr_t certHandle = 0;         // from the service: the pipe with the certificate
     bool fixed = false, stamp = true, once = false, bbr = false, logAdapt = false, control = false, logInput = false;
 };
 
@@ -124,6 +132,10 @@ bool parse(int argc, char **argv, Args &a) {
         else if (!val(v)) return false;
         else if (k == "--secret") a.secret = v;
         else if (k == "--copy-files") a.copyFiles = v;
+        else if (k == "--log") a.log = v;
+        else if (k == "--stop-event") a.stopEvent = v;
+        else if (k == "--sas-event") a.sasEvent = v;
+        else if (k == "--cert-handle") a.certHandle = (uintptr_t)_strtoui64(v.c_str(), nullptr, 10);
         else if (k == "--source") a.source = v;
         else if (k == "--relay") a.relay = v;
         else if (k == "--token") a.token = v;
@@ -222,7 +234,8 @@ struct Host : SessionHandler {
     Args a;
     std::vector<DisplayInfo> displays;
     std::vector<uint8_t> secret; // the control secret; empty = nobody gets control
-    std::wstring downloads;      // where files from a viewer are saved
+    std::wstring downloads;      // where files from a viewer are saved (run by hand)
+    bool system = false;         // the service's host: files go as the session's user
     std::mutex mu;
     struct Entry {
         Session *s;
@@ -233,6 +246,7 @@ struct Host : SessionHandler {
         std::shared_ptr<ClipboardSync> clip;  // when perms has CLIPBOARD
         std::shared_ptr<FileSender> filesOut; // when perms has FILES
         std::shared_ptr<FileReceiver> filesIn;
+        std::shared_ptr<void> user;           // the files' identity, as the service (a token)
     };
     std::vector<Entry> sessions; // each held (Retain) until main drops it
     std::atomic<int> connections{0}, closedCount{0};
@@ -303,9 +317,20 @@ struct Host : SessionHandler {
         switch (m.type) {
         case QR_MSG_HELLO: {
             uint64_t perms = QR_PERM_VIEW;
+            // Files go as whoever is signed in now: as the service, that's the session's user
+            // (none at the sign-in screen, so no files there), else this process's own.
+            std::wstring folder = downloads;
+            std::shared_ptr<void> user;
+            if (system) {
+                folder.clear();
+                if (HANDLE t = SessionUserToken()) {
+                    user.reset(t, CloseHandle);
+                    folder = DownloadsFolderOf(t);
+                }
+            }
             // Input needs a real desktop: the synthetic source's picture isn't the PC's screen.
             if (a.source == "desktop" && SameSecret(secret, m.u.hello.grant))
-                perms |= QR_PERM_CONTROL | QR_PERM_KEYPASTE | QR_PERM_CLIPBOARD | (downloads.empty() ? 0 : QR_PERM_FILES);
+                perms |= QR_PERM_CONTROL | QR_PERM_KEYPASTE | QR_PERM_CLIPBOARD | (folder.empty() ? 0 : QR_PERM_FILES);
             std::printf("HELLO from %.*s: %s\n", (int)m.u.hello.viewer_name.n, (const char *)m.u.hello.viewer_name.p,
                         (perms & QR_PERM_CONTROL) ? "view and control" : "view only");
             std::fflush(stdout);
@@ -331,9 +356,12 @@ struct Host : SessionHandler {
                     if (perms & QR_PERM_FILES) {
                         // What the PC sends is the technician's to read: say it in the viewer too.
                         const bool log = a.logInput;
-                        e.filesOut = std::make_shared<FileSender>(s, false, [sp, log](const std::string &t) { notice(*sp, t); }, log);
-                        e.filesIn = std::make_shared<FileReceiver>(s, nullptr, log);
-                        e.filesIn->Open(downloads, ~0ull);
+                        HANDLE as = (HANDLE)user.get();
+                        e.filesOut = std::make_shared<FileSender>(s, false, [sp, log](const std::string &t) { notice(*sp, t); }, log, as);
+                        e.filesIn = std::make_shared<FileReceiver>(s, nullptr, log, as);
+                        e.filesIn->Open(folder, ~0ull);
+                        e.user = user;
+                        std::printf("files: saved to %ls%s\n", folder.c_str(), as ? " as the signed-in user" : "");
                     }
                 }
             }
@@ -560,9 +588,53 @@ struct Host : SessionHandler {
         std::fflush(stdout);
     }
 };
+
+// --log PATH: everything printed goes there too (the service's host has no console).
+void LogTo(const std::string &path) {
+    int n = MultiByteToWideChar(CP_ACP, 0, path.c_str(), -1, nullptr, 0);
+    std::wstring w((size_t)std::max(n, 1), L'\0');
+    MultiByteToWideChar(CP_ACP, 0, path.c_str(), -1, w.data(), n);
+    w.resize(wcslen(w.c_str()));
+    WIN32_FILE_ATTRIBUTE_DATA fa{};
+    if (GetFileAttributesExW(w.c_str(), GetFileExInfoStandard, &fa) && (((uint64_t)fa.nFileSizeHigh << 32) | fa.nFileSizeLow) > (32ull << 20))
+        MoveFileExW(w.c_str(), (w + L".old").c_str(), MOVEFILE_REPLACE_EXISTING);
+    // _wfreopen, not _wfreopen_s: the secure one denies other writers, and stdout and stderr are
+    // two writers here (a process without a console has no descriptor to _dup2 stderr onto).
+#pragma warning(push)
+#pragma warning(disable : 4996)
+    if (!_wfreopen(w.c_str(), L"a", stdout)) return;
+    _wfreopen(w.c_str(), L"a", stderr);
+#pragma warning(pop)
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    setvbuf(stderr, nullptr, _IONBF, 0);
+    DWORD session = 0;
+    ProcessIdToSessionId(GetCurrentProcessId(), &session);
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    std::printf("===== qr_host %04u-%02u-%02u %02u:%02u:%02u, pid %lu, session %lu, %s\n", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute,
+                t.wSecond, GetCurrentProcessId(), session, RunningAsSystem() ? "SYSTEM" : "the signed-in user");
+}
 } // namespace
 
 int main(int argc, char **argv) {
+    // The service's own modes take the rest of the command line as the host's arguments.
+    if (argc >= 2 && (!strcmp(argv[1], "--install-service") || !strcmp(argv[1], "--service") || !strcmp(argv[1], "--uninstall-service"))) {
+        if (!strcmp(argv[1], "--uninstall-service")) return UninstallService();
+        std::vector<char *> rest{argv[0]};
+        for (int i = 2; i < argc; i++) rest.push_back(argv[i]);
+        Args check;
+        if (!parse((int)rest.size(), rest.data(), check) || !check.log.empty() || check.certHandle || !check.stopEvent.empty() ||
+            !check.sasEvent.empty()) {
+            std::fprintf(stderr, "%s: bad host arguments (the service sets --log, --cert-handle, --stop-event and --sas-event)\n", argv[1]);
+            return 2;
+        }
+        int wargc = 0;
+        LPWSTR *wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+        std::vector<std::wstring> hostArgs;
+        for (int i = 2; wargv && i < wargc; i++) hostArgs.push_back(wargv[i]);
+        LocalFree(wargv);
+        return !strcmp(argv[1], "--service") ? RunService(hostArgs) : InstallService(hostArgs);
+    }
     Args a;
     if (!parse(argc, argv, a)) {
         std::fprintf(stderr, "usage: qr_host [--source desktop|synthetic] [--port N | --relay H:P --token HEX] [--fps 60]\n"
@@ -573,6 +645,7 @@ int main(int argc, char **argv) {
                              "               [--copy-files PATH;PATH]\n");
         return 2;
     }
+    if (!a.log.empty()) LogTo(a.log);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     KeepFineTimers();
     if (a.gpuPriority != "normal") std::printf("GPU priority: %s\n", SetGpuPriority(a.gpuPriority).c_str());
@@ -580,7 +653,17 @@ int main(int argc, char **argv) {
     std::string err;
     Host host;
     host.a = a;
-    host.downloads = DownloadsFolder();
+    host.system = RunningAsSystem();
+    if (!host.system) host.downloads = DownloadsFolder();
+    if (!a.sasEvent.empty()) SetSasEvent(std::wstring(a.sasEvent.begin(), a.sasEvent.end()));
+    HANDLE stopEvent = nullptr;
+    if (!a.stopEvent.empty()) {
+        stopEvent = OpenEventA(SYNCHRONIZE, FALSE, a.stopEvent.c_str());
+        if (!stopEvent) {
+            std::fprintf(stderr, "--stop-event: cannot open %s (%lu)\n", a.stopEvent.c_str(), GetLastError());
+            return 1;
+        }
+    }
     if (!a.copyFiles.empty()) std::printf("copy-files: %s\n", CopyFilesToClipboard(a.copyFiles) ? "on the clipboard" : "failed");
     if (a.source == "desktop" && (!ListDisplays(host.displays, err) || host.displays.empty())) {
         std::fprintf(stderr, "no displays: %s\n", err.c_str());
@@ -591,7 +674,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     HostCert cert;
-    if (!MakeHostCert(cert, 13, err)) {
+    if (a.certHandle ? !ReadServiceCert(a.certHandle, cert.pfx, cert.sha256, err) : !MakeHostCert(cert, 13, err)) {
         std::fprintf(stderr, "cert: %s\n", err.c_str());
         return 1;
     }
@@ -644,6 +727,10 @@ int main(int argc, char **argv) {
             lastStats = now;
         }
         if (a.once && host.closedCount > 0) break;
+        if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) {
+            std::printf("the service asked the host to stop\n");
+            break;
+        }
         if (a.seconds && now - start >= std::chrono::seconds(a.seconds)) break;
         // The relay forgets a registration after 60 s without traffic, and msquic now owns the
         // port, so a relayed host that nobody reached gives up well before that.

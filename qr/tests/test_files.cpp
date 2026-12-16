@@ -64,6 +64,7 @@ static void test_names() {
 struct FilesHost : qr::SessionHandler {
     Waiter w;
     std::wstring folder;
+    HANDLE actAs = nullptr;
     qr::Session *s = nullptr;
     std::unique_ptr<qr::FileReceiver> in;
     std::vector<std::string> notes;
@@ -74,7 +75,7 @@ struct FilesHost : qr::SessionHandler {
             std::lock_guard lock(w.mu);
             notes.push_back(t);
             w.cv.notify_all();
-        }, false);
+        }, false, actAs);
         in->Open(folder, folder.empty() ? 0 : ~0ull);
     }
     void OnControl(qr::Session &, const qr_msg &m) override {
@@ -92,6 +93,7 @@ struct FilesHost : qr::SessionHandler {
 
 struct FilesViewer : qr::SessionHandler {
     Waiter w;
+    HANDLE actAs = nullptr;
     bool connected = false;
     qr::Session *session = nullptr;
     std::unique_ptr<qr::FileSender> out;
@@ -111,7 +113,7 @@ struct FilesViewer : qr::SessionHandler {
             std::lock_guard lock(w.mu);
             notes.push_back(t);
             w.cv.notify_all();
-        }, false);
+        }, false, actAs);
     }
     bool said(const char *prefix) {
         for (const auto &n : notes)
@@ -219,6 +221,49 @@ static void test_refused(const qr::HostCert &cert, const fs::path &root) {
     server.Stop();
 }
 
+// As the service: both ends read and write as a user's token (here this process's own), and
+// a token that can't be impersonated refuses the files instead of writing as itself.
+static void test_act_as(const qr::HostCert &cert, const fs::path &root) {
+    std::error_code ec;
+    const fs::path src = root / L"as-src", dst = root / L"as-dst";
+    fs::create_directories(dst, ec);
+    const auto a = pattern(3000, 7);
+    put(src / L"a.bin", a);
+    HANDLE self = nullptr;
+    CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_IMPERSONATE, &self));
+    HANDLE notAToken = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    for (int round = 0; round < 2; round++) {
+        std::string err;
+        FilesHost host;
+        host.folder = dst.wstring();
+        host.actAs = round == 0 ? self : notAToken;
+        qr::Server server;
+        qr::TransportSettings ts;
+        CHECK(server.Start(cert, 0, &host, ts, err));
+        FilesViewer viewer;
+        viewer.actAs = self;
+        qr::Client client;
+        CHECK(client.Connect("127.0.0.1", server.Port(), 0, cert.sha256.data(), &viewer, ts, err));
+        CHECK(viewer.w.wait([&] { return viewer.connected; }));
+        viewer.start();
+        viewer.out->Add({(src / L"a.bin").wstring()});
+        CHECK(viewer.w.wait([&] { return viewer.said("Sent ") || viewer.said("0 of"); }, 10000));
+        for (const auto &n : viewer.notes) std::printf("  viewer (%s): %s\n", round == 0 ? "as self" : "bad token", n.c_str());
+        if (round == 0) {
+            CHECK(viewer.said("Sent 1 file"));
+            CHECK(get(dst / L"a.bin") == a);
+        } else {
+            CHECK(viewer.said("0 of 1 files sent; 1 failed: the PC could not act as its signed-in user"));
+        }
+        viewer.out.reset();
+        client.Close();
+        host.done();
+        server.Stop();
+    }
+    CloseHandle(notAToken);
+    CloseHandle(self);
+}
+
 int main() {
     test_names();
     std::string err;
@@ -235,6 +280,7 @@ int main() {
     fs::remove_all(root, ec);
     test_transfer(cert, root);
     test_refused(cert, root);
+    test_act_as(cert, root);
     fs::remove_all(root, ec);
     qr::QuicShutdown();
     if (failures) {

@@ -9,6 +9,11 @@
 //
 // Transfer ids: the viewer's are odd and the host's even, so FILE_CANCEL (either way) names
 // exactly one transfer.
+//
+// actAs: a host running as SYSTEM (the service) passes the signed-in user's token, and every
+// file is read and written impersonating that user. The technician then reaches exactly what
+// that user could, never SYSTEM's whole disk, and a junction the user plants in Downloads can't
+// turn a save into a write anywhere as SYSTEM. Null = this process's own identity.
 #pragma once
 #include "qr_quic.h"
 
@@ -40,7 +45,7 @@ public:
     static constexpr size_t kMaxFiles = 10000; // in one request
 
     // The session must outlive this (its destructor joins the thread).
-    FileSender(Session &s, bool viewerSide, FileNotify notify, bool log);
+    FileSender(Session &s, bool viewerSide, FileNotify notify, bool log, HANDLE actAs = nullptr);
     ~FileSender();
     FileSender(const FileSender &) = delete;
     FileSender &operator=(const FileSender &) = delete;
@@ -74,6 +79,7 @@ private:
     Session &s_;
     bool viewer_, log_;
     FileNotify notify_;
+    HANDLE actAs_ = nullptr; // our own duplicate, or null
     std::thread thread_;
     std::mutex mu_;
     std::condition_variable cv_;
@@ -97,7 +103,7 @@ public:
     static constexpr size_t kMaxQueued = 256u << 20; // pieces waiting for the disk
     static constexpr size_t kMaxEarly = 64u << 20;   // pieces that beat their offer
 
-    FileReceiver(Session &s, FileNotify notify, bool log);
+    FileReceiver(Session &s, FileNotify notify, bool log, HANDLE actAs = nullptr);
     ~FileReceiver(); // stops, and deletes unfinished parts
     FileReceiver(const FileReceiver &) = delete;
     FileReceiver &operator=(const FileReceiver &) = delete;
@@ -138,6 +144,8 @@ private:
     Session &s_;
     FileNotify notify_;
     bool log_;
+    HANDLE actAs_ = nullptr; // our own duplicate, or null
+    bool noIdentity_ = false; // writer thread: impersonation failed, so every offer is refused
     std::thread thread_;
     std::mutex mu_;
     std::condition_variable cv_;

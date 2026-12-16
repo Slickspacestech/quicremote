@@ -68,6 +68,28 @@ std::string CommonFolder(const std::string &a, const std::string &b) {
     return sep == std::string::npos ? std::string() : a.substr(0, sep);
 }
 
+// A failed copy is INVALID_HANDLE_VALUE, never null: impersonating it fails, so the worker
+// refuses every file instead of quietly reading and writing as SYSTEM.
+HANDLE DupToken(HANDLE t) {
+    HANDLE out = nullptr;
+    if (t && !DuplicateHandle(GetCurrentProcess(), t, GetCurrentProcess(), &out, 0, FALSE, DUPLICATE_SAME_ACCESS))
+        out = INVALID_HANDLE_VALUE;
+    return out;
+}
+
+void CloseToken(HANDLE t) {
+    if (t && t != INVALID_HANDLE_VALUE) CloseHandle(t);
+}
+
+// The calling thread acts as the user for its lifetime (see actAs in qr_files.h).
+struct ActAs {
+    bool asked, ok;
+    explicit ActAs(HANDLE t) : asked(t != nullptr), ok(!t || ImpersonateLoggedOnUser(t)) {}
+    ~ActAs() {
+        if (asked && ok) RevertToSelf();
+    }
+};
+
 std::vector<std::wstring> ClipboardFiles() {
     std::vector<std::wstring> out;
     bool open = false;
@@ -90,8 +112,8 @@ std::vector<std::wstring> ClipboardFiles() {
 
 // ---------------------------------------------------------------- sender
 
-FileSender::FileSender(Session &s, bool viewerSide, FileNotify notify, bool log)
-    : s_(s), viewer_(viewerSide), log_(log), notify_(std::move(notify)), nextId_(viewerSide ? 1 : 2) {
+FileSender::FileSender(Session &s, bool viewerSide, FileNotify notify, bool log, HANDLE actAs)
+    : s_(s), viewer_(viewerSide), log_(log), notify_(std::move(notify)), actAs_(DupToken(actAs)), nextId_(viewerSide ? 1 : 2) {
     thread_ = std::thread([this] { run(); });
 }
 
@@ -102,6 +124,7 @@ FileSender::~FileSender() {
     }
     cv_.notify_all();
     if (thread_.joinable()) thread_.join();
+    CloseToken(actAs_);
 }
 
 void FileSender::say(const std::string &s) {
@@ -359,6 +382,7 @@ bool FileSender::sendOne(Item &it) {
 }
 
 void FileSender::run() {
+    ActAs as(actAs_);
     for (;;) {
         std::vector<std::wstring> req;
         {
@@ -370,6 +394,14 @@ void FileSender::run() {
             expanding_ = true;
         }
         const bool fromClipboard = req.empty();
+        if (!as.ok) {
+            {
+                std::lock_guard lock(mu_);
+                expanding_ = false;
+            }
+            say("Files can't be sent: the PC could not act as its signed-in user");
+            continue;
+        }
         if (fromClipboard) req = ClipboardFiles();
         std::vector<Item> items;
         std::string skipped;
@@ -442,7 +474,8 @@ bool FileReceiver::SafeRelative(const std::string &utf8, std::vector<std::wstrin
     return !parts.empty();
 }
 
-FileReceiver::FileReceiver(Session &s, FileNotify notify, bool log) : s_(s), notify_(std::move(notify)), log_(log) {
+FileReceiver::FileReceiver(Session &s, FileNotify notify, bool log, HANDLE actAs)
+    : s_(s), notify_(std::move(notify)), log_(log), actAs_(DupToken(actAs)) {
     thread_ = std::thread([this] { run(); });
 }
 
@@ -452,11 +485,8 @@ FileReceiver::~FileReceiver() {
         stop_ = true;
     }
     cv_.notify_all();
-    if (thread_.joinable()) thread_.join();
-    for (auto &[id, in] : active_) {
-        CloseHandle(in.file);
-        DeleteFileW(Long(in.part).c_str());
-    }
+    if (thread_.joinable()) thread_.join(); // it deletes the unfinished parts, as the user
+    CloseToken(actAs_);
 }
 
 void FileReceiver::say(const std::string &s) {
@@ -563,6 +593,7 @@ void FileReceiver::offer(Work &w) {
         }
     }
     if (folder.empty()) return drop(w.id, QR_FILE_REFUSED, "files are not being accepted now", true, w.name);
+    if (noIdentity_) return drop(w.id, QR_FILE_REFUSED, "the PC could not act as its signed-in user", true, w.name);
     std::vector<std::wstring> parts;
     if (!SafeRelative(w.name, parts)) return drop(w.id, QR_FILE_REFUSED, "the file's name is not allowed", true, w.name);
     ULARGE_INTEGER avail{};
@@ -678,12 +709,22 @@ void FileReceiver::finish(uint64_t id, Incoming &in) {
 }
 
 void FileReceiver::run() {
+    ActAs as(actAs_);
+    noIdentity_ = !as.ok;
     for (;;) {
         Work w{Work::Cancel};
         {
             std::unique_lock lock(mu_);
             cv_.wait(lock, [this] { return stop_ || !queue_.empty(); });
-            if (stop_) return;
+            if (stop_) {
+                lock.unlock();
+                for (auto &[id, in] : active_) {
+                    CloseHandle(in.file);
+                    DeleteFileW(Long(in.part).c_str());
+                }
+                active_.clear();
+                return;
+            }
             w = std::move(queue_.front());
             queue_.pop_front();
             queued_ -= w.data.size();

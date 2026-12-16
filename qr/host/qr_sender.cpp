@@ -1,6 +1,7 @@
 // Capture -> encode -> QUIC. SPDX-License-Identifier: AGPL-3.0-or-later
 #include "qr_sender.h"
 
+#include "media/DesktopSync.h"
 #include "media/Encoder.h"
 #include "qr_h264.h"
 
@@ -330,9 +331,25 @@ void VideoSender::run() {
         stats_.error = e;
     };
 
+    HDESK desk = nullptr; // the input desktop this thread is on, once it has moved
+    DWORD lastDeskError = 0;
     while (!stop_ && !s_.closed()) {
         std::string err;
         if (!src) {
+            // Capture where the screen's input is: the sign-in screen and UAC prompts are the
+            // Winlogon desktop, and a source on the wrong desktop sees nothing (DXGI) or a stale
+            // picture. Moving needs SYSTEM; a host running as the user just stays put. The
+            // source says Recreate when the input desktop changes, which brings us back here.
+            const tv::DesktopSyncState ds = tv::syncThreadInputDesktopDetailed(&desk);
+            if (ds.changed) {
+                const std::wstring name = tv::desktopObjectName(GetThreadDesktop(GetCurrentThreadId()));
+                std::printf("capture: now on the %ls desktop\n", name.empty() ? L"?" : name.c_str());
+                std::fflush(stdout);
+            } else if (ds.mismatch && ds.lastError != lastDeskError) { // e.g. ERROR_BUSY: this thread owns a window
+                std::printf("capture: cannot move to the input desktop (error %lu)\n", ds.lastError);
+                std::fflush(stdout);
+            }
+            lastDeskError = ds.mismatch ? ds.lastError : 0;
             src = open_(err);
             if (!src) {
                 setError(err.empty() ? "cannot open the display" : err);
@@ -537,6 +554,7 @@ void VideoSender::run() {
     }
     enc.reset();
     src.reset();
+    if (desk) CloseDesktop(desk);
     if (pace) CloseHandle(pace);
     if (SUCCEEDED(ro)) RoUninitialize();
     done_ = true;

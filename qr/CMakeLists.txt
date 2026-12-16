@@ -149,9 +149,9 @@ if(QR_TRANSPORT AND WIN32)
   qr_strict(qr_common)
 
   # ---- host: frame sources, the capture -> encode -> QUIC sender, qr_host ----
-  add_library(qr_host_core STATIC host/qr_source.cpp host/qr_sender.cpp host/qr_input.cpp)
+  add_library(qr_host_core STATIC host/qr_source.cpp host/qr_sender.cpp host/qr_input.cpp host/qr_service.cpp)
   target_include_directories(qr_host_core PUBLIC host)
-  target_link_libraries(qr_host_core PUBLIC qr_transport qr_common qr_upstream_media qr_bench d2d1 dwrite)
+  target_link_libraries(qr_host_core PUBLIC qr_transport qr_common qr_upstream_media qr_bench d2d1 dwrite wtsapi32 advapi32)
   qr_strict(qr_host_core)
 
   add_executable(qr_host host/qr_host_main.cpp)

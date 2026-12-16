@@ -91,6 +91,14 @@ Media facts from phase 2 (numbers in `docs/quicremote/measurements.md`):
 - **CUBIC, not BBR, by default.** msquic's BBR is v1: ProbeRTT every 10 s on a stable path (its minimum RTT refreshes only on a strictly lower sample) caps the window at 4 packets for 200 ms+, a visible stall. BBR only wins under heavy random loss. `--bbr` on both tools.
 - **Measure per picture.** The decoder can hand a picture back a call late, so the viewer keys each picture's header by its sample time (= seq). `--csv` writes a line per picture.
 
+Service facts from build 8 (`qr/host/qr_service.cpp`):
+
+- **The sign-in screen, the lock screen and UAC need a SYSTEM process in the console session**, on the input desktop. The service (LocalSystem, session 0) duplicates its token, sets `TokenSessionId` and `CreateProcessAsUser`s `qr_host` on `winsta0\default`. Capture and input threads move with `syncThreadInputDesktopDetailed`; `SetThreadDesktop` fails with ERROR_BUSY on a thread that owns a window or hook, so neither the sender nor the injector thread may create one. On the test laptop the lock screen itself is the Default desktop (LockApp); Winlogon is the credential prompt and UAC.
+- **Only the service process sends Ctrl+Alt+Del** (`SendSAS`, with `SoftwareSASGeneration` bit 1): the host signals a SYSTEM-only named event and the service calls it.
+- **The certificate goes to the child through an inherited pipe** (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, one handle), never a file or the command line, so the pin survives a sign-out but not a reboot.
+- **Files as the service are read and written impersonating the session's user** (`WTSQueryUserToken`, `ImpersonateLoggedOnUser` on the file worker threads). A token that can't be impersonated refuses files rather than falling back to SYSTEM.
+- **`_wfopen_s`/`_wfreopen_s` deny other writers *and* readers of a file opened for writing.** The service log uses `_wfsopen(..., _SH_DENYWR)` so scripts can read it; the host's `--log` uses `_wfreopen` twice (stdout and stderr), because a process without a console has no stderr descriptor to `_dup2` onto.
+
 ## Signing
 
 Signing uses Azure Artifact Signing, the same account the go-agent uses:
