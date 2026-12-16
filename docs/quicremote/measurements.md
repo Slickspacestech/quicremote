@@ -175,11 +175,89 @@ Without the grid, the sender follows the source. Build 1's sender sends 90 pictu
 synthetic scene redrawn 100 times a second. Build 2 sends 60.1/s from a 100/s or 144/s source
 at the same delay (drawn p50 12.1 ms).
 
+## Two PCs on one network (builds 1–4)
+
+On 2026-12-15 we ran two laptops on the same office Wi-Fi network (ping p50 3.3 ms, with
+spikes to 130–250 ms). The host has Intel UHD Graphics and an NVIDIA RTX 3060 (hybrid
+graphics: the Intel GPU drives the panel) and a 2560×1440 screen at 165 Hz. The viewer has a
+2560×1440 screen. `qr_stampwin` ran on the host and `qr_glass` on the viewer, with the clock
+good to ±1 ms.
+
+First the user ran build 1 against RustDesk connected directly, one at a time, scrolling Edge
+by hand:
+
+| Viewer | p50 | p95 | p99 | max (ms) | pictures/s |
+|---|---|---|---|---|---|
+| QuicRemote, build 1 | 50.5 | 104.3 | 128.5 | 153.3 | 45 (54 when steady) |
+| RustDesk, direct | 100.4 | 215.1 | 340.8 | 457.8 | 22 (28–32 when steady) |
+
+After that the runs were scripted, the same each time. There were 30 s of an idle screen
+(only the stamp changing), then 30 s while Edge scrolled a long page by itself at 165 Hz.
+Each row below is one run:
+
+| Run | idle p50 / p95 | scrolling p50 / p95 / p99 (ms) | pictures/s scrolling | host encode scrolling, p50 / p95 (ms) |
+|---|---|---|---|---|
+| build 2, Intel driver from 2021 | 47.7 / 65.7 | 65.5 / 77.9 / 84.4 | 37 | 25–39 |
+| build 2, current Intel driver | 40.3 / 47.0 | 52.0 / 64.2 / 70.1 | 56 | 15–16 / 21–24 |
+| build 3 | 40.7 / 47.4 | 47.4 / 59.4 / 65.4 | 58 | 15 / 20–22 |
+| build 3, `--gpu-priority high` | 41.0 / 47.7 | 52.9 / 66.7 / 78.1 | 55 | 15 / 21 |
+| build 3, NVIDIA set as preferred GPU | 41.7 / 48.4 | 53.7 / 66.0 / 72.2 | 54 | 16 / 23 |
+
+What the runs showed:
+
+- **The old graphics driver was the biggest single cost.** With Intel's 2021 driver, encoding
+  took 25–39 ms per frame while Edge scrolled. The current driver took 15–16 ms, which lifted
+  the frame rate from 37 to 56 pictures/s and cut the p50 by 13 ms.
+- **GPU priority did not help on Intel.** The `--gpu-priority high` run raised the process's
+  GPU scheduling class (as OBS does), but scrolling still took 15 ms to encode. One run varies
+  from the next by ~6 ms at p50 (47.4–53.7 ms across the three build 3 runs), so single runs
+  can't show anything smaller. The switch stays, defaulting to `normal`.
+- **On a hybrid laptop, capture runs on the GPU that drives the panel.** Setting the RTX 3060
+  as the preferred GPU for `qr_host.exe` changed nothing: the log still said "captured on Intel
+  UHD Graphics". Encoding on the NVIDIA card would mean copying every frame across to it.
+- **Most of the idle 40 ms is the screens, not QuicRemote.** The viewer put each picture on
+  screen 16.5 ms (p50) after the host captured it. The rest happens outside QuicRemote, and
+  RustDesk pays it too:
+  - on the host, drawing the stamp, composing it at 165 Hz and Windows Graphics Capture
+    handing it over;
+  - on the viewer, composing the picture, scanning it out at 60 Hz, and `qr_glass` capturing it.
+- **Intel's encoder sometimes refuses a frame.** In 2 of the 3 build 3 runs, the async encoder
+  turned down a frame it had asked for (`MF_E_NOTACCEPTING`, 0xC00D36B5). Build 2 then
+  encoded in software for the rest of the session, at 10 pictures/s on this screen. Item 10
+  below fixes it.
+- **A Wi-Fi spike.** In one run the round trip rose to 50–67 ms for ~3 s. Rate control cut from
+  20 to 2.7 Mbit/s and was back at 20 within ~15 s.
+
+### What changed for builds 3 and 4
+
+9. **An encoder error no longer means software for the session** (build 3). The host reopens
+   the hardware encoder, and gives up on it only after 3 failures in a row. After a minute on
+   software it tries the hardware again.
+10. **A refused frame is retried** (build 4). The encoder waits up to 250 ms for the async
+    encoder to ask for input again, emptying its output meanwhile, then tries once more.
+11. **Thin links lower the frame rate** (builds 3 and 4). A cut steps 60 → 30 → 20 → 15 → 10
+    pictures/s when the encoder's smallest picture at the current rate won't fit the target.
+    The encoder's bitrate is scaled by configured ÷ current rate, so each frame's budget stays
+    the same. There is no cut for 3 s after an encoder opens, because opening blocks the send
+    pipe and looks like a thin link: one build 3 run spent its first 12 s at 30. The rate
+    climbs back once the busiest picture of the last few seconds fits. Climbing on the last
+    window alone went up on a quiet moment and straight back down.
+12. **Faster recovery after a long bad stretch** (build 3). The bitrate climbs 1.25× a window
+    while it is under 60% of what a clean window carried in the last 30 s.
+13. **`--gpu-priority normal|high|realtime`** (build 3). high and realtime need
+    SeIncreaseBasePriorityPrivilege (an elevated host or the service). The host log names the
+    GPU it captures and encodes on.
+14. **`qr_glass` leaves out stamps that decode to an impossible time**, and says when stamps
+    stop arriving.
+
 ## Open items
 
-- **Thin links.** Below ~3 Mbit/s, step down to 30 fps or 720p before the encoder overshoots.
-  Also recover from a lost frame more gently than a full keyframe (intra refresh, or a longer
-  wait while the frame is still in flight rather than reset).
+- **Thin links.** The frame rate now steps down (item 11). Dropping to 720p is still open, and
+  so is recovering from a lost frame more gently than with a full keyframe (intra refresh, or a
+  longer wait while the frame is still in flight rather than a reset).
+- **Hybrid laptops.** Capture and encoding run on the integrated GPU. Encoding on the discrete
+  GPU would need a cross-adapter copy each frame. On Intel UHD it might save ~10 ms of encode
+  time while a browser scrolls. Try it only if such laptops turn out to matter as hosts.
 - **Loss.** Forward error correction for frames on lossy paths. msquic has none, so it would
   sit above it.
 - **BBR.** If msquic is ever built from source, a ProbeRTT that keeps half the window (as in
