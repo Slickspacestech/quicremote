@@ -211,7 +211,8 @@ agent ──pipe──▶ service (SYSTEM) ──inherited pipe──▶ qr_host
   `op=listen` / `op=end` / `op=status` / `op=sessions` on it.
 - **A listener takes one viewer, for its own session.** The viewer's token must name the same
   session, and the host token's `permissions` and `approval` bound what the viewer gets. A
-  listener nobody reaches within 45 s is closed, and so is one whose viewer left.
+  listener nobody reaches within 45 s is closed, and so is one whose viewer left (one whose
+  viewer lost the connection waits 90 s for it, build 25).
 - `--no-listen` runs the host with no LAN listener, so the relay is its only way in.
   `--control-pipe NAME` gives a host started by hand the same channel, for tests.
 - `qr_ctl [--pipe NAME] key=value ...` sends one request (`key=@file` reads the value from a
@@ -226,6 +227,51 @@ got the lock screen at 2560x1440; `session_end` closed both.
 `viewer_gone`, a viewer token for another PC `refused`, `op=end` `ended_by_platform`, and a
 session nobody reached `no_viewer` after 45 s. `ended_at_pc` and `denied` need the PC's own
 windows and wait for a test PC.
+
+## Coming back: a lost connection, a new user (build 25)
+
+A session survives the host restarting and the network dropping for a while, without the
+technician clicking Connect again.
+
+- **The viewer reconnects on its own** when the connection was lost rather than closed or
+  refused: for up to 2 minutes through a relay (5 minutes direct), with a small "Reconnecting to
+  *PC*…" window showing the time left and a Cancel button. Through a relay it binds again from
+  the **same local port**; its relay token has expired by then, the relay refuses the new bind but
+  keeps the old registration, which forwarding keeps alive. If the PC doesn't come back the viewer
+  says so and exits. `--reconnect` turns this on for a headless viewer, for tests.
+- **The host keeps a listener whose admitted viewer lost the connection** (a transport close:
+  idle timeout or unreachable, never a close by either side) for 90 s, and lets that viewer back
+  in with the **same token, even expired**: the host remembers the SHA-256 of the token it
+  admitted and checks only the signature, device and session of a token with that hash. Any other
+  token is checked in full, and refusing it no longer ends a session whose viewer is coming back.
+  With Ask first, the same viewer coming back to the same host isn't asked again; after a host
+  restart (a new user at the PC) it is.
+- **A new console user restarts the host child** (switching user, signing out, the sign-in screen
+  after a restart of the session). Before stopping it the service asks it for each session's relay
+  port and admitted token hash (`op=sessions` `rejoin=HEX:port:sha,…`), keeps them for 90 s
+  (`qr/host/qr_carry.h`), and once the new child is up sends it `op=listen` with `rejoin=1`,
+  `port=` and `grant=`. The new child binds to the relay from that port; with the relay token
+  expired the bind is refused, but the relay still has the old registration, so it listens
+  anyway. While a session is carried the service lists it in `active` (with `host=1`, even
+  between children), so the agent doesn't end it. A session nobody takes back within 90 s ends
+  as `host_stopped`; a certificate renewal ends its sessions as `host_stopped` at once (the pin
+  changes, so the viewer couldn't come back).
+- **Windows Firewall**: the host's QUIC socket isn't the socket that bound to the relay, so its
+  firewall state doesn't cover the relay's packets, and with no inbound rule they are dropped
+  (the viewer sees a black window and gives up). The service adds an inbound rule for its own
+  program (the host child is the same file), UDP, from the relays it was given (the last 8),
+  all profiles: **"QuicRemote host (relay)"**, group "QuicRemote". It is updated with each
+  session and removed when the service stops. When Group Policy makes local rules not apply, or
+  blocks every inbound connection, the service logs it.
+
+A PC restart is not covered: the service's state and both relay tokens are gone, and the
+platform has to start a new session.
+
+Tested on loopback (2026-12-16, `qr/tests/e2e/rejoin_e2e.py`: a synthetic host, a headless
+viewer and `fake_relay.py`): forwarding black-holed for longer than the relay's idle timeout,
+the viewer came back with its expired token; a second host listening again on the first one's
+port let the same expired token in and refused another expired token for the same session.
+`test_carry` covers the service's side.
 
 ## Not built yet
 

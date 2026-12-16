@@ -79,7 +79,7 @@ bool GrantVerifier::HasKeys() const {
 }
 
 bool GrantVerifier::Verify(const uint8_t *buf, size_t n, uint64_t kind, uint64_t deviceId, uint64_t nowS, qr_token &out,
-                           std::string &why) const {
+                           std::string &why, bool checkTime) const {
     if (n == 0) return why = "no session token: this PC takes sessions started from the platform", false;
     const int rc = qr_token_parse(buf, n, &out);
     if (rc == QR_E_UNKNOWN) return why = "the token is from a newer platform than this host understands", false;
@@ -96,8 +96,12 @@ bool GrantVerifier::Verify(const uint8_t *buf, size_t n, uint64_t kind, uint64_t
             break;
         }
     if (!signedOk) return why = "the token's signature is not the platform's", false;
-    if (const char *bad = qr_token_check(&out, kind, deviceId, nowS)) return why = bad, false;
+    if (const char *bad = qr_token_check(&out, kind, deviceId, checkTime ? nowS : out.not_before)) return why = bad, false;
     return true;
+}
+
+bool Sha256(const uint8_t *p, size_t n, uint8_t out[32]) {
+    return BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, const_cast<PUCHAR>(p), (ULONG)n, out, 32) == 0;
 }
 
 bool GrantVerifier::UseOnce(const qr_token &t, uint64_t nowS, std::string &why) {

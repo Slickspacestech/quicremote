@@ -28,6 +28,12 @@
 // The host child understands op=status, op=sessions, op=listen (the service's checked
 // session_start: session, relay, relay_token, permissions, approval), op=end and op=configure
 // (the service's merged settings, with brand_logo its own copy).
+//
+// A new console user restarts the host child (build 25, qr_carry.h): the service makes each
+// session's listener again with op=listen ... port=N grant=SHA rejoin=1, on the port the relay has
+// registered, letting the viewer token the old host let in (grant, its SHA-256) back in after it
+// expired. The child's op=sessions also says rejoin ("HEX:port:sha,…") for that; the service
+// keeps it to itself, and lists the sessions it carries in active meanwhile (host=1).
 #pragma once
 #include <windows.h>
 
@@ -67,7 +73,9 @@ bool BytesOfHex(const std::string &hex, std::vector<uint8_t> &out);
 //   ended_by_platform  op=session_end
 //   denied             the person at the PC said no (Ask first), or nobody answered
 //   refused            the viewer's token was refused
-constexpr const char *kEndReasons[] = {"viewer_gone", "no_viewer", "ended_at_pc", "ended_by_platform", "denied", "refused"};
+//   host_stopped       the host stopped and no new one took the session in time (the service; the
+//                      agent says it too when the service is gone)
+constexpr const char *kEndReasons[] = {"viewer_gone", "no_viewer", "ended_at_pc", "ended_by_platform", "denied", "refused", "host_stopped"};
 
 // The ended list of op=sessions: the last kMax, none older than kKeep. Not thread-safe.
 class EndedSessions {

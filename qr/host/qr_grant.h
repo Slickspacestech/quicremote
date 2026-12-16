@@ -38,8 +38,10 @@ public:
 
     // Parses buf and checks the signature and claims (nowS = Unix seconds). On success out's
     // pointers point into buf. Else false and why (for the log and the ERROR sent back).
+    // checkTime=false leaves out only not-before and expiry: for the host letting the very token
+    // it let in before back in after a lost connection (the caller compares its hash first).
     bool Verify(const uint8_t *buf, size_t n, uint64_t kind, uint64_t deviceId, uint64_t nowS, qr_token &out,
-                std::string &why) const;
+                std::string &why, bool checkTime = true) const;
 
     // For host tokens: true the first time a session id is seen, false (and why) after that.
     bool UseOnce(const qr_token &t, uint64_t nowS, std::string &why);
@@ -54,5 +56,8 @@ private:
 
 // Unix seconds now.
 uint64_t UnixNow();
+
+// SHA-256 with CNG; false only if CNG fails.
+bool Sha256(const uint8_t *p, size_t n, uint8_t out[32]);
 
 } // namespace qr

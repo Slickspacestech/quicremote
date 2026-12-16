@@ -73,6 +73,7 @@
 // window and prints a report when it ends (the benchmark mode). --same-clock: the host runs
 // on this PC, so delays are measured on one clock. --stamp: also read the timestamp barcode
 // (the host's synthetic source draws it). --csv: a line per picture, for plotting.
+// --reconnect: a headless run reconnects after a lost connection as a window does (tests).
 #include "qr_grant.h"
 #include "qr_link.h"
 #include "qr_receiver.h"
@@ -127,6 +128,7 @@ struct Args {
     bool remoteCursor = false, inputTest = false, noClipboard = false, clipPicture = false;
     bool sound = false, soundToSpeaker = false;
     bool privacy = false, luma = false;
+    bool reconnect = false; // --reconnect: reconnect headless too (tests); a window always does
     int privacyAt = 0, privacyOffAt = 0; // --privacy-at S / --privacy-off-at S (tests)
     int testIntervalMs = 20;
     int sasAt = 0;                 // --sas-at S: send Ctrl+Alt+Del S seconds after connecting (tests)
@@ -198,6 +200,7 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--privacy") a.privacy = true;
         else if (k == "--luma") a.luma = true;
         else if (k == "--clip-picture") a.clipPicture = true;
+        else if (k == "--reconnect") a.reconnect = true;
         else if (k == "--no-remember") a.remember = false;
         else if (k == "--status-log") a.statusLog = true;
         else if (k == "--no-bulk-pacing") FileSender::Pacing = false;
@@ -1270,6 +1273,94 @@ std::wstring widen(const std::string &s) {
     w.resize(n > 0 ? (size_t)n : 0);
     return w;
 }
+
+// The box over the window while a lost connection is tried again: how long it keeps trying, and
+// Cancel. Main thread only; its messages go through the main loop's pump.
+class ReconnectBox {
+  public:
+    ~ReconnectBox() { Hide(); }
+    bool Visible() const { return box_ != nullptr; }
+    bool Cancelled() const { return cancelled_; }
+
+    // Shows it over owner (once), then says how many seconds are left.
+    void Show(HWND owner, const std::wstring &pc, int secondsLeft) {
+        if (!box_ && owner) create(owner);
+        if (!box_ || secondsLeft == shown_) return;
+        shown_ = secondsLeft;
+        wchar_t left[32];
+        swprintf_s(left, L"%d:%02d", secondsLeft / 60, secondsLeft % 60);
+        const std::wstring text = L"Reconnecting" + (pc.empty() ? std::wstring() : L" to " + pc) +
+                                  L"…\n\nThe connection to the PC was lost. It may be switching to another user or "
+                                  L"restarting. Trying again for another " +
+                                  left + L".";
+        SetWindowTextW(label_, text.c_str());
+    }
+
+    void Hide() {
+        if (box_) DestroyWindow(box_);
+        box_ = label_ = nullptr;
+        if (font_) DeleteObject(font_);
+        font_ = nullptr;
+        shown_ = -1;
+    }
+
+  private:
+    static constexpr int kCancel = 1;
+
+    static LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+        auto *self = reinterpret_cast<ReconnectBox *>(GetWindowLongPtrW(h, GWLP_USERDATA));
+        if (msg == WM_NCCREATE) {
+            self = static_cast<ReconnectBox *>(reinterpret_cast<CREATESTRUCTW *>(lp)->lpCreateParams);
+            SetWindowLongPtrW(h, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        }
+        if (self && ((msg == WM_COMMAND && LOWORD(wp) == kCancel) || msg == WM_CLOSE)) {
+            self->cancelled_ = true;
+            return 0;
+        }
+        if (msg == WM_CTLCOLORSTATIC) return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_WINDOW));
+        return DefWindowProcW(h, msg, wp, lp);
+    }
+
+    void create(HWND owner) {
+        static bool registered = false;
+        HINSTANCE inst = GetModuleHandleW(nullptr);
+        if (!registered) {
+            WNDCLASSEXW wc{sizeof wc};
+            wc.lpfnWndProc = Proc;
+            wc.hInstance = inst;
+            wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+            wc.hbrBackground = GetSysColorBrush(COLOR_WINDOW);
+            wc.lpszClassName = L"QuicRemoteReconnect";
+            registered = RegisterClassExW(&wc) != 0;
+        }
+        const UINT dpi = GetDpiForWindow(owner) ? GetDpiForWindow(owner) : 96;
+        auto px = [dpi](int v) { return MulDiv(v, (int)dpi, 96); };
+        NONCLIENTMETRICSW ncm{sizeof ncm};
+        if (SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof ncm, &ncm, 0, dpi)) font_ = CreateFontIndirectW(&ncm.lfMessageFont);
+        const int w = px(420), h = px(170);
+        RECT r{};
+        GetWindowRect(owner, &r);
+        const int x = r.left + ((r.right - r.left) - w) / 2, y = r.top + ((r.bottom - r.top) - h) / 2;
+        box_ = CreateWindowExW(WS_EX_DLGMODALFRAME, L"QuicRemoteReconnect", g_appName.c_str(), WS_POPUP | WS_CAPTION | WS_SYSMENU,
+                               x, y, w, h, owner, nullptr, inst, this);
+        if (!box_) return;
+        RECT c{};
+        GetClientRect(box_, &c);
+        label_ = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT, px(16), px(14), c.right - px(32),
+                                 c.bottom - px(64), box_, nullptr, inst, nullptr);
+        HWND cancel = CreateWindowExW(0, L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                                      c.right - px(16 + 88), c.bottom - px(12 + 28), px(88), px(28), box_,
+                                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(kCancel)), inst, nullptr);
+        for (HWND ctl : {label_, cancel})
+            if (font_) SendMessageW(ctl, WM_SETFONT, reinterpret_cast<WPARAM>(font_), TRUE);
+        ShowWindow(box_, SW_SHOWNORMAL);
+    }
+
+    HWND box_ = nullptr, label_ = nullptr;
+    HFONT font_ = nullptr;
+    bool cancelled_ = false;
+    int shown_ = -1;
+};
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1443,13 +1534,23 @@ int main(int argc, char **argv) {
         // Every key while the window is in front, the Windows key and Alt+Tab included.
         g_ui.hook = SetWindowsHookExW(WH_KEYBOARD_LL, KeyboardHook, GetModuleHandleW(nullptr), 0);
     }
-    // A window whose connection drops after it worked (the PC's host restarted: a sign-out, the
-    // service updated) connects again every 2 s for 5 minutes, with the same pin and secret. Not
-    // through a relay: its token is for one session.
-    const bool reconnect = hwnd && a.relay.empty() && !a.inputTest && !a.seconds;
+    // A window whose connection drops after it worked (the PC's host restarted: a sign-out, a new
+    // console user, the service updated; or the network) connects again every 2 s, with the same
+    // pin and secret, for 5 minutes, or 2 through a relay. Through a relay it goes from the same
+    // local port, which the relay still has registered (its token may have expired by then), and
+    // the PC listens again on its own registered port and lets the same token back in.
+    const bool reconnect = ((hwnd && !a.seconds) || a.reconnect) && !a.inputTest;
+    const auto reconnectFor = a.relay.empty() ? std::chrono::seconds(300) : std::chrono::seconds(120);
+    uint16_t relayPort = 0; // the local port the relay has registered for this viewer
+    ReconnectBox box;
     const auto start = std::chrono::steady_clock::now();
     auto lostAt = start;
-    bool everConnected = false, quit = false;
+    bool everConnected = false, quit = false, gaveUp = false;
+    // Seconds of reconnecting left (0: none).
+    auto secondsLeft = [&] {
+        const auto left = reconnectFor - (std::chrono::steady_clock::now() - lostAt);
+        return left.count() > 0 ? (int)std::chrono::duration_cast<std::chrono::seconds>(left).count() + 1 : 0;
+    };
     std::string linkTrouble; // why a link's session never started, for the message
     int rc = 0;
     QUIC_STATUS closeStatus = 0;
@@ -1475,9 +1576,23 @@ int main(int argc, char **argv) {
 
     for (int attempt = 0; !quit; attempt++) {
         if (attempt > 0) {
-            if (!reconnect || !everConnected || std::chrono::steady_clock::now() - lostAt > std::chrono::minutes(5)) break;
-            SetWindowTextW(hwnd, (g_appName + L"  connection lost: reconnecting...").c_str());
-            if (!pump(2000)) break;
+            if (!reconnect || !everConnected) break;
+            if (!secondsLeft()) {
+                gaveUp = true;
+                break;
+            }
+            SetWindowTextW(hwnd, (widen(g_titleName.empty() ? "" : g_titleName + "  -  ") + g_appName + L"  connection lost: reconnecting...").c_str());
+            box.Show(hwnd, widen(g_titleName), secondsLeft());
+            bool open = true;
+            for (int i = 0; i < 8 && open && !box.Cancelled(); i++) {
+                open = pump(250);
+                box.Show(hwnd, widen(g_titleName), secondsLeft());
+            }
+            if (!open) break;
+            if (box.Cancelled()) {
+                quit = true;
+                break;
+            }
         }
         if (hwnd) { // carry the window's choices into the new connection
             vo.showRemoteCursor = g_ui.remoteCursor;
@@ -1501,7 +1616,13 @@ int main(int argc, char **argv) {
             std::vector<uint8_t> token;
             Endpoint ep;
             RelayBindResult r;
-            if (!ParseHex(a.token, token) || !ResolveEndpoint(a.relay, ep, err) || !RelayBind(ep, token.data(), token.size(), 0, r, err)) {
+            if (relayPort && ParseHex(a.token, token) && ResolveEndpoint(a.relay, ep, err)) {
+                // Reconnecting: from the registered port. A good token refreshes the registration;
+                // an expired one is refused, and the relay still has it.
+                if (!RelayBind(ep, token.data(), token.size(), relayPort, r, err))
+                    std::printf("relay: %s; reconnecting from port %u anyway\n", err.c_str(), relayPort);
+                r.local_port = relayPort;
+            } else if (!ParseHex(a.token, token) || !ResolveEndpoint(a.relay, ep, err) || !RelayBind(ep, token.data(), token.size(), 0, r, err)) {
                 std::fprintf(stderr, "relay bind failed: %s\n", err.empty() ? "bad --token" : err.c_str());
                 linkTrouble = "The relay didn't take the session (" + (err.empty() ? std::string("bad token") : err) + ").";
                 rx.Stop();
@@ -1510,7 +1631,7 @@ int main(int argc, char **argv) {
                 rc = 1;
                 break;
             }
-            localPort = r.local_port;
+            localPort = relayPort = r.local_port;
         }
         Client client;
         TransportSettings ts;
@@ -1548,6 +1669,20 @@ int main(int argc, char **argv) {
             }
             if (!connected && rx.Connected()) connectedAt = std::chrono::steady_clock::now();
             connected |= rx.Connected();
+            if (box.Visible()) { // reconnecting: back, cancelled, or out of time
+                if (connected) {
+                    box.Hide();
+                } else if (box.Cancelled()) {
+                    quit = true;
+                    break;
+                } else if (const int left = secondsLeft()) {
+                    box.Show(hwnd, widen(g_titleName), left);
+                } else {
+                    gaveUp = true;
+                    quit = true;
+                    break;
+                }
+            }
             if (a.sasAt && connected && !sasSent && rx.Permissions() &&
                 std::chrono::steady_clock::now() - connectedAt >= std::chrono::seconds(a.sasAt)) {
                 sasSent = true;
@@ -1663,6 +1798,7 @@ int main(int argc, char **argv) {
         }
     }
     if (g_ui.hook) UnhookWindowsHookEx(g_ui.hook);
+    box.Hide();
     if (hwnd && IsWindow(hwnd)) SavePlacement(hwnd, 0); // ended by --seconds or a lost connection
     for (auto &[id, w] : g_ui.extras) DropWindow(id, w);
     g_ui.extras.clear();
@@ -1673,6 +1809,10 @@ int main(int argc, char **argv) {
     if (!a.link.empty() && !a.headless && !everConnected && rc != 5) {
         if (linkTrouble.empty()) linkTrouble = "The viewer couldn't reach the PC.";
         MessageBoxW(nullptr, widen(linkTrouble + "\n\nThe PC waits 45 seconds for the viewer. Connect again from the device's page.").c_str(),
+                    g_appName.c_str(), MB_OK | MB_ICONWARNING);
+    } else if (gaveUp && !a.headless) {
+        std::fprintf(stderr, "the connection was lost and didn't come back\n");
+        MessageBoxW(nullptr, L"The connection to the PC was lost and didn't come back.\n\nConnect again from the device's page.",
                     g_appName.c_str(), MB_OK | MB_ICONWARNING);
     }
     QuicShutdown();

@@ -310,6 +310,11 @@ struct Host : SessionHandler {
     // A listener for one platform session, registered with the relay (op=listen). One viewer,
     // and only with a viewer token for this session; it goes when that session ends, or when
     // nobody came within kListenerWait (the relay forgets an idle registration after 60 s).
+    //
+    // The viewer it let in may come back with the same token, expired or not (its hash is kept):
+    // after a lost connection, for kRejoinWait while the listener waits, and after the host
+    // restarted (a new console user), when the service makes the listener again on the same
+    // local port (op=listen port= grant= rejoin=1), which the relay still has registered.
     struct Listener {
         std::array<uint8_t, 16> session{};
         std::unique_ptr<Server> server;
@@ -318,8 +323,14 @@ struct Host : SessionHandler {
         std::chrono::steady_clock::time_point started;
         bool connected = false, ending = false;
         std::string endReason; // kEndReasons; the first one set wins (reap picks one if none was)
+        uint16_t port = 0;     // its local port, registered with the relay
+        bool hasAdmitted = false;
+        std::array<uint8_t, 32> admitted{}; // SHA-256 of the viewer token let in (granted)
+        bool rejoin = false;                // made again after the host restarted
+        std::chrono::steady_clock::time_point lostAt{}; // its viewer's connection was lost (not closed by it)
     };
     static constexpr auto kListenerWait = std::chrono::seconds(45);
+    static constexpr auto kRejoinWait = std::chrono::seconds(90);
     std::vector<std::shared_ptr<Listener>> listeners; // under mu
     EndedSessions ended;                              // under mu: op=sessions' ended list
     struct Entry {
@@ -340,6 +351,9 @@ struct Host : SessionHandler {
         std::string tech, org;                // the technician and their MSP, from the platform's token
         std::shared_ptr<void> ask;            // Ask first: the prompt on the PC (dropped in reap, before Release)
         std::shared_ptr<Listener> via;        // the session listener it came through, if any
+        bool hasGrant = false;
+        std::array<uint8_t, 32> grantSha{};   // SHA-256 of its HELLO's token (the listener keeps it when granted)
+        bool lost = false;                    // closed by the transport (timeout, unreachable), not by either end
     };
     std::vector<Entry> sessions; // each held (Retain) until main drops it
     std::atomic<int> connections{0}, closedCount{0};
@@ -552,8 +566,10 @@ struct Host : SessionHandler {
                 en.refused = true;
                 en.closeCode = code;
                 en.closeAt = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-                // A platform session has one viewer: refusing it ends the session.
-                if (en.via && en.via->endReason.empty()) en.via->endReason = code == QR_ERR_DENIED ? "denied" : "refused";
+                // A platform session has one viewer: refusing it ends the session. Once one was
+                // let in, whoever else is refused changes nothing (the session is its viewer's).
+                if (en.via && !en.via->hasAdmitted && en.via->endReason.empty())
+                    en.via->endReason = code == QR_ERR_DENIED ? "denied" : "refused";
             }
     }
 
@@ -577,6 +593,12 @@ struct Host : SessionHandler {
                 e.perms = perms;
                 e.tech = tech;
                 e.org = org;
+                if (e.via && e.hasGrant) { // this token may come back after a lost connection
+                    e.via->hasAdmitted = true;
+                    e.via->admitted = e.grantSha;
+                    e.via->lostAt = {};
+                    e.via->rejoin = false; // let in (and asked, if Ask first) by this host
+                }
                 Session *sp = &s;
                 if (perms & QR_PERM_CONTROL) {
                     std::map<uint64_t, RECT> rects;
@@ -666,14 +688,19 @@ struct Host : SessionHandler {
         sessions.push_back({&s, {}});
         Entry &e = sessions.back();
         e.via = via;
-        if (second || (via && via->ending)) { // one viewer per platform session
+        // One viewer per platform session. Once one was let in, its HELLO decides instead: the
+        // same viewer back from a lost connection this host hasn't noticed yet replaces it.
+        const bool refuse = (second && !via->hasAdmitted) || (via && via->ending);
+        if (refuse) {
             e.refused = true;
             e.closeCode = QR_ERR_GRANT;
             e.closeAt = std::chrono::steady_clock::now();
         }
         if (via)
             std::printf("viewer connected through the relay for session %s%s\n", HexOf(via->session.data(), 16).c_str(),
-                        second ? ": refused, the session has its viewer" : "");
+                        refuse && second ? ": refused, the session has its viewer"
+                        : second         ? ": the session has a viewer, its HELLO decides"
+                                         : "");
         else
             std::printf("viewer connected\n");
         std::fflush(stdout);
@@ -726,11 +753,13 @@ struct Host : SessionHandler {
         if (op == "sessions") {
             // A listener is listed until reap closes it, then it is in ended: never in neither.
             // connected: the ones whose viewer the host let in (its HELLO was granted).
+            // rejoin (for the service, which takes it out): "HEX:port:sha,…", what it needs to make
+            // a listener again in a restarted host; sha is empty until a viewer was let in.
             std::lock_guard lock(mu);
-            std::string active, connected;
+            std::string active, connected, rejoin;
             size_t n = 0;
             for (const auto &l : listeners) {
-                if (n++ == 200) break; // stays well inside kCtlMaxBytes
+                if (n++ == 100) break; // stays well inside kCtlMaxBytes
                 const std::string hex = HexOf(l->session.data(), 16);
                 if (!active.empty()) active += ',';
                 active += hex;
@@ -740,11 +769,16 @@ struct Host : SessionHandler {
                         connected += hex;
                         break;
                     }
+                if (l->port && !l->ending) {
+                    if (!rejoin.empty()) rejoin += ',';
+                    rejoin += hex + ":" + std::to_string(l->port) + ":" + (l->hasAdmitted ? HexOf(l->admitted.data(), 32) : "");
+                }
             }
             return {{"ok", "1"},
                     {"host", "1"},
                     {"active", active},
                     {"connected", connected},
+                    {"rejoin", rejoin},
                     {"ended", ended.List(std::chrono::steady_clock::now())}};
         }
         if (op == "listen") {
@@ -757,18 +791,45 @@ struct Host : SessionHandler {
                 for (const auto &l : listeners)
                     if (!memcmp(l->session.data(), sid.data(), 16) && !l->ending) return CtlError("already listening for this session");
             }
+            // rejoin=1 port=N [grant=SHA]: the service makes a session's listener again after the
+            // host restarted, on the port the relay has registered. Its token has expired by
+            // then, so the BIND is only a refresh and its refusal no reason to stop.
+            const bool rejoin = get("rejoin") == "1";
+            uint16_t port = 0;
+            if (!get("port").empty()) {
+                const uint64_t p = _strtoui64(get("port").c_str(), nullptr, 10);
+                if (p == 0 || p > 65535) return CtlError("port must be 1-65535");
+                port = (uint16_t)p;
+            }
+            if (rejoin && !port) return CtlError("rejoin needs the port");
+            std::vector<uint8_t> admitted;
+            if (!get("grant").empty() && (!BytesOfHex(get("grant"), admitted) || admitted.size() != 32))
+                return CtlError("grant must be a SHA-256 in hex");
             std::string err;
             Endpoint ep;
             if (!ResolveEndpoint(get("relay"), ep, err)) return CtlError("relay: " + err);
             RelayBindResult r;
-            if (!RelayBind(ep, rtok.data(), rtok.size(), 0, r, err)) return CtlError("relay: " + err);
-            if (r.role != QR_RELAY_ROLE_HOST) return CtlError("the relay token isn't a host's");
-            if (memcmp(r.session_id, sid.data(), 16)) return CtlError("the relay token is for another session");
+            if (!RelayBind(ep, rtok.data(), rtok.size(), port, r, err)) {
+                if (!rejoin) return CtlError("relay: " + err);
+                std::printf("session %s: relay %s: %s; its registration of port %u should still be there\n", get("session").c_str(),
+                            ep.text.c_str(), err.c_str(), port);
+                r = RelayBindResult{};
+                r.local_port = port;
+            } else {
+                if (r.role != QR_RELAY_ROLE_HOST) return CtlError("the relay token isn't a host's");
+                if (memcmp(r.session_id, sid.data(), 16)) return CtlError("the relay token is for another session");
+            }
             auto l = std::make_shared<Listener>();
             memcpy(l->session.data(), sid.data(), 16);
             if (!get("permissions").empty()) l->perms = _strtoui64(get("permissions").c_str(), nullptr, 10);
             if (!get("approval").empty()) l->approval = _strtoui64(get("approval").c_str(), nullptr, 10);
             l->started = std::chrono::steady_clock::now();
+            l->port = r.local_port;
+            l->rejoin = rejoin;
+            if (admitted.size() == 32) {
+                l->hasAdmitted = true;
+                memcpy(l->admitted.data(), admitted.data(), 32);
+            }
             l->server = std::make_unique<Server>();
             // Listed before the listener starts, so a viewer that is quick finds it in OnConnected.
             {
@@ -780,8 +841,9 @@ struct Host : SessionHandler {
                 listeners.erase(std::remove(listeners.begin(), listeners.end(), l), listeners.end());
                 return CtlError("listen: " + err);
             }
-            std::printf("session %s: listening through the relay %s (local port %u%s)\n", get("session").c_str(),
-                        ep.text.c_str(), r.local_port, r.peer_bound ? ", the viewer is there already" : "");
+            std::printf("session %s: %s through the relay %s (local port %u%s)\n", get("session").c_str(),
+                        rejoin ? "listening again" : "listening", ep.text.c_str(), r.local_port,
+                        r.peer_bound ? ", the viewer is there already" : "");
             std::fflush(stdout);
             return {{"ok", "1"}, {"session", get("session")}, {"port", std::to_string(r.local_port)}};
         }
@@ -839,7 +901,23 @@ struct Host : SessionHandler {
             bool ask = false;
             if (grants.HasKeys()) {
                 std::string why;
-                if (!grants.Verify(m.u.hello.grant.p, m.u.hello.grant.n, QR_TOKEN_VIEWER, deviceId, UnixNow(), tok, why)) {
+                std::shared_ptr<Listener> via;
+                {
+                    std::lock_guard lock(mu);
+                    for (const auto &e : sessions)
+                        if (e.s == &s) via = e.via;
+                }
+                // The viewer this listener let in, back after a lost connection or a restarted
+                // host: its own token, which may have expired since (everything else is checked).
+                uint8_t sha[32] = {};
+                const bool hashed = Sha256(m.u.hello.grant.p, m.u.hello.grant.n, sha);
+                bool back = false, approvedHere = false;
+                if (via) {
+                    std::lock_guard lock(mu);
+                    back = hashed && via->hasAdmitted && !memcmp(sha, via->admitted.data(), 32);
+                    approvedHere = back && !via->rejoin; // let in by this host, not one before a restart
+                }
+                if (!grants.Verify(m.u.hello.grant.p, m.u.hello.grant.n, QR_TOKEN_VIEWER, deviceId, UnixNow(), tok, why, !back)) {
                     refuse(s, QR_ERR_GRANT, why, viewer);
                     break;
                 }
@@ -847,20 +925,43 @@ struct Host : SessionHandler {
                     refuse(s, QR_ERR_GRANT, "the token doesn't allow seeing the screen", viewer);
                     break;
                 }
-                std::shared_ptr<Listener> via;
-                {
-                    std::lock_guard lock(mu);
-                    for (const auto &e : sessions)
-                        if (e.s == &s) via = e.via;
-                }
                 if (via) {
                     if (memcmp(tok.session, via->session.data(), 16)) {
                         refuse(s, QR_ERR_GRANT, "the token is for another session", viewer);
                         break;
                     }
+                    // One viewer per session: a connection still open through this listener is,
+                    // for the viewer that is back, its own old one, which this host hasn't seen
+                    // drop yet. It goes; anyone else is refused.
+                    bool taken = false;
+                    {
+                        std::lock_guard lock(mu);
+                        for (auto &e : sessions) {
+                            if (e.s == &s) {
+                                e.hasGrant = hashed;
+                                memcpy(e.grantSha.data(), sha, 32);
+                            }
+                            if (e.via != via || e.s == &s || e.s->closed() || e.refused) continue;
+                            if (!back) {
+                                taken = true;
+                                continue;
+                            }
+                            e.refused = true; // answers nothing more; not "lost": the listener has its viewer
+                            e.closeCode = 0;
+                            e.closeAt = std::chrono::steady_clock::now();
+                            std::printf("the viewer is back: its old connection goes\n");
+                        }
+                    }
+                    if (taken) {
+                        refuse(s, QR_ERR_GRANT, "the session has its viewer", viewer);
+                        break;
+                    }
+                    if (back) std::printf("the viewer of session %s is back\n", HexOf(via->session.data(), 16).c_str());
                     tok.permissions &= via->perms;
                     if (via->approval == QR_APPROVAL_ASK) tok.approval = QR_APPROVAL_ASK;
                 }
+                // Asked once per host: not again for a viewer back from a lost connection.
+                if (approvedHere) tok.approval = QR_APPROVAL_UNATTENDED;
                 if (tok.approval == QR_APPROVAL_ASK) {
                     if (!CanAsk(why)) {
                         refuse(s, QR_ERR_DENIED, why, viewer);
@@ -1158,10 +1259,17 @@ struct Host : SessionHandler {
         if (auto snd = senderFor(s, displayId)) snd->OnAcked(seq, sentUs, bytes, delivered);
     }
 
-    void OnClosed(Session &, QUIC_STATUS st, uint64_t app) override {
+    void OnClosed(Session &s, QUIC_STATUS st, uint64_t app) override {
         std::printf("viewer gone (transport 0x%08lx, app %llu)\n", (unsigned long)st, (unsigned long long)app);
         std::fflush(stdout);
         closedCount++;
+        // The transport gave up on it (idle timeout, unreachable): the viewer didn't close it, and
+        // neither did this host, so it may come back. A close by either end leaves st at 0.
+        if (st != 0) {
+            std::lock_guard lock(mu);
+            for (auto &e : sessions)
+                if (e.s == &s) e.lost = true;
+        }
     }
 
     std::vector<std::shared_ptr<VideoSender>> retired;
@@ -1183,6 +1291,15 @@ struct Host : SessionHandler {
                 }
             for (size_t i = 0; i < sessions.size();) {
                 if (sessions[i].s->closed()) {
+                    const Entry &e = sessions[i];
+                    // A viewer that was in and lost its connection may come back (kRejoinWait).
+                    if (e.lost && e.perms && !e.refused && e.via && !e.via->ending && e.via->hasAdmitted &&
+                        e.via->lostAt == std::chrono::steady_clock::time_point{}) {
+                        e.via->lostAt = now;
+                        std::printf("session %s: its viewer lost the connection; waiting up to %lld s for it to come back\n",
+                                    HexOf(e.via->session.data(), 16).c_str(), (long long)kRejoinWait.count());
+                        std::fflush(stdout);
+                    }
                     done.push_back(sessions[i]);
                     sessions.erase(sessions.begin() + (ptrdiff_t)i);
                 } else {
@@ -1213,13 +1330,25 @@ struct Host : SessionHandler {
                 for (const auto &e : sessions)
                     if (e.via == l) live = true;
                 const bool nobody = !l->connected && now - l->started > kListenerWait;
-                if (live || (!l->connected && !l->ending && !nobody)) {
+                // A viewer that was let in waits kRejoinWait to come back: since its connection
+                // was lost, or since a restarted host made the listener again.
+                const bool lost = l->lostAt != std::chrono::steady_clock::time_point{};
+                const bool comingBack = l->hasAdmitted && (lost || l->rejoin);
+                const auto since = lost ? l->lostAt : l->started;
+                const bool waiting = comingBack && !l->ending && now - since < kRejoinWait;
+                if (live || waiting || (!l->connected && !l->ending && !nobody)) {
                     ++it;
                     continue;
                 }
-                const std::string reason = !l->endReason.empty() ? l->endReason : nobody ? "no_viewer" : "viewer_gone";
+                const std::string reason = !l->endReason.empty() ? l->endReason
+                                           : comingBack           ? "viewer_gone"
+                                           : nobody               ? "no_viewer"
+                                                                  : "viewer_gone";
                 std::printf("session %s: %s (%s)\n", HexOf(l->session.data(), 16).c_str(),
-                            nobody ? "no viewer came through the relay in time" : "over, its listener is closed", reason.c_str());
+                            comingBack && !l->ending ? "its viewer didn't come back"
+                            : nobody                 ? "no viewer came through the relay in time"
+                                                     : "over, its listener is closed",
+                            reason.c_str());
                 std::fflush(stdout);
                 ended.Add(HexOf(l->session.data(), 16), reason, now);
                 stopping.push_back(l);

@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "qr_service.h"
 
+#include "qr_carry.h"
 #include "qr_cert.h"
 #include "qr_ctl.h"
+#include "qr_firewall.h"
 #include "qr_grant.h"
 #include "qr_platform.h"
 
@@ -171,6 +173,13 @@ std::atomic<uint64_t> gDeviceId{0};
 std::mutex gPlatformMu;   // one configure at a time
 CtlMsg gPlatform;         // under gPlatformMu: what platform.txt says
 std::wstring gDataDir;    // ProgramData\QuicRemote, set before the control thread starts
+
+// Platform sessions carried across a host restart (qr_carry.h). gCarryOpMu holds one "ask the
+// host, then record what it said" at a time (before gChildMu), so a reply is never recorded over
+// a newer one. gRejoinNow: a new host started, so the rejoin thread makes the carried ones again.
+SessionCarry gCarry;
+std::mutex gCarryOpMu;
+HANDLE gRejoinNow = nullptr;
 
 bool Managed() { return gGrants.HasKeys() && gDeviceId != 0; }
 std::wstring PlatformFile() { return gDataDir + L"\\platform.txt"; }
@@ -417,6 +426,57 @@ CtlMsg Configure(const CtlMsg &req) {
     return reply;
 }
 
+std::wstring OwnProgram() {
+    wchar_t buf[MAX_PATH * 2];
+    const DWORD n = GetModuleFileNameW(nullptr, buf, (DWORD)(sizeof buf / sizeof buf[0]));
+    return n && n < sizeof buf / sizeof buf[0] ? std::wstring(buf, n) : std::wstring();
+}
+
+// Before a session listens: the firewall lets the relay in (qr_firewall.h). Only logged when it
+// fails: a PC without the firewall, or with a policy rule, needs none.
+void AllowRelay(const std::string &relay) {
+    std::string addr, err, note;
+    if (!RelayAddress(relay, addr, err)) {
+        Log("firewall: the relay %s: %s", relay.c_str(), err.c_str());
+        return;
+    }
+    if (!AllowRelayIn(OwnProgram(), addr, err, note)) Log("firewall: %s", err.c_str());
+    else if (!note.empty()) Log("firewall: %s", note.c_str());
+}
+
+// What the running host has now, for gCarry (its ports and admitted tokens), before it stops.
+void RecordHostSessions() {
+    std::lock_guard carryOp(gCarryOpMu);
+    CtlMsg reply;
+    std::string err;
+    if (AskChild({{"op", "sessions"}}, reply, err) && reply["ok"] == "1") gCarry.Update(reply);
+}
+
+// After a host restart: each carried session's listener again, in the new host (qr_carry.h).
+void RejoinThread(HANDLE stop) {
+    HANDLE waits[2] = {stop, gRejoinNow};
+    while (WaitForMultipleObjects(2, waits, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) {
+        std::lock_guard carryOp(gCarryOpMu);
+        for (const auto &it : gCarry.ToRejoin()) {
+            AllowRelay(it.relay);
+            CtlMsg req{{"op", "listen"},         {"session", it.session},         {"relay", it.relay},
+                       {"relay_token", it.relayToken}, {"permissions", it.permissions}, {"approval", it.approval},
+                       {"port", it.port},       {"rejoin", "1"}};
+            if (!it.grant.empty()) req["grant"] = it.grant;
+            CtlMsg reply;
+            std::string err;
+            if (!AskChild(req, reply, err)) { // that host went too: the next one gets it
+                Log("session %s: the new host didn't take it: %s", it.session.c_str(), err.c_str());
+                break;
+            }
+            const bool ok = reply["ok"] == "1";
+            gCarry.Rejoined(it.session, ok, reply["port"], GetTickCount64());
+            if (ok) Log("session %s: carried over to the new host (local port %s)", it.session.c_str(), reply["port"].c_str());
+            else Log("session %s: the new host refused it: %s", it.session.c_str(), reply["error"].c_str());
+        }
+    }
+}
+
 // What the agent (or an administrator's qr_ctl) asks the service.
 CtlMsg HandleRequest(const CtlMsg &req) {
     auto get = [&](const char *k) {
@@ -462,6 +522,8 @@ CtlMsg HandleRequest(const CtlMsg &req) {
             Log("session %s refused: %s", session.c_str(), why.c_str());
             return CtlError(why);
         }
+        AllowRelay(get("relay"));
+        std::lock_guard carryOp(gCarryOpMu);
         CtlMsg reply;
         if (!AskChild({{"op", "listen"},
                        {"session", session},
@@ -473,6 +535,9 @@ CtlMsg HandleRequest(const CtlMsg &req) {
             Log("session %s: %s", session.c_str(), err.c_str());
             return CtlError(err);
         }
+        if (reply["ok"] == "1")
+            gCarry.Started(session, get("relay"), get("relay_token"), std::to_string(tok.permissions), std::to_string(tok.approval),
+                           reply["port"]);
         if (reply["ok"] == "1") {
             // The platform gives the viewer this pin. Read after the reply: the host that
             // answered is the one this fingerprint belongs to (a renewal restarts it).
@@ -487,20 +552,35 @@ CtlMsg HandleRequest(const CtlMsg &req) {
         return reply;
     }
     if (op == "sessions") {
-        // No host running = no sessions: they ended with it (a renewal or a new console user
-        // restarts it). The agent then says so to the platform.
+        // While a new console user's host starts, the sessions of the one before are carried
+        // (qr_carry.h) and listed as open. No host and nothing carried = no sessions: host=0, and
+        // the agent says so to the platform.
+        std::lock_guard carryOp(gCarryOpMu);
+        bool running;
         {
             std::lock_guard lock(gChildMu);
-            if (!gChildCtl) return {{"ok", "1"}, {"host", "0"}, {"active", ""}, {"ended", ""}};
+            running = gChildCtl != nullptr;
         }
         CtlMsg reply;
-        if (!AskChild({{"op", "sessions"}}, reply, err)) return CtlError(err);
-        return reply;
+        if (!running) return gCarry.Reply(nullptr, GetTickCount64());
+        if (!AskChild({{"op", "sessions"}}, reply, err)) {
+            if (gCarry.ToRejoin().empty()) return CtlError(err);
+            return gCarry.Reply(nullptr, GetTickCount64()); // that host is going: what is carried
+        }
+        if (reply["ok"] == "1") gCarry.Update(reply);
+        return gCarry.Reply(&reply, GetTickCount64());
     }
     if (op == "configure") return Configure(req);
     if (op == "session_end") {
+        std::lock_guard carryOp(gCarryOpMu);
+        const bool carried = gCarry.Forget(get("session")); // no host listens for it yet: it just ends
         CtlMsg reply;
-        if (!AskChild({{"op", "end"}, {"session", get("session")}}, reply, err)) return CtlError(err);
+        if (!AskChild({{"op", "end"}, {"session", get("session")}}, reply, err)) {
+            if (!carried) return CtlError(err);
+            reply = {{"ok", "1"}};
+        } else if (carried && reply["ok"] != "1") {
+            reply = {{"ok", "1"}};
+        }
         Log("session %s: ended by the platform (%s)", get("session").c_str(), reply["ok"] == "1" ? "done" : reply["error"].c_str());
         return reply;
     }
@@ -678,6 +758,9 @@ void WINAPI ServiceMain(DWORD, LPWSTR *) {
     }
     if (Managed()) Log("managed: platform sessions for device %llu", (unsigned long long)gDeviceId.load());
     std::thread control(ControlServer, (HANDLE)stop);
+    Handle rejoinNow(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+    gRejoinNow = rejoinNow;
+    std::thread rejoiner(RejoinThread, (HANDLE)stop);
 
     std::wstring args;
     for (const auto &a : gHostArgs) args += L" " + QuoteArg(a);
@@ -706,6 +789,7 @@ void WINAPI ServiceMain(DWORD, LPWSTR *) {
                 certMadeMs = now;
                 Log("certificate renewed: fingerprint %s; restarting the host", Hex(cert.sha256.data(), 32).c_str());
                 StopChild(child, childStop); // first: the old host must not answer with the new pin
+                gCarry.HostStopped(now, false); // a new pin: no viewer could come back to them
                 std::lock_guard lock(gChildMu);
                 gFingerprint = Hex(cert.sha256.data(), 32);
             }
@@ -713,7 +797,9 @@ void WINAPI ServiceMain(DWORD, LPWSTR *) {
         const DWORD active = WTSGetActiveConsoleSessionId();
         if (child && active != childSession) {
             Log("console session %lu -> %lu: restarting the host", childSession, active);
+            RecordHostSessions(); // what the next host needs to take its sessions over
             StopChild(child, childStop);
+            gCarry.HostStopped(GetTickCount64(), true);
         }
         if (!child && active != 0xFFFFFFFF && now >= retryAtMs) {
             HANDLE ctl = nullptr;
@@ -729,6 +815,7 @@ void WINAPI ServiceMain(DWORD, LPWSTR *) {
                     gChildSession = active;
                 }
                 Log("host started in session %lu (pid %lu)", active, GetProcessId(child));
+                if (!gCarry.ToRejoin().empty()) SetEvent(rejoinNow);
             } else {
                 Log("cannot start the host in session %lu: %s", active, err.c_str());
                 retryAtMs = now + 5000;
@@ -758,12 +845,16 @@ void WINAPI ServiceMain(DWORD, LPWSTR *) {
             Log("the host exited with code %lu after %llu s", code, (unsigned long long)(ran / 1000));
             DropChildChannel();
             child.reset();
+            gCarry.HostStopped(GetTickCount64(), true); // what the last op=sessions said it had
             quickExits = ran < 10000 ? quickExits + 1 : 0;
             retryAtMs = GetTickCount64() + std::min<uint64_t>(30000, 1000ull << std::min(quickExits, 5));
         }
     }
     StopChild(child, childStop);
     if (control.joinable()) control.join(); // it ends on the stop event
+    if (rejoiner.joinable()) rejoiner.join();
+    gRejoinNow = nullptr;
+    RemoveRelayRule(); // added again before the next session
     Log("service stopped");
     {
         std::lock_guard lock(gLogMu);
