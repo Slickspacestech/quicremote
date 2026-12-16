@@ -175,7 +175,7 @@ Without the grid, the sender follows the source. Build 1's sender sends 90 pictu
 synthetic scene redrawn 100 times a second. Build 2 sends 60.1/s from a 100/s or 144/s source
 at the same delay (drawn p50 12.1 ms).
 
-## Two PCs on one network (builds 1–4)
+## Two PCs on one network (builds 1–5)
 
 On 2026-12-15 we ran two laptops on the same office Wi-Fi network (ping p50 3.3 ms, with
 spikes to 130–250 ms). The host has Intel UHD Graphics and an NVIDIA RTX 3060 (hybrid
@@ -202,6 +202,9 @@ Each row below is one run:
 | build 3 | 40.7 / 47.4 | 47.4 / 59.4 / 65.4 | 58 | 15 / 20–22 |
 | build 3, `--gpu-priority high` | 41.0 / 47.7 | 52.9 / 66.7 / 78.1 | 55 | 15 / 21 |
 | build 3, NVIDIA set as preferred GPU | 41.7 / 48.4 | 53.7 / 66.0 / 72.2 | 54 | 16 / 23 |
+| build 4 | 42.1 / 49.0 | 61.4 / 74.0 / 85.1 | 33 | 15 / 21 |
+| build 5, run 1 | 43.1 / 49.8 | 50.0 / 74.3 / 92.3 | 58 | 15 / 21 |
+| build 5, run 2 | 43.5 / 49.8 | 50.3 / 62.4 / 68.7 | 57 | 15 / 22 |
 
 What the runs showed:
 
@@ -225,10 +228,26 @@ What the runs showed:
   turned down a frame it had asked for (`MF_E_NOTACCEPTING`, 0xC00D36B5). Build 2 then
   encoded in software for the rest of the session, at 10 pictures/s on this screen. Item 10
   below fixes it.
+- **Build 4 cut the frame rate on a LAN.** Scrolling started with a burst over the 20 Mbit/s
+  target, and build 4 took that for a thin link. It dropped to 30 pictures/s and never came back,
+  because pictures at 30 are bigger. Build 5 steps the frame rate only below 5 Mbit/s (item 15).
+  Build 5 run 1's p95 includes a ~3 s dip in the link during the scroll.
+- **Every encoder error came right after a bitrate raise**, and the encoder set its mean before
+  its maximum (item 16). A stress run proved it: the link swung between 20 and 2 Mbit/s every
+  5 s (`qr_impair` on the viewer), with the real desktop, idle and then scrolling. Over 140 s
+  each:
+
+  | Build | bitrate changes | encoder errors | pictures/s | arrived p50 / p95 / max (ms) |
+  |---|---|---|---|---|
+  | 3 | 219 | 3 (`MF_E_NOTACCEPTING`) | 13.9 | 42.8 / 437.5 / 2240.8 |
+  | 5 | 208 | 0 | 17.9 | 30.6 / 410.5 / 1050.4 |
+
+  Both runs sent ~200 keyframes, one every 0.7 s. On a link that keeps collapsing, a full
+  keyframe after every loss is the next cost (see "Thin links" under open items).
 - **A Wi-Fi spike.** In one run the round trip rose to 50–67 ms for ~3 s. Rate control cut from
   20 to 2.7 Mbit/s and was back at 20 within ~15 s.
 
-### What changed for builds 3 and 4
+### What changed for builds 3–5
 
 9. **An encoder error no longer means software for the session** (build 3). The host reopens
    the hardware encoder, and gives up on it only after 3 failures in a row. After a minute on
@@ -249,6 +268,13 @@ What the runs showed:
     GPU it captures and encodes on.
 14. **`qr_glass` leaves out stamps that decode to an impossible time**, and says when stamps
     stop arriving.
+15. **Frame-rate steps only on thin links** (build 5). Item 11 applies only below
+    max(4 × the minimum, ¼ of the maximum bitrate), 5 Mbit/s by default. Above that, the
+    frame rate climbs back whatever the picture size.
+16. **Bitrate changes reach the encoder safely** (build 5). When raising, the maximum and the
+    VBV buffer change before the mean; when lowering, after it. `setBitrate` only records the
+    target, and the next frame applies it once the encoder asks for input. Intel's async
+    encoder reads the settings on its own thread, so it could see a mean above the maximum.
 
 ## Open items
 
