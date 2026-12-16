@@ -6,12 +6,15 @@
 //           [--fps 60] [--bitrate 6000000] [--fixed-bitrate] [--size 1920x1080] [--no-stamp]
 //           [--max-bitrate 20000000] [--vbv-frames 1] [--capture-min-ms MS] [--source-fps N]
 //           [--once] [--seconds N] [--bbr] [--log-adapt] [--gpu-priority normal|high|realtime]
-//           [--control | --secret HEX] [--log-input]
+//           [--control | --secret HEX] [--log-input] [--copy-files PATH;PATH]
 //
-// --control: let a viewer drive the mouse and keyboard and paste keystrokes, if it presents the
-// secret printed at start ("control-secret <hex>") as its --secret; --secret HEX sets that
-// secret instead of making one. Without either, every viewer only watches. This stands in for
-// the platform's signed grants until phase 4. --log-input prints each input event.
+// --control: let a viewer drive the mouse and keyboard, paste keystrokes, share the clipboard
+// and send files both ways, if it presents the secret printed at start ("control-secret <hex>")
+// as its --secret; --secret HEX sets that secret instead of making one. Without either, every
+// viewer only watches. This stands in for the platform's signed grants until phase 4.
+// --log-input prints each input event, clipboard change and file. Files from the viewer go to
+// the signed-in user's Downloads folder. --copy-files puts those files on this PC's clipboard
+// as File Explorer's Copy does, for testing the viewer's "get the copied files".
 //
 // --gpu-priority: the GPU scheduling class of this process (D3DKMTSetProcessSchedulingPriorityClass)
 // and the capture device's GPU thread priority, so a game or a browser scrolling at 165 Hz does
@@ -26,6 +29,8 @@
 //
 // Prints the certificate fingerprint (the viewer's --pin), then stats every 2 s: frames,
 // bitrate, encode and acknowledgement delay, and this process's CPU use.
+#include "qr_clipboard.h"
+#include "qr_files.h"
 #include "qr_input.h"
 #include "qr_relay_bind.h"
 #include "qr_sender.h"
@@ -33,6 +38,7 @@
 #include <bcrypt.h>
 
 #include <shellscalingapi.h>
+#include <shlobj.h>
 #include <timeapi.h>
 
 #include <algorithm>
@@ -95,6 +101,7 @@ struct Args {
     double captureMinMs = -1; // -1: half a frame interval
     std::string gpuPriority = "normal";
     std::string secret; // hex; empty = view only
+    std::string copyFiles;
     bool fixed = false, stamp = true, once = false, bbr = false, logAdapt = false, control = false, logInput = false;
 };
 
@@ -116,6 +123,7 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--log-input") a.logInput = true;
         else if (!val(v)) return false;
         else if (k == "--secret") a.secret = v;
+        else if (k == "--copy-files") a.copyFiles = v;
         else if (k == "--source") a.source = v;
         else if (k == "--relay") a.relay = v;
         else if (k == "--token") a.token = v;
@@ -158,6 +166,50 @@ struct CpuMeter {
     }
 };
 
+// Files on the clipboard as File Explorer's Copy leaves them (CF_HDROP). paths: UTF-8, ';' between.
+bool CopyFilesToClipboard(const std::string &paths) {
+    std::wstring list;
+    size_t start = 0;
+    while (start < paths.size()) {
+        size_t end = paths.find(';', start);
+        if (end == std::string::npos) end = paths.size();
+        std::string one = paths.substr(start, end - start);
+        start = end + 1;
+        if (one.empty()) continue;
+        int n = MultiByteToWideChar(CP_UTF8, 0, one.data(), (int)one.size(), nullptr, 0);
+        std::wstring w((size_t)n, L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, one.data(), (int)one.size(), w.data(), n);
+        list += w;
+        list += L'\0';
+    }
+    if (list.empty()) return false;
+    list += L'\0';
+    HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, sizeof(DROPFILES) + list.size() * sizeof(wchar_t));
+    if (!g) return false;
+    auto *df = (DROPFILES *)GlobalLock(g);
+    df->pFiles = sizeof(DROPFILES);
+    df->fWide = TRUE;
+    memcpy(df + 1, list.data(), list.size() * sizeof(wchar_t));
+    GlobalUnlock(g);
+    if (!OpenClipboard(nullptr)) {
+        GlobalFree(g);
+        return false;
+    }
+    EmptyClipboard();
+    const bool ok = SetClipboardData(CF_HDROP, g) != nullptr;
+    if (!ok) GlobalFree(g);
+    CloseClipboard();
+    return ok;
+}
+
+std::wstring DownloadsFolder() {
+    PWSTR p = nullptr;
+    std::wstring out;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Downloads, 0, nullptr, &p))) out = p;
+    CoTaskMemFree(p);
+    return out;
+}
+
 // Equal without telling, through timing, how much of a guess was right.
 bool SameSecret(const std::vector<uint8_t> &want, const qr_bytes &got) {
     if (want.empty() || got.n != want.size()) return false;
@@ -170,6 +222,7 @@ struct Host : SessionHandler {
     Args a;
     std::vector<DisplayInfo> displays;
     std::vector<uint8_t> secret; // the control secret; empty = nobody gets control
+    std::wstring downloads;      // where files from a viewer are saved
     std::mutex mu;
     struct Entry {
         Session *s;
@@ -177,6 +230,9 @@ struct Host : SessionHandler {
         uint64_t perms = 0;                  // QR_PERM_x granted at HELLO
         std::shared_ptr<InputInjector> input; // when perms has CONTROL
         bool showCursor = true;              // the viewer's choice (CURSOR_MODE)
+        std::shared_ptr<ClipboardSync> clip;  // when perms has CLIPBOARD
+        std::shared_ptr<FileSender> filesOut; // when perms has FILES
+        std::shared_ptr<FileReceiver> filesIn;
     };
     std::vector<Entry> sessions; // each held (Retain) until main drops it
     std::atomic<int> connections{0}, closedCount{0};
@@ -196,6 +252,42 @@ struct Host : SessionHandler {
         return nullptr;
     }
 
+    // The session's clipboard and files, if it was granted them.
+    std::shared_ptr<ClipboardSync> clipFor(Session &s) {
+        std::lock_guard lock(mu);
+        for (auto &e : sessions)
+            if (e.s == &s && (e.perms & QR_PERM_CLIPBOARD)) return e.clip;
+        return nullptr;
+    }
+    bool filesFor(Session &s, std::shared_ptr<FileSender> &out, std::shared_ptr<FileReceiver> &in) {
+        std::lock_guard lock(mu);
+        for (auto &e : sessions)
+            if (e.s == &s && (e.perms & QR_PERM_FILES)) {
+                out = e.filesOut;
+                in = e.filesIn;
+                return out && in;
+            }
+        return false;
+    }
+
+    static void notice(Session &s, const std::string &text) {
+        qr_msg n{};
+        n.type = QR_MSG_NOTICE;
+        n.u.notice.level = QR_NOTICE_INFO;
+        n.u.notice.message = {(const uint8_t *)text.data(), std::min<size_t>(text.size(), QR_MAX_STRING)};
+        s.SendControl(n);
+    }
+
+    void OnBulk(Session &s, const qr_bulk &h, const uint8_t *payload, size_t len) override {
+        if (h.kind == QR_BULK_CLIPBOARD) {
+            if (auto c = clipFor(s)) c->Apply(h.id, h.format, payload, len);
+        } else if (h.kind == QR_BULK_FILE) {
+            std::shared_ptr<FileSender> out;
+            std::shared_ptr<FileReceiver> in;
+            if (filesFor(s, out, in)) in->OnPiece(h.id, h.offset, payload, len);
+        }
+    }
+
     void OnConnected(Session &s) override {
         connections++;
         s.Retain(); // main releases it once the session is closed and its sender stopped
@@ -212,7 +304,8 @@ struct Host : SessionHandler {
         case QR_MSG_HELLO: {
             uint64_t perms = QR_PERM_VIEW;
             // Input needs a real desktop: the synthetic source's picture isn't the PC's screen.
-            if (a.source == "desktop" && SameSecret(secret, m.u.hello.grant)) perms |= QR_PERM_CONTROL | QR_PERM_KEYPASTE;
+            if (a.source == "desktop" && SameSecret(secret, m.u.hello.grant))
+                perms |= QR_PERM_CONTROL | QR_PERM_KEYPASTE | QR_PERM_CLIPBOARD | (downloads.empty() ? 0 : QR_PERM_FILES);
             std::printf("HELLO from %.*s: %s\n", (int)m.u.hello.viewer_name.n, (const char *)m.u.hello.viewer_name.p,
                         (perms & QR_PERM_CONTROL) ? "view and control" : "view only");
             std::fflush(stdout);
@@ -221,11 +314,26 @@ struct Host : SessionHandler {
                 for (auto &e : sessions) {
                     if (e.s != &s || e.perms) continue; // a second HELLO changes nothing
                     e.perms = perms;
+                    Session *sp = &s;
                     if (perms & QR_PERM_CONTROL) {
                         std::map<uint64_t, RECT> rects;
                         for (const auto &di : displays) rects[di.id] = di.display.bounds;
-                        Session *sp = &s;
                         e.input = std::make_shared<InputInjector>(rects, [sp](const qr_msg &msg) { sp->SendControl(msg); }, a.logInput);
+                    }
+                    if (perms & QR_PERM_CLIPBOARD) {
+                        e.clip = std::make_shared<ClipboardSync>(
+                            [sp](uint64_t id, uint64_t format, const std::vector<uint8_t> &data) {
+                                qr_bulk b{QR_BULK_CLIPBOARD, id, format, 0};
+                                sp->SendBulk(b, data.data(), data.size());
+                            },
+                            nullptr, "the technician's PC", a.logInput);
+                    }
+                    if (perms & QR_PERM_FILES) {
+                        // What the PC sends is the technician's to read: say it in the viewer too.
+                        const bool log = a.logInput;
+                        e.filesOut = std::make_shared<FileSender>(s, false, [sp, log](const std::string &t) { notice(*sp, t); }, log);
+                        e.filesIn = std::make_shared<FileReceiver>(s, nullptr, log);
+                        e.filesIn->Open(downloads, ~0ull);
                     }
                 }
             }
@@ -342,6 +450,43 @@ struct Host : SessionHandler {
         case QR_MSG_TYPE_ABORT:
             if (auto in = inputFor(s, QR_PERM_KEYPASTE)) in->AbortTyping();
             break;
+        case QR_MSG_FILE_OFFER: {
+            std::shared_ptr<FileSender> out;
+            std::shared_ptr<FileReceiver> in;
+            if (filesFor(s, out, in)) {
+                in->OnOffer(m.u.file_offer);
+            } else {
+                r.type = QR_MSG_FILE_RESULT;
+                r.u.file_result.id = m.u.file_offer.id;
+                r.u.file_result.status = QR_FILE_REFUSED;
+                static const char msg[] = "this session may not send files";
+                r.u.file_result.message = {(const uint8_t *)msg, sizeof msg - 1};
+                s.SendControl(r);
+            }
+            break;
+        }
+        case QR_MSG_FILE_RESULT: {
+            std::shared_ptr<FileSender> out;
+            std::shared_ptr<FileReceiver> in;
+            if (filesFor(s, out, in)) out->OnResult(m.u.file_result);
+            break;
+        }
+        case QR_MSG_FILE_CANCEL: {
+            std::shared_ptr<FileSender> out;
+            std::shared_ptr<FileReceiver> in;
+            if (filesFor(s, out, in)) {
+                if (OwnTransferId(m.u.file_cancel.id, false)) out->OnCancel(m.u.file_cancel.id);
+                else in->OnCancel(m.u.file_cancel.id);
+            }
+            break;
+        }
+        case QR_MSG_FILE_REQUEST: {
+            std::shared_ptr<FileSender> out;
+            std::shared_ptr<FileReceiver> in;
+            if (filesFor(s, out, in)) out->AddClipboardFiles();
+            else notice(s, "this session may not take files from the PC");
+            break;
+        }
         case QR_MSG_PING:
             r.type = QR_MSG_PONG;
             r.u.ping.timestamp_us = m.u.ping.timestamp_us;
@@ -384,6 +529,9 @@ struct Host : SessionHandler {
         old.clear();
         for (auto &e : done) {
             e.input.reset();  // releases held keys and buttons, joins its thread
+            e.clip.reset();   // these three join their threads too
+            e.filesOut.reset();
+            e.filesIn.reset(); // and deletes unfinished parts
             e.sender.reset(); // joins its thread
             e.s->Release();
         }
@@ -421,7 +569,8 @@ int main(int argc, char **argv) {
                              "               [--bitrate 6000000] [--fixed-bitrate] [--size 1920x1080] [--no-stamp] [--once]\n"
                              "               [--seconds N] [--bbr] [--log-adapt] [--max-bitrate 20000000]\n"
                              "               [--vbv-frames 1] [--capture-min-ms MS] [--source-fps N]\n"
-                             "               [--gpu-priority normal|high|realtime] [--control | --secret HEX] [--log-input]\n");
+                             "               [--gpu-priority normal|high|realtime] [--control | --secret HEX] [--log-input]\n"
+                             "               [--copy-files PATH;PATH]\n");
         return 2;
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -431,6 +580,8 @@ int main(int argc, char **argv) {
     std::string err;
     Host host;
     host.a = a;
+    host.downloads = DownloadsFolder();
+    if (!a.copyFiles.empty()) std::printf("copy-files: %s\n", CopyFilesToClipboard(a.copyFiles) ? "on the clipboard" : "failed");
     if (a.source == "desktop" && (!ListDisplays(host.displays, err) || host.displays.empty())) {
         std::fprintf(stderr, "no displays: %s\n", err.c_str());
         return 1;
@@ -524,6 +675,9 @@ int main(int argc, char **argv) {
         }
         for (auto &e : left) {
             e.input.reset();
+            e.clip.reset();
+            e.filesOut.reset();
+            e.filesIn.reset();
             e.sender.reset();
             e.s->Release();
         }

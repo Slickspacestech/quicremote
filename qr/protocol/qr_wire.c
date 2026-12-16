@@ -267,6 +267,24 @@ static int decode_body(uint64_t type, qr_reader *r, qr_msg *m) {
     case QR_MSG_CURSOR:
         TRY(rd_text(r, &m->u.cursor.shape, 32));
         return rd_flag(r, &m->u.cursor.visible);
+    case QR_MSG_FILE_OFFER:
+        TRY(rd_u(r, &m->u.file_offer.id));
+        TRY(rd_u(r, &m->u.file_offer.size));
+        TRY(rd_str(r, &m->u.file_offer.name));
+        return m->u.file_offer.name.n ? QR_OK : QR_E_INVALID;
+    case QR_MSG_FILE_RESULT:
+        TRY(rd_u(r, &m->u.file_result.id));
+        TRY(rd_enum(r, &m->u.file_result.status, 0, QR_FILE_CANCELLED));
+        return rd_str(r, &m->u.file_result.message);
+    case QR_MSG_FILE_CANCEL:
+        return rd_u(r, &m->u.file_cancel.id);
+    case QR_MSG_FILE_REQUEST:
+        return QR_OK;
+    case QR_MSG_BULK:
+        TRY(rd_enum(r, &m->u.bulk.kind, QR_BULK_CLIPBOARD, QR_BULK_FILE));
+        TRY(rd_u(r, &m->u.bulk.id));
+        TRY(rd_u(r, &m->u.bulk.format));
+        return rd_u(r, &m->u.bulk.offset);
     case QR_MSG_FRAME: {
         qr_frame_header *f = &m->u.frame;
         TRY(rd_u(r, &f->display_id));
@@ -397,6 +415,27 @@ static void encode_body(qr_writer *w, const qr_msg *m) {
     case QR_MSG_CURSOR:
         wr_blob(w, m->u.cursor.shape, 32);
         qr_write_varint(w, m->u.cursor.visible);
+        break;
+    case QR_MSG_FILE_OFFER:
+        qr_write_varint(w, m->u.file_offer.id);
+        qr_write_varint(w, m->u.file_offer.size);
+        wr_blob(w, m->u.file_offer.name, QR_MAX_STRING);
+        break;
+    case QR_MSG_FILE_RESULT:
+        qr_write_varint(w, m->u.file_result.id);
+        qr_write_varint(w, m->u.file_result.status);
+        wr_blob(w, m->u.file_result.message, QR_MAX_STRING);
+        break;
+    case QR_MSG_FILE_CANCEL:
+        qr_write_varint(w, m->u.file_cancel.id);
+        break;
+    case QR_MSG_FILE_REQUEST:
+        break;
+    case QR_MSG_BULK:
+        qr_write_varint(w, m->u.bulk.kind);
+        qr_write_varint(w, m->u.bulk.id);
+        qr_write_varint(w, m->u.bulk.format);
+        qr_write_varint(w, m->u.bulk.offset);
         break;
     case QR_MSG_FRAME:
         qr_write_varint(w, m->u.frame.display_id);

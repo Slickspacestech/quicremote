@@ -33,6 +33,9 @@ struct SessionHandler {
     virtual void OnControl(Session &, const qr_msg &) {}
     // A complete video frame (its stream reached FIN). payload excludes the header.
     virtual void OnFrame(Session &, const qr_frame_header &, const uint8_t * /*payload*/, size_t /*len*/) {}
+    // A complete bulk stream (clipboard, a piece of a file), from either side. payload excludes
+    // the header. Runs on an msquic worker: copy what you need and return.
+    virtual void OnBulk(Session &, const qr_bulk &, const uint8_t * /*payload*/, size_t /*len*/) {}
     // Host side: an outbound frame's stream is done. delivered = the viewer acknowledged every
     // byte (and the FIN); false = it was reset or the connection ended first. sentUs is when
     // SendFrame queued it (NowUs clock). Runs on an msquic worker: keep it short.
@@ -47,6 +50,7 @@ struct TransportSettings {
     uint64_t idleTimeoutMs = 30000;
     uint32_t keepAliveMs = 10000;
     uint16_t maxFramesInFlight = 64; // peer unidirectional streams the viewer allows
+    uint16_t maxBulkInFlight = 16;   // peer unidirectional (bulk) streams the host allows
     // Congestion control: CUBIC unless set. msquic's BBR (v1) shrinks its window to 4 packets
     // for 200 ms+ every 10 s on a stable path (ProbeRTT: its minimum RTT only refreshes on a
     // strictly lower sample), a visible stall whenever the picture is moving. It does carry
@@ -90,6 +94,10 @@ public:
     bool SendControl(const qr_msg &m);
     // One video frame on its own unidirectional stream (host side). Thread-safe.
     bool SendFrame(const qr_frame_header &h, const uint8_t *data, size_t len);
+    // A bulk stream, either side, below video in priority. At most maxFrameBytes. Thread-safe.
+    bool SendBulk(const qr_bulk &h, const uint8_t *data, size_t len);
+    // Bulk bytes sent and not yet acknowledged: a file sender waits while this is high.
+    size_t PendingBulkBytes();
     // Starts a graceful shutdown; OnClosed follows. Safe from any thread or callback.
     void Close(uint64_t appError = 0);
     // Backpressure: what the host has sent that is not acknowledged yet. Thread-safe.

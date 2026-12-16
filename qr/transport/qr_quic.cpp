@@ -37,7 +37,7 @@ QUIC_SETTINGS make_settings(const TransportSettings &s, bool server) {
     if (server) {
         q.PeerBidiStreamCount = 1; // the viewer's control stream
         q.IsSet.PeerBidiStreamCount = 1;
-        q.PeerUnidiStreamCount = 0;
+        q.PeerUnidiStreamCount = s.maxBulkInFlight; // the viewer's clipboard and file pieces
         q.IsSet.PeerUnidiStreamCount = 1;
     } else {
         q.PeerBidiStreamCount = 0;
@@ -47,6 +47,10 @@ QUIC_SETTINGS make_settings(const TransportSettings &s, bool server) {
     }
     q.MaxAckDelayMs = s.maxAckDelayMs;
     q.IsSet.MaxAckDelayMs = 1;
+    // Credit per incoming one-way stream. msquic's 64 KB lets one stream move 64 KB a round
+    // trip: a 4 MB file piece at 40 ms would crawl at 1.6 MB/s, and so would a big keyframe.
+    q.StreamRecvWindowUnidiDefault = 1u << 20;
+    q.IsSet.StreamRecvWindowUnidiDefault = 1;
     if (s.bbr) {
         q.CongestionControlAlgorithm = QUIC_CONGESTION_CONTROL_ALGORITHM_BBR;
         q.IsSet.CongestionControlAlgorithm = 1;
@@ -114,6 +118,7 @@ struct Session::StreamState {
     std::vector<uint8_t> buf;
     // Outbound video frame (host side): reported once, through OnFrameAcked.
     bool outFrame = false;
+    bool outBulk = false; // outbound bulk stream: counted in PendingBulkBytes until it ends
     bool reported = false;
     uint64_t seq = 0, sentUs = 0;
     size_t bytes = 0;
@@ -259,6 +264,51 @@ bool Session::SendFrame(const qr_frame_header &h, const uint8_t *data, size_t le
     return true;
 }
 
+bool Session::SendBulk(const qr_bulk &h, const uint8_t *data, size_t len) {
+    if (closed_ || len > settings_.maxFrameBytes) return false;
+    qr_msg m;
+    memset(&m, 0, sizeof m);
+    m.type = QR_MSG_BULK;
+    m.u.bulk = h;
+    uint8_t hdr[64];
+    qr_writer w;
+    qr_writer_init(&w, hdr, sizeof hdr);
+    if (qr_msg_encode(&w, &m) != QR_OK) return false;
+    std::vector<uint8_t> bytes(w.len + len);
+    memcpy(bytes.data(), hdr, w.len);
+    if (len) memcpy(bytes.data() + w.len, data, len);
+
+    auto *st = new StreamState{this, nullptr, false, false};
+    st->outBulk = true;
+    st->bytes = bytes.size();
+    HQUIC s = nullptr;
+    if (QUIC_FAILED(g_api->StreamOpen(conn_, QUIC_STREAM_OPEN_FLAG_UNIDIRECTIONAL, StreamCb, st, &s))) {
+        delete st;
+        return false;
+    }
+    st->h = s;
+    {
+        std::lock_guard lock(mu_);
+        streams_.push_back(st);
+    }
+    // Below video (msquic's default is 0x7FFF): a file never holds up the picture.
+    uint16_t priority = 0x1000;
+    g_api->SetParam(s, QUIC_PARAM_STREAM_PRIORITY, sizeof priority, &priority);
+    if (QUIC_FAILED(g_api->StreamStart(s, QUIC_STREAM_START_FLAG_NONE)) || !sendOn(s, std::move(bytes), true)) {
+        g_api->StreamShutdown(s, QUIC_STREAM_SHUTDOWN_FLAG_ABORT, 0);
+        return false;
+    }
+    return true;
+}
+
+size_t Session::PendingBulkBytes() {
+    std::lock_guard lock(mu_);
+    size_t n = 0;
+    for (auto *st : streams_)
+        if (st->outBulk) n += st->bytes;
+    return n;
+}
+
 Outbound Session::Pending() {
     Outbound o;
     std::lock_guard lock(mu_);
@@ -324,8 +374,9 @@ void Session::finishFrameStream(StreamState &st) {
     size_t total = 0;
     if (st.overflow || qr_msg_peek(st.buf.data(), st.buf.size(), &total) != QR_OK) return;
     qr_msg m;
-    if (qr_msg_decode(st.buf.data(), total, &m) != QR_OK || m.type != QR_MSG_FRAME) return;
-    handler_->OnFrame(*this, m.u.frame, st.buf.data() + total, st.buf.size() - total);
+    if (qr_msg_decode(st.buf.data(), total, &m) != QR_OK) return;
+    if (m.type == QR_MSG_FRAME && !server_) handler_->OnFrame(*this, m.u.frame, st.buf.data() + total, st.buf.size() - total);
+    else if (m.type == QR_MSG_BULK) handler_->OnBulk(*this, m.u.bulk, st.buf.data() + total, st.buf.size() - total);
 }
 
 QUIC_STATUS Session::OnStreamEvent(HQUIC stream, QUIC_STREAM_EVENT *ev) {
@@ -453,7 +504,7 @@ QUIC_STATUS Session::OnConnectionEvent(QUIC_CONNECTION_EVENT *ev) {
                 st->control = true;
                 control_ = s;
                 accept = true;
-            } else if (!server_ && uni) {
+            } else if (uni) { // video frames (to the viewer) or bulk (either way), read at FIN
                 st->frame = true;
                 accept = true;
             } else {

@@ -8,7 +8,9 @@
 // of the path). readStamp also reads the timestamp barcode out of each decoded picture, which
 // checks the header's capture time against the picture itself.
 #pragma once
+#include "qr_clipboard.h"
 #include "qr_decoder.h"
+#include "qr_files.h"
 #include "qr_quic.h"
 #include "qr_render.h"
 #include "qr_stamp.h"
@@ -17,6 +19,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -35,6 +38,14 @@ struct ViewerOptions {
     std::vector<uint8_t> grant;    // sent in HELLO; for now the host's control secret
     bool showRemoteCursor = false; // ask the host to draw its pointer into the picture
     HWND notify = nullptr;         // gets kMsgCursor / kMsgPermissions when those change
+    bool shareClipboard = true;    // copy and paste both ways, when the host allows it
+};
+
+// One of the PC's displays, as WELCOME described it (the PC's pixels, virtual-desktop position).
+struct RemoteDisplay {
+    uint64_t id = 0;
+    int x = 0, y = 0, width = 0, height = 0;
+    bool primary = false;
 };
 
 // Posted to ViewerOptions::notify.
@@ -52,6 +63,7 @@ public:
     void OnConnected(Session &s) override;
     void OnControl(Session &s, const qr_msg &m) override;
     void OnFrame(Session &s, const qr_frame_header &h, const uint8_t *payload, size_t len) override;
+    void OnBulk(Session &s, const qr_bulk &h, const uint8_t *payload, size_t len) override;
     void OnClosed(Session &s, QUIC_STATUS transportStatus, uint64_t appError) override;
 
     void SendPing();           // every ~250 ms from the owner's thread
@@ -70,11 +82,23 @@ public:
     // size, in the PC's pixels). False until the first picture.
     bool Geometry(int &pictureW, int &pictureH, uint64_t &displayId, int &displayW, int &displayH);
     void SetShowRemoteCursor(bool show);
+    std::vector<RemoteDisplay> Displays(); // the PC's displays, in WELCOME's order
+    uint64_t CurrentDisplay() { return subscribed_; }
+    bool SwitchDisplay(uint64_t id); // false: already showing it, or there is no such display
     std::string CursorShape(); // a CSS cursor name
     bool TypeText(uint64_t mode, uint64_t intervalMs, const std::string &utf8); // false: not allowed, or busy
     void AbortTyping();
     bool Typing() const { return typing_; }
-    std::string Status(); // typing, or the host's last notice; empty when there is nothing to say
+    std::string Status(); // typing, files, or the last notice; empty when there is nothing to say
+
+    // Clipboard and files, from the window's thread.
+    bool CanShareClipboard() const { return (perms_ & QR_PERM_CLIPBOARD) != 0; }
+    bool CanTransferFiles() const { return (perms_ & QR_PERM_FILES) != 0; }
+    void SetShareClipboard(bool on);
+    bool SendFiles(std::vector<std::wstring> paths);  // into the PC's Downloads
+    bool GetCopiedFiles(const std::wstring &folder); // what is copied in Explorer on the PC, into folder
+    void CancelFiles();
+    std::vector<std::string> Notes(); // every status line so far (the last 200), for tests
 
 private:
     struct Pending {
@@ -88,6 +112,7 @@ private:
     struct Meta;
     void csvLine(const Meta &m, int64_t captureOurClockUs, uint64_t decodedUs, uint64_t shownUs);
     void requestKeyframe();
+    void note(const std::string &s, uint64_t forUs); // a status line for the title
     int64_t offsetUs(); // host clock minus ours
 
     ViewerOptions o_;
@@ -101,7 +126,8 @@ private:
     std::atomic<bool> stop_{false}, finished_{false}, connected_{false}, redraw_{false};
     std::atomic<QUIC_STATUS> closeStatus_{0};
     Session *session_ = nullptr;
-    uint64_t subscribed_ = 0;
+    std::atomic<uint64_t> subscribed_{0};
+    std::vector<RemoteDisplay> displays_; // under smu_
 
     std::mutex qmu_;
     std::condition_variable qcv_;
@@ -129,9 +155,15 @@ private:
     int displayW_ = 0, displayH_ = 0;   // the subscribed display, from WELCOME
     std::string cursorShape_ = "default";
     std::string status_;
+    std::vector<std::string> notes_;
     uint64_t statusUntilUs_ = 0;
     std::atomic<uint64_t> perms_{0};
-    std::atomic<bool> typing_{false}, showRemoteCursor_{false};
+    std::atomic<bool> typing_{false}, showRemoteCursor_{false}, shareClipboard_{true};
+    // Made at WELCOME (when the host allows them), gone at Stop.
+    std::mutex xmu_;
+    std::unique_ptr<ClipboardSync> clip_;
+    std::unique_ptr<FileSender> filesOut_;
+    std::unique_ptr<FileReceiver> filesIn_;
     // For the title: the last second.
     uint64_t winStartUs_ = 0, winFrames_ = 0, winBytes_ = 0;
     std::vector<int64_t> winShown_;

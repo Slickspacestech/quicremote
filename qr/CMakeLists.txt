@@ -142,10 +142,16 @@ if(QR_TRANSPORT AND WIN32)
   target_compile_definitions(qr_upstream_media PUBLIC _HAS_STATIC_RTTI=0)
   target_link_libraries(qr_upstream_media PUBLIC advapi32 d3d11 d3dcompiler dxgi shcore windowsapp mfplat mfuuid ole32 oleaut32 user32 gdi32)
 
+  # ---- shared by host and viewer: clipboard sharing, file transfer ----
+  add_library(qr_common STATIC common/qr_clipboard.cpp common/qr_files.cpp)
+  target_include_directories(qr_common PUBLIC common)
+  target_link_libraries(qr_common PUBLIC qr_transport windowscodecs shlwapi shell32 ole32 user32)
+  qr_strict(qr_common)
+
   # ---- host: frame sources, the capture -> encode -> QUIC sender, qr_host ----
   add_library(qr_host_core STATIC host/qr_source.cpp host/qr_sender.cpp host/qr_input.cpp)
   target_include_directories(qr_host_core PUBLIC host)
-  target_link_libraries(qr_host_core PUBLIC qr_transport qr_upstream_media qr_bench d2d1 dwrite)
+  target_link_libraries(qr_host_core PUBLIC qr_transport qr_common qr_upstream_media qr_bench d2d1 dwrite)
   qr_strict(qr_host_core)
 
   add_executable(qr_host host/qr_host_main.cpp)
@@ -156,11 +162,11 @@ if(QR_TRANSPORT AND WIN32)
   # ---- viewer: decoder, renderer, session, QuicRemoteViewer ----
   add_library(qr_viewer_core STATIC viewer/qr_decoder.cpp viewer/qr_render.cpp viewer/qr_receiver.cpp)
   target_include_directories(qr_viewer_core PUBLIC viewer)
-  target_link_libraries(qr_viewer_core PUBLIC qr_transport qr_bench d3d11 dxgi mfplat mfuuid wmcodecdspuuid ole32)
+  target_link_libraries(qr_viewer_core PUBLIC qr_transport qr_common qr_bench d3d11 dxgi mfplat mfuuid wmcodecdspuuid ole32)
   qr_strict(qr_viewer_core)
 
   add_executable(QuicRemoteViewer viewer/qr_viewer_main.cpp)
-  target_link_libraries(QuicRemoteViewer PRIVATE qr_viewer_core user32 shcore winmm)
+  target_link_libraries(QuicRemoteViewer PRIVATE qr_viewer_core user32 shcore winmm shell32 ole32 uuid)
   qr_strict(QuicRemoteViewer)
   qr_with_msquic(QuicRemoteViewer)
 
@@ -207,5 +213,11 @@ if(QR_BUILD_TESTS)
     qr_strict(test_transport)
     qr_with_msquic(test_transport)
     add_test(NAME test_transport COMMAND test_transport)
+
+    add_executable(test_files tests/test_files.cpp)
+    target_link_libraries(test_files PRIVATE qr_common)
+    qr_strict(test_files)
+    qr_with_msquic(test_files)
+    add_test(NAME test_files COMMAND test_files)
   endif()
 endif()

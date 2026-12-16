@@ -70,7 +70,13 @@ typedef enum {
     QR_MSG_NOTICE = 0x16,      /* host -> viewer: something to tell the technician */
     QR_MSG_CURSOR_MODE = 0x17, /* viewer -> host: draw the PC's cursor into the picture, or not */
     QR_MSG_CURSOR = 0x18,      /* host -> viewer: the PC's cursor shape, for the viewer's own cursor */
-    QR_MSG_FRAME = 0x40 /* first message of every video stream */
+    /* Files, either way (FILES). The data travels on BULK streams; these are on the control stream. */
+    QR_MSG_FILE_OFFER = 0x19,  /* sender -> receiver: a file is coming (its pieces may arrive first) */
+    QR_MSG_FILE_RESULT = 0x1A, /* receiver -> sender: saved, refused, failed or cancelled */
+    QR_MSG_FILE_CANCEL = 0x1B, /* either side: stop this transfer */
+    QR_MSG_FILE_REQUEST = 0x1C, /* viewer -> host: send the files copied on the PC; no body */
+    QR_MSG_FRAME = 0x40, /* first message of every video stream */
+    QR_MSG_BULK = 0x41   /* first message of a bulk stream (clipboard, file pieces), either way */
 } qr_msg_type;
 
 /* Permissions granted for the session. The HOST enforces them. */
@@ -208,6 +214,36 @@ typedef struct {
     uint64_t visible; /* 0 = the PC shows no cursor */
 } qr_cursor;
 
+enum { QR_BULK_CLIPBOARD = 1, QR_BULK_FILE = 2 };
+enum { QR_CLIP_TEXT = 1, QR_CLIP_PNG = 2 };
+/* A bulk stream: this header, then the payload up to the stream's end. Bulk streams go at a
+   lower priority than video, so a copy never holds up the picture. */
+typedef struct {
+    uint64_t kind;   /* QR_BULK_x */
+    uint64_t id;     /* clipboard: the sender's change number (newer wins); file: the transfer */
+    uint64_t format; /* clipboard: QR_CLIP_x (UTF-8 text, PNG image) */
+    uint64_t offset; /* file: where this piece goes in the file */
+} qr_bulk;
+
+typedef struct {
+    uint64_t id;    /* the sender's number for this transfer, unique in the session: the
+                       viewer's are odd and the host's even, so FILE_CANCEL names one */
+    uint64_t size;  /* bytes */
+    qr_bytes name;  /* UTF-8 relative path with '/' between folders ("logs/today.txt"); the
+                       receiver checks every part and never writes outside its folder */
+} qr_file_offer;
+
+enum { QR_FILE_SAVED = 0, QR_FILE_REFUSED = 1, QR_FILE_FAILED = 2, QR_FILE_CANCELLED = 3 };
+typedef struct {
+    uint64_t id;
+    uint64_t status;  /* QR_FILE_x */
+    qr_bytes message; /* where it was saved, or why not */
+} qr_file_result;
+
+typedef struct {
+    uint64_t id;
+} qr_file_cancel;
+
 typedef struct {
     uint64_t type;
     union {
@@ -226,6 +262,10 @@ typedef struct {
         qr_notice notice;
         qr_cursor_mode cursor_mode;
         qr_cursor cursor;
+        qr_file_offer file_offer;
+        qr_file_result file_result;
+        qr_file_cancel file_cancel;
+        qr_bulk bulk;
     } u;
 } qr_msg;
 

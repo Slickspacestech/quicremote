@@ -182,6 +182,76 @@ static void test_session(const qr::HostCert &cert) {
     server.Stop();
 }
 
+// Bulk streams go both ways: the viewer sends 3 MB to the host, the host answers with the same
+// bytes, the viewer checks them. Both sides drain their pending-bulk count once acknowledged.
+static const size_t kBulkBytes = 3u << 20;
+struct BulkHost : qr::SessionHandler {
+    Waiter w;
+    int got = 0, bad = 0;
+    void OnBulk(qr::Session &s, const qr_bulk &h, const uint8_t *p, size_t n) override {
+        std::vector<uint8_t> want(kBulkBytes);
+        fill(want, 5);
+        {
+            std::lock_guard lock(w.mu);
+            got++;
+            if (h.kind != QR_BULK_FILE || h.id != 42 || h.offset != 8388608 || n != want.size() || memcmp(p, want.data(), n) != 0) bad++;
+        }
+        qr_bulk back = h;
+        back.id = 43;
+        s.SendBulk(back, p, n);
+        w.notify();
+    }
+};
+struct BulkViewer : qr::SessionHandler {
+    Waiter w;
+    bool connected = false;
+    int got = 0, bad = 0;
+    qr::Session *session = nullptr;
+    void OnConnected(qr::Session &s) override {
+        std::lock_guard lock(w.mu);
+        connected = true;
+        session = &s;
+        w.notify();
+    }
+    void OnBulk(qr::Session &, const qr_bulk &h, const uint8_t *p, size_t n) override {
+        std::vector<uint8_t> want(kBulkBytes);
+        fill(want, 5);
+        std::lock_guard lock(w.mu);
+        got++;
+        if (h.id != 43 || n != want.size() || memcmp(p, want.data(), n) != 0) bad++;
+        w.notify();
+    }
+};
+
+static void test_bulk(const qr::HostCert &cert) {
+    std::string err;
+    BulkHost host;
+    qr::Server server;
+    qr::TransportSettings ts;
+    CHECK(server.Start(cert, 0, &host, ts, err));
+    BulkViewer viewer;
+    qr::Client client;
+    CHECK(client.Connect("127.0.0.1", server.Port(), 0, cert.sha256.data(), &viewer, ts, err));
+    CHECK(viewer.w.wait([&] { return viewer.connected; }));
+    std::vector<uint8_t> data(kBulkBytes);
+    fill(data, 5);
+    qr_bulk h{};
+    h.kind = QR_BULK_FILE;
+    h.id = 42;
+    h.offset = 8388608;
+    CHECK(viewer.session->SendBulk(h, data.data(), data.size()));
+    CHECK(viewer.w.wait([&] { return viewer.got == 1; }, 10000));
+    CHECK(host.got == 1 && host.bad == 0 && viewer.bad == 0);
+    bool drained = false;
+    for (int i = 0; i < 100 && !drained; i++) {
+        drained = viewer.session->PendingBulkBytes() == 0;
+        if (!drained) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK(drained);
+    client.Close();
+    server.Stop();
+}
+
 static void test_wrong_pin(const qr::HostCert &cert) {
     std::string err;
     HostSide host;
@@ -281,6 +351,7 @@ int main(int argc, char **argv) {
     if (!cert.pfx.empty()) {
         if (want("session")) test_session(cert);
         if (want("wrong_pin")) test_wrong_pin(cert);
+        if (want("bulk")) test_bulk(cert);
         if (want("hold")) test_session_hold(cert);
         if (want("stop_hold")) test_stop_waits_for_hold(cert);
     }

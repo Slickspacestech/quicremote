@@ -1,17 +1,30 @@
-// QuicRemoteViewer: the technicians' viewer. Phase 3: one monitor, mouse and keyboard.
+// QuicRemoteViewer: the technicians' viewer. Phase 3: one monitor at a time, mouse and keyboard,
+// clipboard and files.
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
 //   QuicRemoteViewer (--connect H:P | --relay H:P --token HEX) --pin HEX
 //                    [--display N] [--headless --seconds N] [--same-clock] [--stamp]
 //                    [--software-decode] [--bbr] [--name TEXT] [--csv FILE]
-//                    [--secret HEX] [--remote-cursor] [--input-test]
+//                    [--secret HEX] [--remote-cursor] [--input-test] [--no-clipboard]
+//                    [--send PATH]... [--get FOLDER] [--clip-picture]
 //
 // --secret: the host's control secret (qr_host --control prints it); without it the session
 // only watches. --remote-cursor: start with the PC's pointer drawn into the picture (the menu
 // turns it on and off). --input-test: once the picture arrives, move the pointer to the
 // corners, click the middle, type two lines (Unicode, then as key presses) and press Ctrl+S,
 // then end; with the host's --log-input, for checking input on a test PC without a person.
-// --test-interval MS: the typing speed it uses (default 20).
+// --test-interval MS: the typing speed it uses (default 20). --send PATH (repeatable) and
+// --get FOLDER add file transfers to the input test: send those files and folders to the PC,
+// then take the files copied on the PC into FOLDER. --clip-picture copies a test picture on this
+// PC during the test, so the PC receives a picture.
+//
+// Files: drop files or folders on the window, or Actions > Send files to the PC; they land in
+// the PC user's Downloads. Actions > Get the files copied on the PC brings back what was copied
+// in File Explorer there. Text and pictures copied on either side, once connected, can be pasted
+// on the other (Options > Share the clipboard).
+//
+// Shortcuts (Options > Viewer shortcuts turns them off, so the PC gets these keys too):
+// Ctrl+Shift+V types the clipboard, Ctrl+Shift+1..9 show the PC's first to ninth display.
 //
 // While the window is in front, every key goes to the PC, the Windows key and Alt+Tab too
 // (Options turns the Windows key off). Ctrl+Alt+Del can't be caught: Actions sends it.
@@ -25,7 +38,10 @@
 #include "qr_relay_bind.h"
 
 #include <d3d10.h>
+#include <shellapi.h>
 #include <shellscalingapi.h>
+#include <shlobj.h>
+#include <shobjidl.h>
 #include <timeapi.h>
 #include <windowsx.h>
 
@@ -57,8 +73,10 @@ struct Args {
     uint64_t display = 0;
     int seconds = 0;
     bool headless = false, sameClock = false, stamp = false, softwareDecode = false, bbr = false;
-    bool remoteCursor = false, inputTest = false;
+    bool remoteCursor = false, inputTest = false, noClipboard = false, clipPicture = false;
     int testIntervalMs = 20;
+    std::vector<std::string> send; // --send, for the input test
+    std::string get;               // --get
 };
 
 bool parse(int argc, char **argv, Args &a) {
@@ -77,8 +95,12 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--bbr") a.bbr = true;
         else if (k == "--remote-cursor") a.remoteCursor = true;
         else if (k == "--input-test") a.inputTest = true;
+        else if (k == "--no-clipboard") a.noClipboard = true;
+        else if (k == "--clip-picture") a.clipPicture = true;
         else if (!val(v)) return false;
         else if (k == "--secret") a.secret = v;
+        else if (k == "--send") a.send.push_back(v);
+        else if (k == "--get") a.get = v;
         else if (k == "--test-interval") a.testIntervalMs = atoi(v.c_str());
         else if (k == "--connect") a.connect = v;
         else if (k == "--relay") a.relay = v;
@@ -116,13 +138,22 @@ enum : UINT {
     kCmdSpeedSlow,
     kCmdRemoteCursor,
     kCmdWindowsKey,
+    kCmdShareClipboard,
+    kCmdShortcuts,
+    kCmdSendFiles,
+    kCmdGetFiles,
+    kCmdCancelFiles,
+    kCmdDisplayFirst = 200, // + index in the PC's display list, up to QR_MAX_DISPLAYS
 };
 
 struct Ui {
     HWND hwnd = nullptr;
-    HMENU menu = nullptr;
+    HMENU menu = nullptr, displayMenu = nullptr;
     HHOOK hook = nullptr;
     bool sendWindowsKey = true;
+    bool shareClipboard = true;
+    bool shortcuts = true;
+    std::set<uint32_t> swallowed; // virtual keys of shortcuts: their releases stay here too
     bool remoteCursor = false;
     uint64_t typeIntervalMs = 20;
     std::set<uint32_t> keysDown; // scan codes (0x1000 | vk for Pause) the PC has as held
@@ -209,6 +240,22 @@ LRESULT CALLBACK KeyboardHook(int code, WPARAM wp, LPARAM lp) {
                 if (!up) g_receiver->AbortTyping();
                 return 1;
             }
+            // Viewer shortcuts. Ctrl and Shift already went to the PC; the action lets them go
+            // there (typing) or they come back up when released. The key itself stays here.
+            if (up && g_ui.swallowed.erase(k->vkCode)) return 1;
+            if (!up && g_ui.shortcuts) {
+                auto held = [](uint32_t a, uint32_t b) { return g_ui.keysDown.count(a) || g_ui.keysDown.count(b); };
+                if (held(0x1D, 0x11D) && held(0x2A, 0x36) && !held(0x38, 0x138) && !held(0x15B, 0x15C)) {
+                    UINT cmd = 0;
+                    if (k->vkCode == 'V') cmd = kCmdTypeUnicode;
+                    else if (k->vkCode >= '1' && k->vkCode <= '9') cmd = kCmdDisplayFirst + (k->vkCode - '1');
+                    if (cmd) {
+                        g_ui.swallowed.insert(k->vkCode);
+                        PostMessageW(g_ui.hwnd, WM_COMMAND, cmd, 0); // never a dialog inside the hook
+                        return 1;
+                    }
+                }
+            }
             const bool windowsKey = k->vkCode == VK_LWIN || k->vkCode == VK_RWIN;
             if (!windowsKey || g_ui.sendWindowsKey) {
                 // The Ctrl Windows adds in front of AltGr (scan 0x21D): the PC's layout adds its own.
@@ -291,6 +338,74 @@ void TypeClipboard(uint64_t mode) {
     g_receiver->TypeText(mode, g_ui.typeIntervalMs, text);
 }
 
+std::vector<std::wstring> PickFiles(HWND owner) {
+    std::vector<std::wstring> out;
+    ComPtr<IFileOpenDialog> dlg;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) return out;
+    FILEOPENDIALOGOPTIONS opts = 0;
+    dlg->GetOptions(&opts);
+    dlg->SetOptions(opts | FOS_ALLOWMULTISELECT | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST);
+    dlg->SetTitle(L"Send files to the PC (they go to its Downloads folder)");
+    dlg->SetOkButtonLabel(L"Send");
+    ComPtr<IShellItemArray> items;
+    if (FAILED(dlg->Show(owner)) || FAILED(dlg->GetResults(&items))) return out;
+    DWORD n = 0;
+    items->GetCount(&n);
+    for (DWORD i = 0; i < n; i++) {
+        ComPtr<IShellItem> it;
+        PWSTR path = nullptr;
+        if (SUCCEEDED(items->GetItemAt(i, &it)) && SUCCEEDED(it->GetDisplayName(SIGDN_FILESYSPATH, &path))) out.push_back(path);
+        CoTaskMemFree(path);
+    }
+    return out;
+}
+
+std::wstring PickFolder(HWND owner) {
+    std::wstring out;
+    ComPtr<IFileOpenDialog> dlg;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) return out;
+    FILEOPENDIALOGOPTIONS opts = 0;
+    dlg->GetOptions(&opts);
+    dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+    dlg->SetTitle(L"Save the files copied on the PC in");
+    dlg->SetOkButtonLabel(L"Save here");
+    ComPtr<IShellItem> downloads;
+    if (SUCCEEDED(SHGetKnownFolderItem(FOLDERID_Downloads, KF_FLAG_DEFAULT, nullptr, IID_PPV_ARGS(&downloads)))) dlg->SetFolder(downloads.Get());
+    ComPtr<IShellItem> pick;
+    PWSTR path = nullptr;
+    if (SUCCEEDED(dlg->Show(owner)) && SUCCEEDED(dlg->GetResult(&pick)) && SUCCEEDED(pick->GetDisplayName(SIGDN_FILESYSPATH, &path))) out = path;
+    CoTaskMemFree(path);
+    return out;
+}
+
+// The Display menu: one item per display of the PC, the one shown checked.
+void UpdateDisplayMenu() {
+    if (!g_ui.displayMenu) return;
+    while (GetMenuItemCount(g_ui.displayMenu) > 0) DeleteMenu(g_ui.displayMenu, 0, MF_BYPOSITION);
+    const auto displays = g_receiver ? g_receiver->Displays() : std::vector<RemoteDisplay>{};
+    const uint64_t current = g_receiver ? g_receiver->CurrentDisplay() : 0;
+    if (displays.empty()) {
+        AppendMenuW(g_ui.displayMenu, MF_STRING | MF_GRAYED, 0, L"(connecting)");
+        return;
+    }
+    for (size_t i = 0; i < displays.size() && i < QR_MAX_DISPLAYS; i++) {
+        wchar_t label[96];
+        swprintf_s(label, L"Display %zu: %d x %d%s%s", i + 1, displays[i].width, displays[i].height, displays[i].primary ? L" (main)" : L"",
+                   i < 9 ? L"\tCtrl+Shift+" : L"");
+        std::wstring text = label;
+        if (i < 9) text += (wchar_t)(L'1' + i);
+        AppendMenuW(g_ui.displayMenu, MF_STRING | (displays[i].id == current ? MF_CHECKED : 0), kCmdDisplayFirst + i, text.c_str());
+    }
+}
+
+void ShowDisplay(size_t index) {
+    if (!g_receiver) return;
+    const auto displays = g_receiver->Displays();
+    if (index >= displays.size()) return;
+    ReleaseAll(); // buttons held on one display don't carry over to another
+    if (g_receiver->SwitchDisplay(displays[index].id)) UpdateDisplayMenu();
+}
+
 void UpdateMenu() {
     if (!g_ui.menu) return;
     const bool control = CanControl();
@@ -304,6 +419,13 @@ void UpdateMenu() {
     EnableMenuItem(g_ui.menu, kCmdWindowsKey, c);
     CheckMenuItem(g_ui.menu, kCmdRemoteCursor, (g_ui.remoteCursor || !control) ? MF_CHECKED : MF_UNCHECKED);
     CheckMenuItem(g_ui.menu, kCmdWindowsKey, g_ui.sendWindowsKey ? MF_CHECKED : MF_UNCHECKED);
+    const bool clip = g_receiver && g_receiver->CanShareClipboard(), files = g_receiver && g_receiver->CanTransferFiles();
+    EnableMenuItem(g_ui.menu, kCmdShareClipboard, clip ? MF_ENABLED : MF_GRAYED);
+    CheckMenuItem(g_ui.menu, kCmdShareClipboard, g_ui.shareClipboard ? MF_CHECKED : MF_UNCHECKED);
+    CheckMenuItem(g_ui.menu, kCmdShortcuts, g_ui.shortcuts ? MF_CHECKED : MF_UNCHECKED);
+    for (UINT id : {kCmdSendFiles, kCmdGetFiles, kCmdCancelFiles}) EnableMenuItem(g_ui.menu, id, files ? MF_ENABLED : MF_GRAYED);
+    if (g_ui.hwnd) DragAcceptFiles(g_ui.hwnd, files);
+    UpdateDisplayMenu();
     const UINT speed = g_ui.typeIntervalMs <= 5 ? kCmdSpeedFast : g_ui.typeIntervalMs >= 60 ? kCmdSpeedSlow : kCmdSpeedNormal;
     CheckMenuRadioItem(g_ui.menu, kCmdSpeedFast, kCmdSpeedSlow, speed, MF_BYCOMMAND);
     DrawMenuBar(g_ui.hwnd);
@@ -311,18 +433,26 @@ void UpdateMenu() {
 
 HMENU BuildMenu() {
     HMENU bar = CreateMenu(), actions = CreatePopupMenu(), speed = CreatePopupMenu(), options = CreatePopupMenu();
+    g_ui.displayMenu = CreatePopupMenu();
     AppendMenuW(actions, MF_STRING, kCmdSas, L"Send Ctrl+Alt+Del");
     AppendMenuW(actions, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(actions, MF_STRING, kCmdTypeUnicode, L"Type the clipboard");
+    AppendMenuW(actions, MF_STRING, kCmdTypeUnicode, L"Type the clipboard\tCtrl+Shift+V");
     AppendMenuW(actions, MF_STRING, kCmdTypeKeys, L"Type the clipboard as key presses (VM, iDRAC and iLO consoles)");
     AppendMenuW(actions, MF_STRING, kCmdStopTyping, L"Stop typing\tEsc");
     AppendMenuW(speed, MF_STRING, kCmdSpeedFast, L"Fast");
     AppendMenuW(speed, MF_STRING, kCmdSpeedNormal, L"Normal");
     AppendMenuW(speed, MF_STRING, kCmdSpeedSlow, L"Slow (for consoles that drop keys)");
     AppendMenuW(actions, MF_POPUP, (UINT_PTR)speed, L"Typing speed");
+    AppendMenuW(actions, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(actions, MF_STRING, kCmdSendFiles, L"Send files to the PC...");
+    AppendMenuW(actions, MF_STRING, kCmdGetFiles, L"Get the files copied on the PC...");
+    AppendMenuW(actions, MF_STRING, kCmdCancelFiles, L"Stop sending files");
     AppendMenuW(options, MF_STRING, kCmdRemoteCursor, L"Show the PC's mouse pointer");
     AppendMenuW(options, MF_STRING, kCmdWindowsKey, L"Send the Windows key to the PC");
+    AppendMenuW(options, MF_STRING, kCmdShareClipboard, L"Share the clipboard");
+    AppendMenuW(options, MF_STRING, kCmdShortcuts, L"Viewer shortcuts (Ctrl+Shift+V, Ctrl+Shift+1-9)");
     AppendMenuW(bar, MF_POPUP, (UINT_PTR)actions, L"Actions");
+    AppendMenuW(bar, MF_POPUP, (UINT_PTR)g_ui.displayMenu, L"Display");
     AppendMenuW(bar, MF_POPUP, (UINT_PTR)options, L"Options");
     return bar;
 }
@@ -349,7 +479,29 @@ void OnCommand(UINT id) {
         if (g_receiver) g_receiver->SetShowRemoteCursor(g_ui.remoteCursor);
         break;
     case kCmdWindowsKey: g_ui.sendWindowsKey = !g_ui.sendWindowsKey; break;
-    default: return;
+    case kCmdShareClipboard:
+        g_ui.shareClipboard = !g_ui.shareClipboard;
+        if (g_receiver) g_receiver->SetShareClipboard(g_ui.shareClipboard);
+        break;
+    case kCmdShortcuts: g_ui.shortcuts = !g_ui.shortcuts; break;
+    case kCmdSendFiles:
+        if (g_receiver && g_receiver->CanTransferFiles()) {
+            auto files = PickFiles(g_ui.hwnd);
+            if (!files.empty()) g_receiver->SendFiles(std::move(files));
+        }
+        break;
+    case kCmdGetFiles:
+        if (g_receiver && g_receiver->CanTransferFiles()) {
+            std::wstring folder = PickFolder(g_ui.hwnd);
+            if (!folder.empty()) g_receiver->GetCopiedFiles(folder);
+        }
+        break;
+    case kCmdCancelFiles:
+        if (g_receiver) g_receiver->CancelFiles();
+        break;
+    default:
+        if (id >= kCmdDisplayFirst && id < kCmdDisplayFirst + QR_MAX_DISPLAYS) ShowDisplay(id - kCmdDisplayFirst);
+        else return;
     }
     UpdateMenu();
 }
@@ -425,6 +577,27 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case kMsgPermissions:
         UpdateMenu();
         return 0;
+    case WM_DROPFILES: {
+        HDROP drop = (HDROP)wp;
+        std::vector<std::wstring> paths;
+        UINT n = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+        for (UINT i = 0; i < n; i++) {
+            UINT len = DragQueryFileW(drop, i, nullptr, 0);
+            std::wstring p(len, L'\0');
+            DragQueryFileW(drop, i, p.data(), len + 1);
+            paths.push_back(p);
+        }
+        DragFinish(drop);
+        if (g_receiver && !paths.empty()) g_receiver->SendFiles(std::move(paths));
+        return 0;
+    }
+    case WM_KEYDOWN:
+        // Watching only: the hook isn't taking keys, so the display shortcuts arrive here.
+        if (g_ui.shortcuts && !CanControl() && wp >= '1' && wp <= '9' && (GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_SHIFT) & 0x8000)) {
+            ShowDisplay((size_t)(wp - '1'));
+            return 0;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
     case WM_COMMAND:
         if (HIWORD(wp) == 0) OnCommand(LOWORD(wp));
         return 0;
@@ -436,10 +609,34 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
 }
 
+// --clip-picture: a 320x200 test picture (colour bands and a diagonal) on this PC's clipboard.
+void PutTestPicture(HWND owner) {
+    const int w = 320, h = 200;
+    HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPINFOHEADER) + (size_t)w * h * 4);
+    if (!g) return;
+    auto *bi = (BITMAPINFOHEADER *)GlobalLock(g);
+    *bi = BITMAPINFOHEADER{sizeof(BITMAPINFOHEADER), w, h, 1, 32, BI_RGB};
+    auto *px = (uint32_t *)(bi + 1);
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) px[(size_t)(h - 1 - y) * w + x] = (x == y) ? 0xFFFFFF : (0xFF0000u >> ((x / 40) % 3 * 8));
+    GlobalUnlock(g);
+    if (OpenClipboard(owner)) {
+        EmptyClipboard();
+        if (!SetClipboardData(CF_DIB, g)) GlobalFree(g);
+        CloseClipboard();
+    } else {
+        GlobalFree(g);
+    }
+}
+
 // --input-test: a fixed sequence, one step at a time from the main loop.
 struct InputTest {
     int step = 0;
     uint64_t intervalMs = 20;
+    std::vector<std::wstring> send;
+    std::wstring get;
+    bool clipPicture = false;
+    size_t notesBefore = 0;
     uint64_t atUs = 0, startUs = 0;
     bool finished = false, failed = false;
 
@@ -464,7 +661,7 @@ struct InputTest {
         const uint64_t now = NowUs();
         if (finished) return;
         if (!startUs) startUs = now;
-        if (now - startUs > 90000000) {
+        if (now - startUs > 240000000) {
             std::printf("input test: gave up at step %d\n", step);
             finished = failed = true;
             return;
@@ -514,6 +711,66 @@ struct InputTest {
             std::printf("input test: pressed Ctrl+S\n");
             next(1500);
             break;
+        // Files from the PC first: the clipboard steps after it replace the PC's copied files.
+        case 9:
+            notesBefore = g_receiver->Notes().size();
+            if (get.empty() || !g_receiver->CanTransferFiles()) {
+                step = 11;
+                break;
+            }
+            g_receiver->GetCopiedFiles(get);
+            std::printf("input test: asked for the PC's copied files\n");
+            next(200);
+            break;
+        case 11:
+            notesBefore = g_receiver->Notes().size();
+            if (send.empty() || !g_receiver->CanTransferFiles()) {
+                step = 13;
+                break;
+            }
+            g_receiver->SendFiles(send);
+            std::printf("input test: sending %zu path(s)\n", send.size());
+            next(200);
+            break;
+        case 10:
+        case 12:
+        case 16: {
+            // Wait for the batch's summary (the PC's, "the PC: ...", or ours, "Sent ..."), then
+            // for the PC's clipboard.
+            const auto notes = g_receiver->Notes();
+            bool done = false;
+            for (size_t i = notesBefore; i < notes.size(); i++) {
+                const std::string &n = notes[i];
+                if (step == 10)
+                    done |= n.rfind("the PC: Sent ", 0) == 0 || n.rfind("the PC: No files", 0) == 0 || n.rfind("the PC: 0 of", 0) == 0 ||
+                            n.find(" files sent; ") != std::string::npos;
+                else if (step == 12) done |= n.rfind("Sent ", 0) == 0 || n.find(" files sent; ") != std::string::npos;
+                else done |= n.rfind("text copied on the PC", 0) == 0;
+            }
+            if (done || (step == 16 && now - atUs > 5000000)) next(500);
+            break;
+        }
+        case 13:
+            if (clipPicture) {
+                PutTestPicture(g_ui.hwnd); // the PC should get it as a picture
+                std::printf("input test: copied a test picture here\n");
+            }
+            next(clipPicture ? 2000 : 0);
+            break;
+        case 14:
+            notesBefore = g_receiver->Notes().size();
+            key(0x1D, true); // Ctrl+A, Ctrl+C: the PC's clipboard should come here
+            key(0x1E, true);
+            key(0x1E, false);
+            key(0x2E, true);
+            key(0x2E, false);
+            key(0x1D, false);
+            std::printf("input test: pressed Ctrl+A, Ctrl+C\n");
+            next(200);
+            break;
+        case 15:
+            step = 16;
+            break;
         default:
             std::printf("input test: finished\n");
             finished = true;
@@ -536,11 +793,13 @@ int main(int argc, char **argv) {
     if (!parse(argc, argv, a)) {
         std::fprintf(stderr, "usage: QuicRemoteViewer (--connect H:P | --relay H:P --token HEX) --pin HEX [--display N]\n"
                              "       [--headless --seconds N] [--same-clock] [--stamp] [--software-decode] [--bbr] [--name TEXT]\n"
-                             "       [--csv FILE] [--secret HEX] [--remote-cursor] [--input-test [--test-interval MS]]\n");
+                             "       [--csv FILE] [--secret HEX] [--remote-cursor] [--no-clipboard]\n"
+                             "       [--input-test [--test-interval MS] [--send PATH]... [--get FOLDER] [--clip-picture]]\n");
         return 2;
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     KeepFineTimers();
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED); // the file dialogs
     std::vector<uint8_t> pin, secret;
     if (!ParseHex(a.pin, pin) || pin.size() != 32) {
         std::fprintf(stderr, "--pin must be the host's 64-hex-digit fingerprint\n");
@@ -590,6 +849,7 @@ int main(int argc, char **argv) {
                                g_ui.menu, wc.hInstance, nullptr);
         g_ui.hwnd = hwnd;
         g_ui.remoteCursor = a.remoteCursor;
+        g_ui.shareClipboard = !a.noClipboard;
         if (!hwnd || !windowRenderer.Init(dev.Get(), err) || !windowRenderer.AttachWindow(hwnd, err)) {
             std::fprintf(stderr, "window: %s\n", err.c_str());
             return 1;
@@ -608,6 +868,7 @@ int main(int argc, char **argv) {
     vo.grant = secret;
     vo.showRemoteCursor = a.remoteCursor;
     vo.notify = hwnd;
+    vo.shareClipboard = !a.noClipboard;
     Receiver rx(vo, dev.Get(), a.headless ? nullptr : &windowRenderer);
     g_receiver = &rx;
     if (hwnd) {
@@ -644,6 +905,9 @@ int main(int argc, char **argv) {
     bool everConnected = false;
     InputTest test;
     test.intervalMs = (uint64_t)std::clamp(a.testIntervalMs, 0, 1000);
+    for (const auto &p : a.send) test.send.push_back(widen(p));
+    test.get = widen(a.get);
+    test.clipPicture = a.clipPicture;
     for (;;) {
         if (hwnd) {
             MSG msg;

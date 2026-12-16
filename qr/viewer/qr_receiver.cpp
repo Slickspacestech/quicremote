@@ -20,7 +20,7 @@ double ms(int64_t us) { return (double)us / 1000.0; }
 } // namespace
 
 Receiver::Receiver(const ViewerOptions &o, ID3D11Device *dev, Renderer *renderer)
-    : o_(o), dev_(dev), renderer_(renderer), showRemoteCursor_(o.showRemoteCursor) {
+    : o_(o), dev_(dev), renderer_(renderer), showRemoteCursor_(o.showRemoteCursor), shareClipboard_(o.shareClipboard) {
     dev_->GetImmediateContext(&ctx_);
 }
 
@@ -64,6 +64,18 @@ bool Receiver::Start(std::string &err) {
 }
 
 void Receiver::Stop() {
+    {
+        // Their threads use the session: done before it closes. Destroyed outside the lock.
+        std::unique_ptr<ClipboardSync> clip;
+        std::unique_ptr<FileSender> out;
+        std::unique_ptr<FileReceiver> in;
+        {
+            std::lock_guard lock(xmu_);
+            clip.swap(clip_);
+            out.swap(filesOut_);
+            in.swap(filesIn_);
+        }
+    }
     stop_ = true;
     qcv_.notify_all();
     if (thread_.joinable()) thread_.join();
@@ -106,6 +118,40 @@ void Receiver::SetShowRemoteCursor(bool show) {
     Send(m);
 }
 
+std::vector<RemoteDisplay> Receiver::Displays() {
+    std::lock_guard lock(smu_);
+    return displays_;
+}
+
+bool Receiver::SwitchDisplay(uint64_t id) {
+    {
+        std::lock_guard lock(smu_);
+        if (id == subscribed_) return false;
+        const RemoteDisplay *d = nullptr;
+        for (const auto &x : displays_)
+            if (x.id == id) d = &x;
+        if (!d) return false;
+        subscribed_ = id;
+        displayW_ = d->width;
+        displayH_ = d->height;
+        width_ = height_ = 0; // no pointer mapping until the new display's first picture
+    }
+    {
+        // What is queued is the old display's: start again at the new one's first keyframe.
+        std::lock_guard lock(qmu_);
+        queue_.clear();
+        expected_ = -1;
+        gapSinceUs_ = 0;
+        lastKeyReqUs_ = NowUs(); // the new stream starts with a keyframe anyway
+    }
+    qr_msg m{};
+    m.type = QR_MSG_SUBSCRIBE;
+    m.u.subscribe.display_id = id;
+    m.u.subscribe.codecs = 1u << QR_CODEC_H264;
+    Send(m);
+    return true;
+}
+
 std::string Receiver::CursorShape() {
     std::lock_guard lock(smu_);
     return cursorShape_;
@@ -131,8 +177,72 @@ void Receiver::AbortTyping() {
 
 std::string Receiver::Status() {
     if (typing_) return "typing (Esc stops)";
+    {
+        std::lock_guard lock(xmu_);
+        std::string f = filesOut_ ? filesOut_->Status() : std::string();
+        if (f.empty() && filesIn_) f = filesIn_->Status();
+        if (!f.empty()) return f;
+    }
     std::lock_guard lock(smu_);
     return NowUs() < statusUntilUs_ ? status_ : std::string();
+}
+
+void Receiver::note(const std::string &s, uint64_t forUs) {
+    std::printf("%s\n", s.c_str());
+    std::fflush(stdout);
+    std::lock_guard lock(smu_);
+    status_ = s;
+    statusUntilUs_ = NowUs() + forUs;
+    if (notes_.size() >= 200) notes_.erase(notes_.begin());
+    notes_.push_back(s);
+}
+
+std::vector<std::string> Receiver::Notes() {
+    std::lock_guard lock(smu_);
+    return notes_;
+}
+
+void Receiver::SetShareClipboard(bool on) {
+    shareClipboard_ = on;
+    std::lock_guard lock(xmu_);
+    if (!clip_) return;
+    clip_->SetEnabled(on);
+    if (on) clip_->SendCurrent();
+}
+
+bool Receiver::SendFiles(std::vector<std::wstring> paths) {
+    std::lock_guard lock(xmu_);
+    if (!filesOut_ || paths.empty()) return false;
+    filesOut_->Add(std::move(paths));
+    return true;
+}
+
+bool Receiver::GetCopiedFiles(const std::wstring &folder) {
+    {
+        std::lock_guard lock(xmu_);
+        if (!filesIn_) return false;
+        // Files from the PC are taken only for a while after asking, and only into this folder.
+        filesIn_->Open(folder, NowUs() + 60000000ull);
+    }
+    qr_msg m{};
+    m.type = QR_MSG_FILE_REQUEST;
+    Send(m);
+    note("asked the PC for its copied files", 10000000);
+    return true;
+}
+
+void Receiver::CancelFiles() {
+    std::lock_guard lock(xmu_);
+    if (filesOut_) filesOut_->CancelAll();
+}
+
+void Receiver::OnBulk(Session &, const qr_bulk &h, const uint8_t *payload, size_t len) {
+    std::lock_guard lock(xmu_);
+    if (h.kind == QR_BULK_CLIPBOARD) {
+        if (clip_) clip_->Apply(h.id, h.format, payload, len);
+    } else if (h.kind == QR_BULK_FILE) {
+        if (filesIn_) filesIn_->OnPiece(h.id, h.offset, payload, len);
+    }
 }
 
 void Receiver::OnControl(Session &s, const qr_msg &m) {
@@ -149,13 +259,37 @@ void Receiver::OnControl(Session &s, const qr_msg &m) {
         {
             std::lock_guard lock(smu_);
             subscribed_ = pick;
-            for (uint32_t i = 0; i < w.display_count; i++)
-                if (w.displays[i].id == pick) {
-                    displayW_ = (int)w.displays[i].width;
-                    displayH_ = (int)w.displays[i].height;
+            displays_.clear();
+            for (uint32_t i = 0; i < w.display_count; i++) {
+                const auto &d = w.displays[i];
+                displays_.push_back({d.id, (int)d.x, (int)d.y, (int)d.width, (int)d.height, d.primary != 0});
+                if (d.id == pick) {
+                    displayW_ = (int)d.width;
+                    displayH_ = (int)d.height;
                 }
+            }
         }
         perms_ = w.permissions;
+        {
+            std::lock_guard lock(xmu_);
+            Session *sp = &s;
+            auto say = [this](const std::string &t) { note(t, 8000000); };
+            if ((w.permissions & QR_PERM_CLIPBOARD) && !clip_) {
+                clip_ = std::make_unique<ClipboardSync>(
+                    [sp](uint64_t id, uint64_t format, const std::vector<uint8_t> &data) {
+                        qr_bulk b{QR_BULK_CLIPBOARD, id, format, 0};
+                        sp->SendBulk(b, data.data(), data.size());
+                    },
+                    say, "the PC", false);
+                // Only what is copied from now on: connecting must not replace what the person at
+                // the PC has copied (files they are about to hand over, say).
+                clip_->SetEnabled(shareClipboard_);
+            }
+            if ((w.permissions & QR_PERM_FILES) && !filesOut_) {
+                filesOut_ = std::make_unique<FileSender>(s, true, say, false);
+                filesIn_ = std::make_unique<FileReceiver>(s, say, false); // closed until asked
+            }
+        }
         r.type = QR_MSG_SUBSCRIBE;
         r.u.subscribe.display_id = pick;
         r.u.subscribe.codecs = 1u << QR_CODEC_H264;
@@ -189,11 +323,7 @@ void Receiver::OnControl(Session &s, const qr_msg &m) {
     }
     case QR_MSG_NOTICE: {
         std::string text((const char *)m.u.notice.message.p, m.u.notice.message.n);
-        std::printf("host: %s\n", text.c_str());
-        std::fflush(stdout);
-        std::lock_guard lock(smu_);
-        status_ = text;
-        statusUntilUs_ = NowUs() + 12000000;
+        note("the PC: " + text, 12000000);
         break;
     }
     case QR_MSG_PONG: {
@@ -217,12 +347,39 @@ void Receiver::OnControl(Session &s, const qr_msg &m) {
     case QR_MSG_BYE:
         finished_ = true;
         break;
+    case QR_MSG_FILE_OFFER: {
+        std::lock_guard lock(xmu_);
+        if (filesIn_) {
+            filesIn_->OnOffer(m.u.file_offer);
+        } else {
+            r.type = QR_MSG_FILE_RESULT;
+            r.u.file_result.id = m.u.file_offer.id;
+            r.u.file_result.status = QR_FILE_REFUSED;
+            s.SendControl(r);
+        }
+        break;
+    }
+    case QR_MSG_FILE_RESULT: {
+        std::lock_guard lock(xmu_);
+        if (filesOut_) filesOut_->OnResult(m.u.file_result);
+        break;
+    }
+    case QR_MSG_FILE_CANCEL: {
+        std::lock_guard lock(xmu_);
+        if (OwnTransferId(m.u.file_cancel.id, true)) {
+            if (filesOut_) filesOut_->OnCancel(m.u.file_cancel.id);
+        } else if (filesIn_) {
+            filesIn_->OnCancel(m.u.file_cancel.id);
+        }
+        break;
+    }
     default:
         break;
     }
 }
 
 void Receiver::OnFrame(Session &, const qr_frame_header &h, const uint8_t *payload, size_t len) {
+    if (h.display_id != subscribed_) return; // the display before a switch, still arriving
     Pending p;
     p.h = h;
     p.data.assign(payload, payload + len);
@@ -325,6 +482,7 @@ void Receiver::decodeLoop() {
 }
 
 void Receiver::handle(Pending &f) {
+    if (f.h.display_id != subscribed_) return; // taken off the queue just before a switch
     // Remember the frame's header: a decoder may hand a picture back later than the frame that
     // carried it, and each picture is measured against its own capture time (its ts is its seq).
     Meta &mine = meta_[f.h.seq & 63u];

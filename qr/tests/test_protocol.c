@@ -276,6 +276,47 @@ static void test_input_messages(void) {
     CHECK(qr_msg_encode(&w, &m) == QR_E_TOO_BIG);
 }
 
+static void test_file_messages(void) {
+    uint8_t buf[256];
+    qr_msg m, d;
+    uint64_t types[] = {QR_MSG_FILE_OFFER, QR_MSG_FILE_RESULT, QR_MSG_FILE_CANCEL, QR_MSG_FILE_REQUEST, QR_MSG_BULK};
+    for (size_t i = 0; i < sizeof types / sizeof types[0]; i++) {
+        memset(&m, 0, sizeof m);
+        m.type = types[i];
+        switch (m.type) {
+        case QR_MSG_FILE_OFFER:
+            m.u.file_offer.id = 7;
+            m.u.file_offer.size = 5000000000ull;
+            m.u.file_offer.name = S("logs/caf\xc3\xa9.txt");
+            break;
+        case QR_MSG_FILE_RESULT:
+            m.u.file_result.id = 7;
+            m.u.file_result.status = QR_FILE_SAVED;
+            m.u.file_result.message = S("C:\\Users\\a\\Downloads\\x.txt");
+            break;
+        case QR_MSG_FILE_CANCEL: m.u.file_cancel.id = 9; break;
+        case QR_MSG_BULK:
+            m.u.bulk.kind = QR_BULK_FILE;
+            m.u.bulk.id = 7;
+            m.u.bulk.offset = 4194304ull * 900;
+            break;
+        }
+        size_t n = encode(&m, buf, sizeof buf);
+        check_prefixes(buf, n);
+        CHECK(qr_msg_decode(buf, n, &d) == QR_OK && d.type == m.type);
+        if (m.type == QR_MSG_FILE_OFFER)
+            CHECK(d.u.file_offer.id == 7 && d.u.file_offer.size == 5000000000ull && bytes_eq(d.u.file_offer.name, "logs/caf\xc3\xa9.txt"));
+        if (m.type == QR_MSG_FILE_RESULT) CHECK(d.u.file_result.status == QR_FILE_SAVED && d.u.file_result.message.n > 0);
+        if (m.type == QR_MSG_FILE_CANCEL) CHECK(d.u.file_cancel.id == 9);
+        if (m.type == QR_MSG_BULK) CHECK(memcmp(&d.u.bulk, &m.u.bulk, sizeof m.u.bulk) == 0);
+    }
+    /* An offer with no name is malformed; a bulk kind from a later version is skippable. */
+    const uint8_t no_name[] = {QR_MSG_FILE_OFFER, 0x03, 0x01, 0x05, 0x00};
+    CHECK(qr_msg_decode(no_name, sizeof no_name, &d) == QR_E_INVALID);
+    const uint8_t new_kind[] = {0x40, QR_MSG_BULK, 0x04, 0x09, 0x01, 0x00, 0x00}; /* type 0x41 takes two bytes */
+    CHECK(qr_msg_decode(new_kind, sizeof new_kind, &d) == QR_E_UNKNOWN);
+}
+
 static void test_stream_of_messages(void) {
     /* Several messages back to back, consumed with peek + decode. */
     uint8_t buf[512];
@@ -449,6 +490,7 @@ int main(void) {
     test_welcome_roundtrip();
     test_small_messages();
     test_input_messages();
+    test_file_messages();
     test_stream_of_messages();
     test_forward_compat_and_errors();
     test_relay_framing();
