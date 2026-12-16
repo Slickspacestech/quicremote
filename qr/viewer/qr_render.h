@@ -13,6 +13,10 @@
 namespace qr {
 using Microsoft::WRL::ComPtr;
 
+// Where a srcW x srcH picture is drawn inside an outW x outH target: as large as fits with its
+// aspect ratio kept, centred. The viewer maps the pointer back through the same rectangle.
+RECT FitRect(int outW, int outH, int srcW, int srcH);
+
 class Renderer {
 public:
     bool Init(ID3D11Device *dev, std::string &err);

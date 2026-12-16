@@ -1,9 +1,21 @@
-// QuicRemoteViewer: the technicians' viewer. Phase 2: one monitor, view only.
+// QuicRemoteViewer: the technicians' viewer. Phase 3: one monitor, mouse and keyboard.
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
 //   QuicRemoteViewer (--connect H:P | --relay H:P --token HEX) --pin HEX
 //                    [--display N] [--headless --seconds N] [--same-clock] [--stamp]
 //                    [--software-decode] [--bbr] [--name TEXT] [--csv FILE]
+//                    [--secret HEX] [--remote-cursor] [--input-test]
+//
+// --secret: the host's control secret (qr_host --control prints it); without it the session
+// only watches. --remote-cursor: start with the PC's pointer drawn into the picture (the menu
+// turns it on and off). --input-test: once the picture arrives, move the pointer to the
+// corners, click the middle, type two lines (Unicode, then as key presses) and press Ctrl+S,
+// then end; with the host's --log-input, for checking input on a test PC without a person.
+// --test-interval MS: the typing speed it uses (default 20).
+//
+// While the window is in front, every key goes to the PC, the Windows key and Alt+Tab too
+// (Options turns the Windows key off). Ctrl+Alt+Del can't be caught: Actions sends it.
+// Esc stops a keystroke paste.
 //
 // --pin is the host's certificate fingerprint. --headless decodes and draws offscreen with no
 // window and prints a report when it ends (the benchmark mode). --same-clock: the host runs
@@ -15,10 +27,13 @@
 #include <d3d10.h>
 #include <shellscalingapi.h>
 #include <timeapi.h>
+#include <windowsx.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <set>
 #include <string>
 #include <thread>
 
@@ -38,10 +53,12 @@ void KeepFineTimers() {
     timeBeginPeriod(1);
 }
 struct Args {
-    std::string connect, relay, token, pin, name = "QuicRemote viewer", csv;
+    std::string connect, relay, token, pin, name = "QuicRemote viewer", csv, secret;
     uint64_t display = 0;
     int seconds = 0;
     bool headless = false, sameClock = false, stamp = false, softwareDecode = false, bbr = false;
+    bool remoteCursor = false, inputTest = false;
+    int testIntervalMs = 20;
 };
 
 bool parse(int argc, char **argv, Args &a) {
@@ -58,7 +75,11 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--stamp") a.stamp = true;
         else if (k == "--software-decode") a.softwareDecode = true;
         else if (k == "--bbr") a.bbr = true;
+        else if (k == "--remote-cursor") a.remoteCursor = true;
+        else if (k == "--input-test") a.inputTest = true;
         else if (!val(v)) return false;
+        else if (k == "--secret") a.secret = v;
+        else if (k == "--test-interval") a.testIntervalMs = atoi(v.c_str());
         else if (k == "--connect") a.connect = v;
         else if (k == "--relay") a.relay = v;
         else if (k == "--token") a.token = v;
@@ -81,8 +102,257 @@ bool split(const std::string &hp, std::string &host, uint16_t &port) {
     return port != 0;
 }
 
-const UINT WM_APP_TITLE = WM_APP + 1;
 Receiver *g_receiver = nullptr;
+
+// ------------------------------------------------------------------ input
+
+enum : UINT {
+    kCmdSas = 100,
+    kCmdTypeUnicode,
+    kCmdTypeKeys,
+    kCmdStopTyping,
+    kCmdSpeedFast,
+    kCmdSpeedNormal,
+    kCmdSpeedSlow,
+    kCmdRemoteCursor,
+    kCmdWindowsKey,
+};
+
+struct Ui {
+    HWND hwnd = nullptr;
+    HMENU menu = nullptr;
+    HHOOK hook = nullptr;
+    bool sendWindowsKey = true;
+    bool remoteCursor = false;
+    uint64_t typeIntervalMs = 20;
+    std::set<uint32_t> keysDown; // scan codes (0x1000 | vk for Pause) the PC has as held
+    uint32_t buttons = 0;        // QR_BUTTON_x bits the PC has as held
+    qr_mouse lastMove{};
+} g_ui;
+
+bool CanControl() { return g_receiver && (g_receiver->Permissions() & QR_PERM_CONTROL); }
+
+// A point in the window's client area -> the PC's display, through the rectangle the picture is
+// drawn in. Outside the picture: false, unless clamp (a drag that left the picture).
+bool ToDisplay(int cx, int cy, bool clamp, qr_mouse &m) {
+    int pw, ph, dw, dh;
+    uint64_t id;
+    if (!g_receiver || !g_receiver->Geometry(pw, ph, id, dw, dh)) return false;
+    RECT cr;
+    GetClientRect(g_ui.hwnd, &cr);
+    const RECT d = FitRect(cr.right, cr.bottom, pw, ph);
+    const int w = d.right - d.left, h = d.bottom - d.top;
+    if (w <= 0 || h <= 0) return false;
+    if (!clamp && (cx < d.left || cy < d.top || cx >= d.right || cy >= d.bottom)) return false;
+    const double fx = std::clamp((cx - d.left + 0.5) / w, 0.0, 1.0), fy = std::clamp((cy - d.top + 0.5) / h, 0.0, 1.0);
+    m.display_id = id;
+    m.x = (uint64_t)std::clamp((int)(fx * dw), 0, dw - 1);
+    m.y = (uint64_t)std::clamp((int)(fy * dh), 0, dh - 1);
+    return true;
+}
+
+void SendMouse(uint64_t action, int cx, int cy, uint64_t button = 0, int64_t delta = 0) {
+    if (!CanControl()) return;
+    qr_mouse m{};
+    if (!ToDisplay(cx, cy, g_ui.buttons != 0 || action == QR_MOUSE_UP, m)) return;
+    m.action = action;
+    m.button = button;
+    m.delta = delta;
+    if (action == QR_MOUSE_MOVE) {
+        if (m.display_id == g_ui.lastMove.display_id && m.x == g_ui.lastMove.x && m.y == g_ui.lastMove.y) return;
+        g_ui.lastMove = m;
+    }
+    qr_msg msg{};
+    msg.type = QR_MSG_MOUSE;
+    msg.u.mouse = m;
+    g_receiver->Send(msg);
+}
+
+void SendKey(uint32_t scan, uint32_t vk, bool down) {
+    const uint32_t id = scan ? scan : 0x1000 | vk;
+    if (down) g_ui.keysDown.insert(id);
+    else if (!g_ui.keysDown.erase(id)) return;
+    qr_msg m{};
+    m.type = QR_MSG_KEY;
+    m.u.key.scan = scan;
+    m.u.key.vk = vk & 0xFF;
+    m.u.key.down = down ? 1 : 0;
+    g_receiver->Send(m);
+}
+
+// Everything the PC has as held goes back up: the window lost the keyboard (another window,
+// the sign-in screen after Ctrl+Alt+Del, Win+L), so the releases would never reach us.
+void ReleaseAll() {
+    if (!g_receiver) return;
+    auto keys = g_ui.keysDown;
+    for (uint32_t id : keys) SendKey(id & 0x1000 ? 0 : id, id & 0x1000 ? id & 0xFF : 0, false);
+    g_ui.keysDown.clear();
+    for (uint64_t b = 0; b < QR_BUTTON_COUNT; b++) {
+        if (!(g_ui.buttons & (1u << b))) continue;
+        qr_msg m{};
+        m.type = QR_MSG_MOUSE;
+        m.u.mouse = g_ui.lastMove;
+        m.u.mouse.action = QR_MOUSE_UP;
+        m.u.mouse.button = b;
+        g_receiver->Send(m);
+    }
+    g_ui.buttons = 0;
+}
+
+LRESULT CALLBACK KeyboardHook(int code, WPARAM wp, LPARAM lp) {
+    if (code == HC_ACTION && g_ui.hwnd && GetForegroundWindow() == g_ui.hwnd && CanControl()) {
+        const auto *k = reinterpret_cast<const KBDLLHOOKSTRUCT *>(lp);
+        const bool up = (k->flags & LLKHF_UP) != 0;
+        // Injected keys stay here: with the host on this PC, the host's own would loop back.
+        if (!(k->flags & LLKHF_INJECTED)) {
+            if (k->vkCode == VK_ESCAPE && g_receiver->Typing()) {
+                if (!up) g_receiver->AbortTyping();
+                return 1;
+            }
+            const bool windowsKey = k->vkCode == VK_LWIN || k->vkCode == VK_RWIN;
+            if (!windowsKey || g_ui.sendWindowsKey) {
+                // The Ctrl Windows adds in front of AltGr (scan 0x21D): the PC's layout adds its own.
+                if (k->scanCode & 0x200) return 1;
+                uint32_t scan = (k->scanCode & 0xFF) | ((k->flags & LLKHF_EXTENDED) ? 0x100u : 0u);
+                if (k->vkCode == VK_PAUSE) scan = 0; // E1 1D 45: only its virtual key can be sent
+                else if (k->vkCode == VK_RSHIFT) scan = 0x36;
+                else if (k->vkCode == VK_NUMLOCK) scan = 0x145;
+                if (scan || k->vkCode == VK_PAUSE) SendKey(scan, k->vkCode, !up);
+                return 1;
+            }
+        }
+    }
+    return CallNextHookEx(nullptr, code, wp, lp);
+}
+
+LPCWSTR CursorFor(const std::string &css) {
+    static const struct {
+        const char *css;
+        LPCWSTR idc;
+    } map[] = {{"text", IDC_IBEAM},         {"pointer", IDC_HAND},       {"ew-resize", IDC_SIZEWE},  {"ns-resize", IDC_SIZENS},
+               {"nwse-resize", IDC_SIZENWSE}, {"nesw-resize", IDC_SIZENESW}, {"move", IDC_SIZEALL},      {"wait", IDC_WAIT},
+               {"progress", IDC_APPSTARTING}, {"crosshair", IDC_CROSS},     {"not-allowed", IDC_NO}};
+    for (const auto &e : map)
+        if (css == e.css) return e.idc;
+    return IDC_ARROW;
+}
+
+void ApplyCursor() {
+    if (!CanControl()) {
+        SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+        return;
+    }
+    SetCursor(LoadCursorW(nullptr, CursorFor(g_receiver->CursorShape())));
+}
+
+std::string ClipboardText(HWND hwnd) {
+    std::string out;
+    if (!OpenClipboard(hwnd)) return out;
+    if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
+        if (const auto *w = static_cast<const wchar_t *>(GlobalLock(h))) {
+            int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
+            if (n > 1) {
+                out.resize((size_t)n);
+                WideCharToMultiByte(CP_UTF8, 0, w, -1, out.data(), n, nullptr, nullptr);
+                out.resize((size_t)n - 1);
+            }
+            GlobalUnlock(h);
+        }
+    }
+    CloseClipboard();
+    return out;
+}
+
+void TypeClipboard(uint64_t mode) {
+    if (!g_receiver || !(g_receiver->Permissions() & QR_PERM_KEYPASTE)) return;
+    if (g_receiver->Typing()) return;
+    std::string text = ClipboardText(g_ui.hwnd);
+    if (text.empty()) {
+        MessageBoxW(g_ui.hwnd, L"The clipboard has no text to type.", L"QuicRemote", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    bool cut = false;
+    if (text.size() > QR_MAX_TYPE_TEXT) {
+        size_t n = QR_MAX_TYPE_TEXT;
+        while (n > 0 && ((uint8_t)text[n] & 0xC0) == 0x80) n--; // not inside a character
+        text.resize(n);
+        cut = true;
+    }
+    const int chars = MultiByteToWideChar(CP_UTF8, 0, text.data(), (int)text.size(), nullptr, 0);
+    const double seconds = (double)chars * (double)(g_ui.typeIntervalMs + 1) / 1000.0;
+    if (cut || seconds > 20) {
+        wchar_t msg[256];
+        swprintf_s(msg, L"Type %d characters on the PC? At this speed it takes about %.0f %s.%s\n\nEsc stops it.", chars,
+                   seconds >= 120 ? seconds / 60 : seconds, seconds >= 120 ? L"minutes" : L"seconds",
+                   cut ? L"\n\nThe clipboard is longer than one paste: only the first part will be typed." : L"");
+        if (MessageBoxW(g_ui.hwnd, msg, L"QuicRemote", MB_OKCANCEL | MB_ICONQUESTION) != IDOK) return;
+    }
+    ReleaseAll();
+    g_receiver->TypeText(mode, g_ui.typeIntervalMs, text);
+}
+
+void UpdateMenu() {
+    if (!g_ui.menu) return;
+    const bool control = CanControl();
+    const bool paste = g_receiver && (g_receiver->Permissions() & QR_PERM_KEYPASTE);
+    const UINT c = control ? MF_ENABLED : MF_GRAYED, p = paste ? MF_ENABLED : MF_GRAYED;
+    EnableMenuItem(g_ui.menu, kCmdSas, c);
+    EnableMenuItem(g_ui.menu, kCmdTypeUnicode, p);
+    EnableMenuItem(g_ui.menu, kCmdTypeKeys, p);
+    EnableMenuItem(g_ui.menu, kCmdStopTyping, p);
+    EnableMenuItem(g_ui.menu, kCmdRemoteCursor, c);
+    EnableMenuItem(g_ui.menu, kCmdWindowsKey, c);
+    CheckMenuItem(g_ui.menu, kCmdRemoteCursor, (g_ui.remoteCursor || !control) ? MF_CHECKED : MF_UNCHECKED);
+    CheckMenuItem(g_ui.menu, kCmdWindowsKey, g_ui.sendWindowsKey ? MF_CHECKED : MF_UNCHECKED);
+    const UINT speed = g_ui.typeIntervalMs <= 5 ? kCmdSpeedFast : g_ui.typeIntervalMs >= 60 ? kCmdSpeedSlow : kCmdSpeedNormal;
+    CheckMenuRadioItem(g_ui.menu, kCmdSpeedFast, kCmdSpeedSlow, speed, MF_BYCOMMAND);
+    DrawMenuBar(g_ui.hwnd);
+}
+
+HMENU BuildMenu() {
+    HMENU bar = CreateMenu(), actions = CreatePopupMenu(), speed = CreatePopupMenu(), options = CreatePopupMenu();
+    AppendMenuW(actions, MF_STRING, kCmdSas, L"Send Ctrl+Alt+Del");
+    AppendMenuW(actions, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(actions, MF_STRING, kCmdTypeUnicode, L"Type the clipboard");
+    AppendMenuW(actions, MF_STRING, kCmdTypeKeys, L"Type the clipboard as key presses (VM, iDRAC and iLO consoles)");
+    AppendMenuW(actions, MF_STRING, kCmdStopTyping, L"Stop typing\tEsc");
+    AppendMenuW(speed, MF_STRING, kCmdSpeedFast, L"Fast");
+    AppendMenuW(speed, MF_STRING, kCmdSpeedNormal, L"Normal");
+    AppendMenuW(speed, MF_STRING, kCmdSpeedSlow, L"Slow (for consoles that drop keys)");
+    AppendMenuW(actions, MF_POPUP, (UINT_PTR)speed, L"Typing speed");
+    AppendMenuW(options, MF_STRING, kCmdRemoteCursor, L"Show the PC's mouse pointer");
+    AppendMenuW(options, MF_STRING, kCmdWindowsKey, L"Send the Windows key to the PC");
+    AppendMenuW(bar, MF_POPUP, (UINT_PTR)actions, L"Actions");
+    AppendMenuW(bar, MF_POPUP, (UINT_PTR)options, L"Options");
+    return bar;
+}
+
+void OnCommand(UINT id) {
+    switch (id) {
+    case kCmdSas:
+        if (CanControl()) {
+            qr_msg m{};
+            m.type = QR_MSG_SAS;
+            g_receiver->Send(m);
+        }
+        break;
+    case kCmdTypeUnicode: TypeClipboard(QR_TYPE_UNICODE); break;
+    case kCmdTypeKeys: TypeClipboard(QR_TYPE_KEYCODES); break;
+    case kCmdStopTyping:
+        if (g_receiver) g_receiver->AbortTyping();
+        break;
+    case kCmdSpeedFast: g_ui.typeIntervalMs = 5; break;
+    case kCmdSpeedNormal: g_ui.typeIntervalMs = 20; break;
+    case kCmdSpeedSlow: g_ui.typeIntervalMs = 60; break;
+    case kCmdRemoteCursor:
+        g_ui.remoteCursor = !g_ui.remoteCursor;
+        if (g_receiver) g_receiver->SetShowRemoteCursor(g_ui.remoteCursor);
+        break;
+    case kCmdWindowsKey: g_ui.sendWindowsKey = !g_ui.sendWindowsKey; break;
+    default: return;
+    }
+    UpdateMenu();
+}
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
@@ -91,6 +361,73 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_ERASEBKGND:
         return 1;
+    case WM_MOUSEMOVE:
+        SendMouse(QR_MOUSE_MOVE, GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+        return 0;
+    case WM_LBUTTONDOWN:
+    case WM_MBUTTONDOWN:
+    case WM_RBUTTONDOWN:
+    case WM_XBUTTONDOWN:
+    case WM_LBUTTONUP:
+    case WM_MBUTTONUP:
+    case WM_RBUTTONUP:
+    case WM_XBUTTONUP: {
+        const bool down = msg == WM_LBUTTONDOWN || msg == WM_MBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_XBUTTONDOWN;
+        uint64_t b = QR_BUTTON_LEFT;
+        if (msg == WM_MBUTTONDOWN || msg == WM_MBUTTONUP) b = QR_BUTTON_MIDDLE;
+        else if (msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP) b = QR_BUTTON_RIGHT;
+        else if (msg == WM_XBUTTONDOWN || msg == WM_XBUTTONUP) b = GET_XBUTTON_WPARAM(wp) == XBUTTON2 ? QR_BUTTON_X2 : QR_BUTTON_X1;
+        const uint32_t bit = 1u << b;
+        if (down) {
+            qr_mouse probe{};
+            if (CanControl() && ToDisplay(GET_X_LPARAM(lp), GET_Y_LPARAM(lp), false, probe)) {
+                SendMouse(QR_MOUSE_DOWN, GET_X_LPARAM(lp), GET_Y_LPARAM(lp), b);
+                g_ui.buttons |= bit;
+                SetCapture(hwnd); // a drag keeps going outside the window
+            }
+        } else if (g_ui.buttons & bit) {
+            SendMouse(QR_MOUSE_UP, GET_X_LPARAM(lp), GET_Y_LPARAM(lp), b);
+            g_ui.buttons &= ~bit;
+            if (!g_ui.buttons) ReleaseCapture();
+        }
+        return msg == WM_XBUTTONDOWN || msg == WM_XBUTTONUP ? TRUE : 0;
+    }
+    case WM_MOUSEWHEEL:
+    case WM_MOUSEHWHEEL: {
+        POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}; // screen coordinates for wheel messages
+        ScreenToClient(hwnd, &p);
+        SendMouse(msg == WM_MOUSEWHEEL ? QR_MOUSE_WHEEL : QR_MOUSE_HWHEEL, p.x, p.y, 0, GET_WHEEL_DELTA_WPARAM(wp));
+        return 0;
+    }
+    case WM_CAPTURECHANGED:
+        if (g_ui.buttons && (HWND)lp != hwnd) ReleaseAll();
+        return 0;
+    case WM_ACTIVATE:
+        if (LOWORD(wp) == WA_INACTIVE) ReleaseAll();
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    case WM_SETCURSOR:
+        if (LOWORD(lp) == HTCLIENT) {
+            ApplyCursor();
+            return TRUE;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    case kMsgCursor: {
+        POINT p;
+        RECT cr;
+        GetCursorPos(&p);
+        if (WindowFromPoint(p) == hwnd) {
+            ScreenToClient(hwnd, &p);
+            GetClientRect(hwnd, &cr);
+            if (PtInRect(&cr, p)) ApplyCursor();
+        }
+        return 0;
+    }
+    case kMsgPermissions:
+        UpdateMenu();
+        return 0;
+    case WM_COMMAND:
+        if (HIWORD(wp) == 0) OnCommand(LOWORD(wp));
+        return 0;
     case WM_DESTROY:
         PostQuitMessage(0);
         return 0;
@@ -98,6 +435,93 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
 }
+
+// --input-test: a fixed sequence, one step at a time from the main loop.
+struct InputTest {
+    int step = 0;
+    uint64_t intervalMs = 20;
+    uint64_t atUs = 0, startUs = 0;
+    bool finished = false, failed = false;
+
+    void mouse(uint64_t action, uint64_t id, int x, int y, uint64_t button = 0) {
+        qr_msg m{};
+        m.type = QR_MSG_MOUSE;
+        m.u.mouse.display_id = id;
+        m.u.mouse.action = action;
+        m.u.mouse.x = (uint64_t)x;
+        m.u.mouse.y = (uint64_t)y;
+        m.u.mouse.button = button;
+        g_receiver->Send(m);
+    }
+    void key(uint32_t scan, bool down) {
+        qr_msg m{};
+        m.type = QR_MSG_KEY;
+        m.u.key.scan = scan;
+        m.u.key.down = down ? 1 : 0;
+        g_receiver->Send(m);
+    }
+    void tick() {
+        const uint64_t now = NowUs();
+        if (finished) return;
+        if (!startUs) startUs = now;
+        if (now - startUs > 90000000) {
+            std::printf("input test: gave up at step %d\n", step);
+            finished = failed = true;
+            return;
+        }
+        int pw, ph, dw, dh;
+        uint64_t id;
+        if (!g_receiver->Geometry(pw, ph, id, dw, dh) || !(g_receiver->Permissions() & QR_PERM_CONTROL)) return;
+        if (now < atUs) return;
+        auto next = [&](uint64_t waitMs) {
+            step++;
+            atUs = now + waitMs * 1000;
+        };
+        static const char unicodeText[] = "QuicRemote input test\tcaf\xc3\xa9 na\xc3\xafve r\xc3\xa9sum\xc3\xa9 \xe2\x9c\x93 \xf0\x9f\x98\x80\nline 2\n";
+        static const char keyText[] = "keycodes: P@ss_w0rd! {[]} ~`'\"<>|\\ end\n";
+        switch (step) {
+        case 0:
+            std::printf("input test: display %llu is %dx%d, picture %dx%d\n", (unsigned long long)id, dw, dh, pw, ph);
+            next(1000);
+            break;
+        case 1: mouse(QR_MOUSE_MOVE, id, 10, 10); std::printf("input test: pointer to 10,10\n"); next(400); break;
+        case 2: mouse(QR_MOUSE_MOVE, id, dw / 2, dh / 2); std::printf("input test: pointer to %d,%d\n", dw / 2, dh / 2); next(400); break;
+        case 3: mouse(QR_MOUSE_MOVE, id, dw - 11, dh - 11); std::printf("input test: pointer to %d,%d\n", dw - 11, dh - 11); next(400); break;
+        case 4: mouse(QR_MOUSE_MOVE, id, dw / 2, dh / 2); next(400); break;
+        case 5:
+            mouse(QR_MOUSE_DOWN, id, dw / 2, dh / 2, QR_BUTTON_LEFT);
+            mouse(QR_MOUSE_UP, id, dw / 2, dh / 2, QR_BUTTON_LEFT);
+            std::printf("input test: clicked the middle; the PC's pointer is \"%s\"\n", g_receiver->CursorShape().c_str());
+            next(600);
+            break;
+        case 6:
+            g_receiver->TypeText(QR_TYPE_UNICODE, intervalMs, unicodeText);
+            std::printf("input test: typing Unicode\n");
+            next(200);
+            break;
+        case 7:
+            if (g_receiver->Typing()) break;
+            g_receiver->TypeText(QR_TYPE_KEYCODES, intervalMs, keyText);
+            std::printf("input test: typing key presses\n");
+            next(200);
+            break;
+        case 8:
+            if (g_receiver->Typing()) break;
+            key(0x1D, true); // Ctrl+S
+            key(0x1F, true);
+            key(0x1F, false);
+            key(0x1D, false);
+            std::printf("input test: pressed Ctrl+S\n");
+            next(1500);
+            break;
+        default:
+            std::printf("input test: finished\n");
+            finished = true;
+            break;
+        }
+        std::fflush(stdout);
+    }
+};
 
 std::wstring widen(const std::string &s) {
     std::wstring w(s.size() + 1, L'\0');
@@ -112,14 +536,18 @@ int main(int argc, char **argv) {
     if (!parse(argc, argv, a)) {
         std::fprintf(stderr, "usage: QuicRemoteViewer (--connect H:P | --relay H:P --token HEX) --pin HEX [--display N]\n"
                              "       [--headless --seconds N] [--same-clock] [--stamp] [--software-decode] [--bbr] [--name TEXT]\n"
-                             "       [--csv FILE]\n");
+                             "       [--csv FILE] [--secret HEX] [--remote-cursor] [--input-test [--test-interval MS]]\n");
         return 2;
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     KeepFineTimers();
-    std::vector<uint8_t> pin;
+    std::vector<uint8_t> pin, secret;
     if (!ParseHex(a.pin, pin) || pin.size() != 32) {
         std::fprintf(stderr, "--pin must be the host's 64-hex-digit fingerprint\n");
+        return 2;
+    }
+    if (!a.secret.empty() && (!ParseHex(a.secret, secret) || secret.size() > QR_MAX_GRANT)) {
+        std::fprintf(stderr, "--secret must be hex\n");
         return 2;
     }
     std::string host, err;
@@ -157,8 +585,11 @@ int main(int argc, char **argv) {
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         wc.lpszClassName = L"QuicRemoteViewer";
         RegisterClassExW(&wc);
+        g_ui.menu = BuildMenu();
         hwnd = CreateWindowExW(0, wc.lpszClassName, L"QuicRemote", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1280, 760, nullptr,
-                               nullptr, wc.hInstance, nullptr);
+                               g_ui.menu, wc.hInstance, nullptr);
+        g_ui.hwnd = hwnd;
+        g_ui.remoteCursor = a.remoteCursor;
         if (!hwnd || !windowRenderer.Init(dev.Get(), err) || !windowRenderer.AttachWindow(hwnd, err)) {
             std::fprintf(stderr, "window: %s\n", err.c_str());
             return 1;
@@ -174,8 +605,16 @@ int main(int argc, char **argv) {
     vo.readStamp = a.stamp;
     vo.headless = a.headless;
     vo.csvPath = a.csv;
+    vo.grant = secret;
+    vo.showRemoteCursor = a.remoteCursor;
+    vo.notify = hwnd;
     Receiver rx(vo, dev.Get(), a.headless ? nullptr : &windowRenderer);
     g_receiver = &rx;
+    if (hwnd) {
+        UpdateMenu();
+        // Every key while the window is in front, the Windows key and Alt+Tab included.
+        g_ui.hook = SetWindowsHookExW(WH_KEYBOARD_LL, KeyboardHook, GetModuleHandleW(nullptr), 0);
+    }
     if (!rx.Start(err)) {
         std::fprintf(stderr, "decoder: %s\n", err.c_str());
         return 1;
@@ -203,6 +642,8 @@ int main(int argc, char **argv) {
     auto lastPing = start;
     std::string lastTitle;
     bool everConnected = false;
+    InputTest test;
+    test.intervalMs = (uint64_t)std::clamp(a.testIntervalMs, 0, 1000);
     for (;;) {
         if (hwnd) {
             MSG msg;
@@ -218,12 +659,21 @@ int main(int argc, char **argv) {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
         everConnected |= rx.Connected();
+        // In front no more without a deactivation (the secure desktop after Ctrl+Alt+Del,
+        // Win+L): the key releases go to the other desktop, so let go of everything now.
+        if (hwnd && GetForegroundWindow() != hwnd && !g_ui.keysDown.empty()) ReleaseAll();
+        if (a.inputTest && rx.Connected()) {
+            test.tick();
+            if (test.finished) break;
+        }
         auto now = std::chrono::steady_clock::now();
         if (now - lastPing >= std::chrono::milliseconds(250)) {
             rx.SendPing();
             lastPing = now;
             if (hwnd) {
-                std::string t = rx.Title();
+                std::string t = rx.Title(), status = rx.Status();
+                if (!status.empty()) t = status + "  |  " + t;
+                if (!CanControl() && rx.Connected() && rx.Permissions()) t = "view only  |  " + t;
                 if (t != lastTitle) {
                     lastTitle = t;
                     SetWindowTextW(hwnd, widen("QuicRemote  " + t).c_str());
@@ -233,6 +683,8 @@ int main(int argc, char **argv) {
         if (rx.Finished()) break;
         if (a.seconds && now - start >= std::chrono::seconds(a.seconds)) break;
     }
+    if (g_ui.hook) UnhookWindowsHookEx(g_ui.hook);
+    ReleaseAll();
     rx.Stop(); // the decode thread uses the session (keyframe requests): stop it first
     client.Close();
     g_receiver = nullptr;
@@ -240,5 +692,5 @@ int main(int argc, char **argv) {
     std::printf("%s", rx.Report().c_str());
     if (!everConnected) std::fprintf(stderr, "never connected (transport status 0x%08lx)\n", (unsigned long)rx.CloseStatus());
     QuicShutdown();
-    return 0;
+    return test.failed ? 4 : 0;
 }

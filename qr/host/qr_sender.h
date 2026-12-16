@@ -32,6 +32,7 @@ struct SenderConfig {
     // IDXGIDevice::SetGPUThreadPriority for the capture device (-7..7; 0 = leave it). Positive
     // values need SeIncreaseBasePriorityPrivilege: the service has it, an elevated console can.
     int gpuThreadPriority = 0;
+    bool showCursor = true; // draw the PC's pointer into the picture (SetShowCursor changes it)
 };
 
 struct SenderStats {
@@ -57,6 +58,7 @@ public:
     VideoSender(const VideoSender &) = delete;
 
     void RequestKeyframe() { keyPending_ = true; }
+    void SetShowCursor(bool show) { showCursor_ = show; }
     // From SessionHandler::OnFrameAcked.
     void OnAcked(uint64_t seq, uint64_t sentUs, size_t bytes, bool delivered);
     SenderStats Stats();
@@ -70,7 +72,7 @@ private:
     uint64_t displayId_;
     OpenSource open_;
     SenderConfig cfg_;
-    std::atomic<bool> stop_{false}, done_{false}, keyPending_{true};
+    std::atomic<bool> stop_{false}, done_{false}, keyPending_{true}, showCursor_{true};
     std::thread thread_;
 
     std::mutex mu_;

@@ -133,6 +133,18 @@ static int rd_u_max(qr_reader *r, uint64_t *v, uint64_t max) {
     return *v > max ? QR_E_TOO_BIG : QR_OK;
 }
 
+/* A choice from a list a later version may extend: a value past the end makes the whole message
+   one this side doesn't understand, skipped like an unknown type, rather than malformed. */
+static int rd_enum(qr_reader *r, uint64_t *v, uint64_t min, uint64_t max) {
+    TRY(rd_u(r, v));
+    return (*v < min || *v > max) ? QR_E_UNKNOWN : QR_OK;
+}
+
+static int rd_flag(qr_reader *r, uint64_t *v) {
+    TRY(rd_u(r, v));
+    return *v > 1 ? QR_E_INVALID : QR_OK;
+}
+
 static int rd_s(qr_reader *r, int64_t *v) {
     uint64_t u;
     TRY(rd_u(r, &u));
@@ -151,6 +163,11 @@ static int rd_blob(qr_reader *r, qr_bytes *b, size_t max) {
 
 static int rd_str(qr_reader *r, qr_bytes *b) {
     TRY(rd_blob(r, b, QR_MAX_STRING));
+    return qr_utf8_valid(b->p, b->n) ? QR_OK : QR_E_INVALID;
+}
+
+static int rd_text(qr_reader *r, qr_bytes *b, size_t max) {
+    TRY(rd_blob(r, b, max));
     return qr_utf8_valid(b->p, b->n) ? QR_OK : QR_E_INVALID;
 }
 
@@ -218,6 +235,38 @@ static int decode_body(uint64_t type, qr_reader *r, qr_msg *m) {
     case QR_MSG_PONG:
         TRY(rd_u(r, &m->u.ping.timestamp_us));
         return rd_u_opt(r, &m->u.ping.peer_us);
+    case QR_MSG_MOUSE: {
+        qr_mouse *mo = &m->u.mouse;
+        TRY(rd_u(r, &mo->display_id));
+        TRY(rd_enum(r, &mo->action, QR_MOUSE_MOVE, QR_MOUSE_HWHEEL));
+        TRY(rd_u_max(r, &mo->x, QR_MAX_DIMENSION));
+        TRY(rd_u_max(r, &mo->y, QR_MAX_DIMENSION));
+        TRY(rd_enum(r, &mo->button, 0, QR_BUTTON_COUNT - 1));
+        TRY(rd_s(r, &mo->delta));
+        return (mo->delta < -100000 || mo->delta > 100000) ? QR_E_INVALID : QR_OK;
+    }
+    case QR_MSG_KEY:
+        TRY(rd_u_max(r, &m->u.key.scan, 0x1FF));
+        TRY(rd_u_max(r, &m->u.key.vk, 0xFF));
+        return rd_flag(r, &m->u.key.down);
+    case QR_MSG_TYPE_TEXT:
+        TRY(rd_enum(r, &m->u.type_text.mode, 0, QR_TYPE_KEYCODES));
+        TRY(rd_u_max(r, &m->u.type_text.interval_ms, 1000));
+        return rd_text(r, &m->u.type_text.text, QR_MAX_TYPE_TEXT);
+    case QR_MSG_TYPE_ABORT:
+    case QR_MSG_SAS:
+        return QR_OK;
+    case QR_MSG_TYPE_DONE:
+        TRY(rd_enum(r, &m->u.type_done.status, 0, QR_TYPED_BUSY));
+        return rd_u(r, &m->u.type_done.typed);
+    case QR_MSG_NOTICE:
+        TRY(rd_enum(r, &m->u.notice.level, 0, QR_NOTICE_WARNING));
+        return rd_str(r, &m->u.notice.message);
+    case QR_MSG_CURSOR_MODE:
+        return rd_flag(r, &m->u.cursor_mode.show);
+    case QR_MSG_CURSOR:
+        TRY(rd_text(r, &m->u.cursor.shape, 32));
+        return rd_flag(r, &m->u.cursor.visible);
     case QR_MSG_FRAME: {
         qr_frame_header *f = &m->u.frame;
         TRY(rd_u(r, &f->display_id));
@@ -312,6 +361,42 @@ static void encode_body(qr_writer *w, const qr_msg *m) {
     case QR_MSG_PONG:
         qr_write_varint(w, m->u.ping.timestamp_us);
         qr_write_varint(w, m->u.ping.peer_us);
+        break;
+    case QR_MSG_MOUSE:
+        qr_write_varint(w, m->u.mouse.display_id);
+        qr_write_varint(w, m->u.mouse.action);
+        qr_write_varint(w, m->u.mouse.x);
+        qr_write_varint(w, m->u.mouse.y);
+        qr_write_varint(w, m->u.mouse.button);
+        qr_write_varint(w, zigzag(m->u.mouse.delta));
+        break;
+    case QR_MSG_KEY:
+        qr_write_varint(w, m->u.key.scan);
+        qr_write_varint(w, m->u.key.vk);
+        qr_write_varint(w, m->u.key.down);
+        break;
+    case QR_MSG_TYPE_TEXT:
+        qr_write_varint(w, m->u.type_text.mode);
+        qr_write_varint(w, m->u.type_text.interval_ms);
+        wr_blob(w, m->u.type_text.text, QR_MAX_TYPE_TEXT);
+        break;
+    case QR_MSG_TYPE_ABORT:
+    case QR_MSG_SAS:
+        break;
+    case QR_MSG_TYPE_DONE:
+        qr_write_varint(w, m->u.type_done.status);
+        qr_write_varint(w, m->u.type_done.typed);
+        break;
+    case QR_MSG_NOTICE:
+        qr_write_varint(w, m->u.notice.level);
+        wr_blob(w, m->u.notice.message, QR_MAX_STRING);
+        break;
+    case QR_MSG_CURSOR_MODE:
+        qr_write_varint(w, m->u.cursor_mode.show);
+        break;
+    case QR_MSG_CURSOR:
+        wr_blob(w, m->u.cursor.shape, 32);
+        qr_write_varint(w, m->u.cursor.visible);
         break;
     case QR_MSG_FRAME:
         qr_write_varint(w, m->u.frame.display_id);

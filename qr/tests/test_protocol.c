@@ -188,6 +188,94 @@ static void test_small_messages(void) {
     }
 }
 
+static void test_input_messages(void) {
+    uint8_t buf[256];
+    qr_msg m, d;
+    uint64_t types[] = {QR_MSG_MOUSE, QR_MSG_KEY, QR_MSG_TYPE_TEXT, QR_MSG_TYPE_ABORT, QR_MSG_TYPE_DONE,
+                        QR_MSG_SAS, QR_MSG_NOTICE, QR_MSG_CURSOR_MODE, QR_MSG_CURSOR};
+    for (size_t i = 0; i < sizeof types / sizeof types[0]; i++) {
+        memset(&m, 0, sizeof m);
+        m.type = types[i];
+        switch (m.type) {
+        case QR_MSG_MOUSE:
+            m.u.mouse.display_id = 2;
+            m.u.mouse.action = QR_MOUSE_WHEEL;
+            m.u.mouse.x = 2559;
+            m.u.mouse.y = 1439;
+            m.u.mouse.button = QR_BUTTON_X2;
+            m.u.mouse.delta = -240;
+            break;
+        case QR_MSG_KEY:
+            m.u.key.scan = 0x15b; /* left Windows key, E0-extended */
+            m.u.key.vk = 0x5b;
+            m.u.key.down = 1;
+            break;
+        case QR_MSG_TYPE_TEXT:
+            m.u.type_text.mode = QR_TYPE_KEYCODES;
+            m.u.type_text.interval_ms = 20;
+            m.u.type_text.text = S("P@ss w\xc3\xb6rd\n");
+            break;
+        case QR_MSG_TYPE_DONE:
+            m.u.type_done.status = QR_TYPED_STOPPED;
+            m.u.type_done.typed = 41;
+            break;
+        case QR_MSG_NOTICE:
+            m.u.notice.level = QR_NOTICE_WARNING;
+            m.u.notice.message = S("Ctrl+Alt+Del needs the host to run as SYSTEM");
+            break;
+        case QR_MSG_CURSOR_MODE: m.u.cursor_mode.show = 1; break;
+        case QR_MSG_CURSOR:
+            m.u.cursor.shape = S("ew-resize");
+            m.u.cursor.visible = 1;
+            break;
+        }
+        size_t n = encode(&m, buf, sizeof buf);
+        check_prefixes(buf, n);
+        CHECK(qr_msg_decode(buf, n, &d) == QR_OK && d.type == m.type);
+        if (m.type == QR_MSG_MOUSE) CHECK(memcmp(&d.u.mouse, &m.u.mouse, sizeof m.u.mouse) == 0);
+        if (m.type == QR_MSG_KEY) CHECK(memcmp(&d.u.key, &m.u.key, sizeof m.u.key) == 0);
+        if (m.type == QR_MSG_TYPE_TEXT)
+            CHECK(d.u.type_text.mode == QR_TYPE_KEYCODES && d.u.type_text.interval_ms == 20 &&
+                  bytes_eq(d.u.type_text.text, "P@ss w\xc3\xb6rd\n"));
+        if (m.type == QR_MSG_TYPE_DONE) CHECK(d.u.type_done.status == QR_TYPED_STOPPED && d.u.type_done.typed == 41);
+        if (m.type == QR_MSG_NOTICE)
+            CHECK(d.u.notice.level == QR_NOTICE_WARNING &&
+                  bytes_eq(d.u.notice.message, "Ctrl+Alt+Del needs the host to run as SYSTEM"));
+        if (m.type == QR_MSG_CURSOR_MODE) CHECK(d.u.cursor_mode.show == 1);
+        if (m.type == QR_MSG_CURSOR) CHECK(bytes_eq(d.u.cursor.shape, "ew-resize") && d.u.cursor.visible == 1);
+    }
+
+    /* A choice a later version added (mouse action 9, button 5) makes the message skippable;
+       a broken flag or an out-of-range number is malformed. Neither is ever clamped. */
+    const uint8_t new_action[] = {QR_MSG_MOUSE, 0x06, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00};
+    CHECK(qr_msg_decode(new_action, sizeof new_action, &d) == QR_E_UNKNOWN);
+    const uint8_t new_button[] = {QR_MSG_MOUSE, 0x06, 0x00, 0x02, 0x00, 0x00, 0x05, 0x00};
+    CHECK(qr_msg_decode(new_button, sizeof new_button, &d) == QR_E_UNKNOWN);
+    const uint8_t bad_down[] = {QR_MSG_KEY, 0x03, 0x1e, 0x00, 0x02};
+    CHECK(qr_msg_decode(bad_down, sizeof bad_down, &d) == QR_E_INVALID);
+    const uint8_t slow_typing[] = {QR_MSG_TYPE_TEXT, 0x05, 0x00, 0x44, 0x00, 0x01, 'a'}; /* 1024 ms */
+    CHECK(qr_msg_decode(slow_typing, sizeof slow_typing, &d) == QR_E_TOO_BIG);
+    const uint8_t huge_wheel[] = {QR_MSG_MOUSE, 0x09, 0x00, 0x04, 0x00, 0x00, 0x00, 0x80, 0x0f, 0x42, 0x40};
+    CHECK(qr_msg_decode(huge_wheel, sizeof huge_wheel, &d) == QR_E_INVALID);
+    const uint8_t bad_utf8[] = {QR_MSG_TYPE_TEXT, 0x05, 0x00, 0x00, 0x02, 0xc0, 0xaf};
+    CHECK(qr_msg_decode(bad_utf8, sizeof bad_utf8, &d) == QR_E_INVALID);
+
+    /* A paste of the largest allowed size fits in one message; one byte more does not encode. */
+    static uint8_t text[QR_MAX_TYPE_TEXT + 1];
+    memset(text, 'x', sizeof text);
+    static uint8_t big[QR_MAX_MESSAGE];
+    memset(&m, 0, sizeof m);
+    m.type = QR_MSG_TYPE_TEXT;
+    m.u.type_text.text.p = text;
+    m.u.type_text.text.n = QR_MAX_TYPE_TEXT;
+    size_t n = encode(&m, big, sizeof big);
+    CHECK(qr_msg_decode(big, n, &d) == QR_OK && d.u.type_text.text.n == QR_MAX_TYPE_TEXT);
+    m.u.type_text.text.n = QR_MAX_TYPE_TEXT + 1;
+    qr_writer w;
+    qr_writer_init(&w, big, sizeof big);
+    CHECK(qr_msg_encode(&w, &m) == QR_E_TOO_BIG);
+}
+
 static void test_stream_of_messages(void) {
     /* Several messages back to back, consumed with peek + decode. */
     uint8_t buf[512];
@@ -360,6 +448,7 @@ int main(void) {
     test_hello_roundtrip();
     test_welcome_roundtrip();
     test_small_messages();
+    test_input_messages();
     test_stream_of_messages();
     test_forward_compat_and_errors();
     test_relay_framing();

@@ -6,6 +6,12 @@
 //           [--fps 60] [--bitrate 6000000] [--fixed-bitrate] [--size 1920x1080] [--no-stamp]
 //           [--max-bitrate 20000000] [--vbv-frames 1] [--capture-min-ms MS] [--source-fps N]
 //           [--once] [--seconds N] [--bbr] [--log-adapt] [--gpu-priority normal|high|realtime]
+//           [--control | --secret HEX] [--log-input]
+//
+// --control: let a viewer drive the mouse and keyboard and paste keystrokes, if it presents the
+// secret printed at start ("control-secret <hex>") as its --secret; --secret HEX sets that
+// secret instead of making one. Without either, every viewer only watches. This stands in for
+// the platform's signed grants until phase 4. --log-input prints each input event.
 //
 // --gpu-priority: the GPU scheduling class of this process (D3DKMTSetProcessSchedulingPriorityClass)
 // and the capture device's GPU thread priority, so a game or a browser scrolling at 165 Hz does
@@ -20,8 +26,11 @@
 //
 // Prints the certificate fingerprint (the viewer's --pin), then stats every 2 s: frames,
 // bitrate, encode and acknowledgement delay, and this process's CPU use.
+#include "qr_input.h"
 #include "qr_relay_bind.h"
 #include "qr_sender.h"
+
+#include <bcrypt.h>
 
 #include <shellscalingapi.h>
 #include <timeapi.h>
@@ -85,7 +94,8 @@ struct Args {
     int sourceFps = 0;
     double captureMinMs = -1; // -1: half a frame interval
     std::string gpuPriority = "normal";
-    bool fixed = false, stamp = true, once = false, bbr = false, logAdapt = false;
+    std::string secret; // hex; empty = view only
+    bool fixed = false, stamp = true, once = false, bbr = false, logAdapt = false, control = false, logInput = false;
 };
 
 bool parse(int argc, char **argv, Args &a) {
@@ -102,7 +112,10 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--once") a.once = true;
         else if (k == "--bbr") a.bbr = true;
         else if (k == "--log-adapt") a.logAdapt = true;
+        else if (k == "--control") a.control = true;
+        else if (k == "--log-input") a.logInput = true;
         else if (!val(v)) return false;
+        else if (k == "--secret") a.secret = v;
         else if (k == "--source") a.source = v;
         else if (k == "--relay") a.relay = v;
         else if (k == "--token") a.token = v;
@@ -145,13 +158,25 @@ struct CpuMeter {
     }
 };
 
+// Equal without telling, through timing, how much of a guess was right.
+bool SameSecret(const std::vector<uint8_t> &want, const qr_bytes &got) {
+    if (want.empty() || got.n != want.size()) return false;
+    uint8_t diff = 0;
+    for (size_t i = 0; i < want.size(); i++) diff |= (uint8_t)(want[i] ^ got.p[i]);
+    return diff == 0;
+}
+
 struct Host : SessionHandler {
     Args a;
     std::vector<DisplayInfo> displays;
+    std::vector<uint8_t> secret; // the control secret; empty = nobody gets control
     std::mutex mu;
     struct Entry {
         Session *s;
         std::shared_ptr<VideoSender> sender;
+        uint64_t perms = 0;                  // QR_PERM_x granted at HELLO
+        std::shared_ptr<InputInjector> input; // when perms has CONTROL
+        bool showCursor = true;              // the viewer's choice (CURSOR_MODE)
     };
     std::vector<Entry> sessions; // each held (Retain) until main drops it
     std::atomic<int> connections{0}, closedCount{0};
@@ -160,6 +185,14 @@ struct Host : SessionHandler {
         std::lock_guard lock(mu);
         for (auto &e : sessions)
             if (e.s == &s) return e.sender;
+        return nullptr;
+    }
+
+    // The session's input, if it was granted this permission.
+    std::shared_ptr<InputInjector> inputFor(Session &s, uint64_t perm) {
+        std::lock_guard lock(mu);
+        for (auto &e : sessions)
+            if (e.s == &s && (e.perms & perm)) return e.input;
         return nullptr;
     }
 
@@ -177,9 +210,27 @@ struct Host : SessionHandler {
         memset(&r, 0, sizeof r);
         switch (m.type) {
         case QR_MSG_HELLO: {
-            std::printf("HELLO from %.*s\n", (int)m.u.hello.viewer_name.n, (const char *)m.u.hello.viewer_name.p);
+            uint64_t perms = QR_PERM_VIEW;
+            // Input needs a real desktop: the synthetic source's picture isn't the PC's screen.
+            if (a.source == "desktop" && SameSecret(secret, m.u.hello.grant)) perms |= QR_PERM_CONTROL | QR_PERM_KEYPASTE;
+            std::printf("HELLO from %.*s: %s\n", (int)m.u.hello.viewer_name.n, (const char *)m.u.hello.viewer_name.p,
+                        (perms & QR_PERM_CONTROL) ? "view and control" : "view only");
+            std::fflush(stdout);
+            {
+                std::lock_guard lock(mu);
+                for (auto &e : sessions) {
+                    if (e.s != &s || e.perms) continue; // a second HELLO changes nothing
+                    e.perms = perms;
+                    if (perms & QR_PERM_CONTROL) {
+                        std::map<uint64_t, RECT> rects;
+                        for (const auto &di : displays) rects[di.id] = di.display.bounds;
+                        Session *sp = &s;
+                        e.input = std::make_shared<InputInjector>(rects, [sp](const qr_msg &msg) { sp->SendControl(msg); }, a.logInput);
+                    }
+                }
+            }
             r.type = QR_MSG_WELCOME;
-            r.u.welcome.permissions = QR_PERM_VIEW;
+            r.u.welcome.permissions = perms;
             if (a.source == "synthetic") {
                 r.u.welcome.display_count = 1;
                 auto &d = r.u.welcome.displays[0];
@@ -237,6 +288,11 @@ struct Host : SessionHandler {
             cfg.vbvFrames = a.vbvFrames;
             cfg.logAdapt = a.logAdapt;
             cfg.gpuThreadPriority = a.gpuPriority == "normal" ? 0 : 7;
+            {
+                std::lock_guard lock(mu);
+                for (auto &e : sessions)
+                    if (e.s == &s) cfg.showCursor = e.showCursor;
+            }
             // Phase 2: one display per viewer. A second SUBSCRIBE replaces the first; the old
             // sender is stopped by main, never here (its thread can't be joined in a callback).
             auto sender = std::make_shared<VideoSender>(s, id, open, cfg);
@@ -250,6 +306,41 @@ struct Host : SessionHandler {
         }
         case QR_MSG_KEYFRAME_REQUEST:
             if (auto snd = senderFor(s)) snd->RequestKeyframe();
+            break;
+        case QR_MSG_CURSOR_MODE: {
+            std::shared_ptr<VideoSender> snd;
+            {
+                std::lock_guard lock(mu);
+                for (auto &e : sessions)
+                    if (e.s == &s) {
+                        e.showCursor = m.u.cursor_mode.show != 0;
+                        snd = e.sender;
+                    }
+            }
+            if (snd) snd->SetShowCursor(m.u.cursor_mode.show != 0);
+            if (a.logInput) std::printf("input: remote cursor %s\n", m.u.cursor_mode.show ? "drawn" : "not drawn");
+            break;
+        }
+        case QR_MSG_MOUSE:
+            if (auto in = inputFor(s, QR_PERM_CONTROL)) in->Mouse(m.u.mouse);
+            break;
+        case QR_MSG_KEY:
+            if (auto in = inputFor(s, QR_PERM_CONTROL)) in->Key(m.u.key);
+            break;
+        case QR_MSG_SAS:
+            if (auto in = inputFor(s, QR_PERM_CONTROL)) in->Sas();
+            break;
+        case QR_MSG_TYPE_TEXT:
+            if (auto in = inputFor(s, QR_PERM_KEYPASTE)) {
+                in->TypeText(m.u.type_text.mode, m.u.type_text.interval_ms, m.u.type_text.text.p, m.u.type_text.text.n);
+            } else {
+                r.type = QR_MSG_TYPE_DONE;
+                r.u.type_done.status = QR_TYPED_REFUSED;
+                s.SendControl(r);
+            }
+            break;
+        case QR_MSG_TYPE_ABORT:
+            if (auto in = inputFor(s, QR_PERM_KEYPASTE)) in->AbortTyping();
             break;
         case QR_MSG_PING:
             r.type = QR_MSG_PONG;
@@ -292,6 +383,7 @@ struct Host : SessionHandler {
         }
         old.clear();
         for (auto &e : done) {
+            e.input.reset();  // releases held keys and buttons, joins its thread
             e.sender.reset(); // joins its thread
             e.s->Release();
         }
@@ -329,7 +421,7 @@ int main(int argc, char **argv) {
                              "               [--bitrate 6000000] [--fixed-bitrate] [--size 1920x1080] [--no-stamp] [--once]\n"
                              "               [--seconds N] [--bbr] [--log-adapt] [--max-bitrate 20000000]\n"
                              "               [--vbv-frames 1] [--capture-min-ms MS] [--source-fps N]\n"
-                             "               [--gpu-priority normal|high|realtime]\n");
+                             "               [--gpu-priority normal|high|realtime] [--control | --secret HEX] [--log-input]\n");
         return 2;
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -353,6 +445,17 @@ int main(int argc, char **argv) {
         return 1;
     }
     std::printf("fingerprint %s\n", Hex(cert.sha256.data(), 32).c_str());
+    if (!a.secret.empty()) {
+        if (!ParseHex(a.secret, host.secret) || host.secret.size() < 16) {
+            std::fprintf(stderr, "--secret must be at least 32 hex digits\n");
+            return 2;
+        }
+    } else if (a.control) {
+        host.secret.resize(16);
+        BCryptGenRandom(nullptr, host.secret.data(), (ULONG)host.secret.size(), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+        std::printf("control-secret %s\n", Hex(host.secret.data(), host.secret.size()).c_str());
+    }
+    if (!host.secret.empty() && a.source != "desktop") std::printf("control: the synthetic source is view only\n");
     uint16_t port = (uint16_t)a.port;
     if (!a.relay.empty()) {
         std::vector<uint8_t> token;
@@ -420,6 +523,7 @@ int main(int argc, char **argv) {
             host.retired.clear();
         }
         for (auto &e : left) {
+            e.input.reset();
             e.sender.reset();
             e.s->Release();
         }

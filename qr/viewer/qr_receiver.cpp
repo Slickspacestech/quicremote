@@ -19,7 +19,8 @@ template <class T> T pct(std::vector<T> v, double p) {
 double ms(int64_t us) { return (double)us / 1000.0; }
 } // namespace
 
-Receiver::Receiver(const ViewerOptions &o, ID3D11Device *dev, Renderer *renderer) : o_(o), dev_(dev), renderer_(renderer) {
+Receiver::Receiver(const ViewerOptions &o, ID3D11Device *dev, Renderer *renderer)
+    : o_(o), dev_(dev), renderer_(renderer), showRemoteCursor_(o.showRemoteCursor) {
     dev_->GetImmediateContext(&ctx_);
 }
 
@@ -76,7 +77,62 @@ void Receiver::OnConnected(Session &s) {
     m.type = QR_MSG_HELLO;
     m.u.hello.viewer_name.p = (const uint8_t *)o_.name.data();
     m.u.hello.viewer_name.n = o_.name.size();
+    m.u.hello.grant.p = o_.grant.data();
+    m.u.hello.grant.n = o_.grant.size();
     s.SendControl(m);
+}
+
+void Receiver::Send(const qr_msg &m) {
+    if (connected_ && session_) session_->SendControl(m);
+}
+
+bool Receiver::Geometry(int &pictureW, int &pictureH, uint64_t &displayId, int &displayW, int &displayH) {
+    std::lock_guard lock(smu_);
+    if (width_ <= 0 || height_ <= 0) return false;
+    pictureW = width_;
+    pictureH = height_;
+    displayId = subscribed_;
+    displayW = displayW_ > 0 ? displayW_ : width_;
+    displayH = displayH_ > 0 ? displayH_ : height_;
+    return true;
+}
+
+void Receiver::SetShowRemoteCursor(bool show) {
+    showRemoteCursor_ = show;
+    qr_msg m{};
+    m.type = QR_MSG_CURSOR_MODE;
+    // A viewer that can't move the pointer still wants to see it.
+    m.u.cursor_mode.show = (show || !(perms_ & QR_PERM_CONTROL)) ? 1 : 0;
+    Send(m);
+}
+
+std::string Receiver::CursorShape() {
+    std::lock_guard lock(smu_);
+    return cursorShape_;
+}
+
+bool Receiver::TypeText(uint64_t mode, uint64_t intervalMs, const std::string &utf8) {
+    if (!(perms_ & QR_PERM_KEYPASTE) || typing_ || utf8.empty() || utf8.size() > QR_MAX_TYPE_TEXT) return false;
+    typing_ = true;
+    qr_msg m{};
+    m.type = QR_MSG_TYPE_TEXT;
+    m.u.type_text.mode = mode;
+    m.u.type_text.interval_ms = intervalMs;
+    m.u.type_text.text = {(const uint8_t *)utf8.data(), utf8.size()};
+    Send(m);
+    return true;
+}
+
+void Receiver::AbortTyping() {
+    qr_msg m{};
+    m.type = QR_MSG_TYPE_ABORT;
+    Send(m);
+}
+
+std::string Receiver::Status() {
+    if (typing_) return "typing (Esc stops)";
+    std::lock_guard lock(smu_);
+    return NowUs() < statusUntilUs_ ? status_ : std::string();
 }
 
 void Receiver::OnControl(Session &s, const qr_msg &m) {
@@ -90,11 +146,54 @@ void Receiver::OnControl(Session &s, const qr_msg &m) {
             if (o_.displayId ? w.displays[i].id == o_.displayId : w.displays[i].primary) pick = w.displays[i].id;
         }
         if (!pick && w.display_count) pick = w.displays[0].id;
-        subscribed_ = pick;
+        {
+            std::lock_guard lock(smu_);
+            subscribed_ = pick;
+            for (uint32_t i = 0; i < w.display_count; i++)
+                if (w.displays[i].id == pick) {
+                    displayW_ = (int)w.displays[i].width;
+                    displayH_ = (int)w.displays[i].height;
+                }
+        }
+        perms_ = w.permissions;
         r.type = QR_MSG_SUBSCRIBE;
         r.u.subscribe.display_id = pick;
         r.u.subscribe.codecs = 1u << QR_CODEC_H264;
         s.SendControl(r);
+        SetShowRemoteCursor(showRemoteCursor_);
+        if (o_.notify) PostMessageW(o_.notify, kMsgPermissions, 0, 0);
+        break;
+    }
+    case QR_MSG_CURSOR: {
+        {
+            std::lock_guard lock(smu_);
+            cursorShape_.assign((const char *)m.u.cursor.shape.p, m.u.cursor.shape.n);
+        }
+        if (o_.notify) PostMessageW(o_.notify, kMsgCursor, 0, 0);
+        break;
+    }
+    case QR_MSG_TYPE_DONE: {
+        const auto &d = m.u.type_done;
+        char buf[96];
+        if (d.status == QR_TYPED_DONE) snprintf(buf, sizeof buf, "typed %llu characters", (unsigned long long)d.typed);
+        else if (d.status == QR_TYPED_STOPPED) snprintf(buf, sizeof buf, "typing stopped after %llu characters", (unsigned long long)d.typed);
+        else if (d.status == QR_TYPED_REFUSED) snprintf(buf, sizeof buf, "this session may not paste keystrokes");
+        else snprintf(buf, sizeof buf, "the PC is still typing the last paste");
+        if (d.status != QR_TYPED_BUSY) typing_ = false;
+        std::printf("%s\n", buf);
+        std::fflush(stdout);
+        std::lock_guard lock(smu_);
+        status_ = buf;
+        statusUntilUs_ = NowUs() + 6000000;
+        break;
+    }
+    case QR_MSG_NOTICE: {
+        std::string text((const char *)m.u.notice.message.p, m.u.notice.message.n);
+        std::printf("host: %s\n", text.c_str());
+        std::fflush(stdout);
+        std::lock_guard lock(smu_);
+        status_ = text;
+        statusUntilUs_ = NowUs() + 12000000;
         break;
     }
     case QR_MSG_PONG: {

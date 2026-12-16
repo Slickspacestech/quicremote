@@ -39,6 +39,7 @@ extern "C" {
 #define QR_MAX_GRANT 4096u
 #define QR_MAX_DISPLAYS 16u
 #define QR_MAX_DIMENSION 32768u
+#define QR_MAX_TYPE_TEXT 60000u /* keystroke paste, UTF-8 bytes */
 #define QR_VARINT_MAX 0x3FFFFFFFFFFFFFFFull
 
 enum {
@@ -59,6 +60,16 @@ typedef enum {
     QR_MSG_BYE = 0x06,              /* either way: orderly end */
     QR_MSG_PING = 0x07,
     QR_MSG_PONG = 0x08,
+    /* Input. The host acts on these only with the permission named, and ignores them otherwise. */
+    QR_MSG_MOUSE = 0x10,       /* viewer -> host: pointer, buttons, wheel (CONTROL) */
+    QR_MSG_KEY = 0x11,         /* viewer -> host: one key down or up (CONTROL) */
+    QR_MSG_TYPE_TEXT = 0x12,   /* viewer -> host: type this text as keystrokes (KEYPASTE) */
+    QR_MSG_TYPE_ABORT = 0x13,  /* viewer -> host: stop typing; no body */
+    QR_MSG_TYPE_DONE = 0x14,   /* host -> viewer: typing finished, stopped or refused */
+    QR_MSG_SAS = 0x15,         /* viewer -> host: Ctrl+Alt+Del (CONTROL); no body */
+    QR_MSG_NOTICE = 0x16,      /* host -> viewer: something to tell the technician */
+    QR_MSG_CURSOR_MODE = 0x17, /* viewer -> host: draw the PC's cursor into the picture, or not */
+    QR_MSG_CURSOR = 0x18,      /* host -> viewer: the PC's cursor shape, for the viewer's own cursor */
     QR_MSG_FRAME = 0x40 /* first message of every video stream */
 } qr_msg_type;
 
@@ -150,6 +161,53 @@ typedef struct {
     uint64_t width, height;
 } qr_frame_header;
 
+enum { QR_MOUSE_MOVE = 1, QR_MOUSE_DOWN = 2, QR_MOUSE_UP = 3, QR_MOUSE_WHEEL = 4, QR_MOUSE_HWHEEL = 5 };
+enum { QR_BUTTON_LEFT = 0, QR_BUTTON_MIDDLE = 1, QR_BUTTON_RIGHT = 2, QR_BUTTON_X1 = 3, QR_BUTTON_X2 = 4, QR_BUTTON_COUNT = 5 };
+
+typedef struct {
+    uint64_t display_id;
+    uint64_t action; /* QR_MOUSE_x */
+    uint64_t x, y;   /* the pointer, in the display's own pixels (0 .. width-1, as in WELCOME) */
+    uint64_t button; /* DOWN/UP: QR_BUTTON_x */
+    int64_t delta;   /* WHEEL/HWHEEL: in WHEEL_DELTA (120) units per notch, positive = up/right */
+} qr_mouse;
+
+typedef struct {
+    uint64_t scan; /* PC/AT set-1 scan code; 0x100 set = E0-extended. 0 = use vk */
+    uint64_t vk;   /* Windows virtual key; the host uses it only for keys with no usable scan code (Pause) */
+    uint64_t down; /* 1 = pressed (or auto-repeat), 0 = released */
+} qr_key;
+
+enum { QR_TYPE_UNICODE = 0, QR_TYPE_KEYCODES = 1 };
+typedef struct {
+    uint64_t mode;        /* QR_TYPE_UNICODE: characters as Unicode input. QR_TYPE_KEYCODES: the keys
+                             that make each character on the PC's keyboard layout, for consoles
+                             (VMs, iDRAC/iLO) that ignore Unicode input */
+    uint64_t interval_ms; /* pause after each character, 0..1000 */
+    qr_bytes text;        /* UTF-8, at most QR_MAX_TYPE_TEXT bytes */
+} qr_type_text;
+
+enum { QR_TYPED_DONE = 0, QR_TYPED_STOPPED = 1, QR_TYPED_REFUSED = 2, QR_TYPED_BUSY = 3 };
+typedef struct {
+    uint64_t status; /* QR_TYPED_x */
+    uint64_t typed;  /* characters typed */
+} qr_type_done;
+
+enum { QR_NOTICE_INFO = 0, QR_NOTICE_WARNING = 1 };
+typedef struct {
+    uint64_t level;   /* QR_NOTICE_x */
+    qr_bytes message; /* UTF-8, shown to the technician */
+} qr_notice;
+
+typedef struct {
+    uint64_t show; /* 1 = draw the PC's cursor into the picture */
+} qr_cursor_mode;
+
+typedef struct {
+    qr_bytes shape;   /* a CSS cursor name: "default", "text", "pointer", "ew-resize", ... */
+    uint64_t visible; /* 0 = the PC shows no cursor */
+} qr_cursor;
+
 typedef struct {
     uint64_t type;
     union {
@@ -161,6 +219,13 @@ typedef struct {
         qr_bye bye;
         qr_ping ping;
         qr_frame_header frame;
+        qr_mouse mouse;
+        qr_key key;
+        qr_type_text type_text;
+        qr_type_done type_done;
+        qr_notice notice;
+        qr_cursor_mode cursor_mode;
+        qr_cursor cursor;
     } u;
 } qr_msg;
 

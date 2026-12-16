@@ -32,7 +32,14 @@ struct ViewerOptions {
     bool readStamp = false;
     bool headless = false; // draw into an offscreen texture instead of a window
     std::string csvPath;   // one line per picture: when it arrived, decoded and was drawn
+    std::vector<uint8_t> grant;    // sent in HELLO; for now the host's control secret
+    bool showRemoteCursor = false; // ask the host to draw its pointer into the picture
+    HWND notify = nullptr;         // gets kMsgCursor / kMsgPermissions when those change
 };
+
+// Posted to ViewerOptions::notify.
+constexpr UINT kMsgCursor = WM_APP + 2;      // the PC's pointer shape changed
+constexpr UINT kMsgPermissions = WM_APP + 3; // the host said what this viewer may do
 
 class Receiver : public SessionHandler {
 public:
@@ -54,6 +61,20 @@ public:
     QUIC_STATUS CloseStatus() const { return closeStatus_; }
     std::string Title();       // one-line status for the window title
     std::string Report();      // the run's totals and percentiles
+
+    // Input, from the window's thread. The host ignores what it didn't grant; the viewer
+    // doesn't send it in the first place.
+    uint64_t Permissions() const { return perms_; }
+    void Send(const qr_msg &m);
+    // What the pointer maps through: the picture's size, and the display it shows (WELCOME's
+    // size, in the PC's pixels). False until the first picture.
+    bool Geometry(int &pictureW, int &pictureH, uint64_t &displayId, int &displayW, int &displayH);
+    void SetShowRemoteCursor(bool show);
+    std::string CursorShape(); // a CSS cursor name
+    bool TypeText(uint64_t mode, uint64_t intervalMs, const std::string &utf8); // false: not allowed, or busy
+    void AbortTyping();
+    bool Typing() const { return typing_; }
+    std::string Status(); // typing, or the host's last notice; empty when there is nothing to say
 
 private:
     struct Pending {
@@ -105,6 +126,12 @@ private:
     int64_t firstPictureUs_ = 0;
     std::string decoderName_, lastError_;
     int width_ = 0, height_ = 0;
+    int displayW_ = 0, displayH_ = 0;   // the subscribed display, from WELCOME
+    std::string cursorShape_ = "default";
+    std::string status_;
+    uint64_t statusUntilUs_ = 0;
+    std::atomic<uint64_t> perms_{0};
+    std::atomic<bool> typing_{false}, showRemoteCursor_{false};
     // For the title: the last second.
     uint64_t winStartUs_ = 0, winFrames_ = 0, winBytes_ = 0;
     std::vector<int64_t> winShown_;

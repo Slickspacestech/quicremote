@@ -7,6 +7,16 @@
 
 namespace qr {
 
+RECT FitRect(int outW, int outH, int srcW, int srcH) {
+    if (srcW <= 0 || srcH <= 0) return RECT{0, 0, outW, outH};
+    const double scale = std::min((double)outW / srcW, (double)outH / srcH);
+    const LONG dw = (LONG)(srcW * scale + 0.5), dh = (LONG)(srcH * scale + 0.5);
+    RECT dst{(LONG)(outW - dw) / 2, (LONG)(outH - dh) / 2, 0, 0};
+    dst.right = dst.left + dw;
+    dst.bottom = dst.top + dh;
+    return dst;
+}
+
 static bool fail(std::string &err, const char *what, HRESULT hr) {
     char buf[128];
     wsprintfA(buf, "%s failed (0x%08lx)", what, (unsigned long)hr);
@@ -130,11 +140,7 @@ bool Renderer::blit(ID3D11Texture2D *target, ID3D11Texture2D *nv12, UINT slice, 
     srcH = std::clamp(srcH, 2, (int)in.Height);
     RECT src{0, 0, srcW, srcH};
     // Fit inside the target, keeping the aspect ratio; the rest is the background colour.
-    double scale = std::min((double)out.Width / srcW, (double)out.Height / srcH);
-    LONG dw = (LONG)(srcW * scale + 0.5), dh = (LONG)(srcH * scale + 0.5);
-    RECT dst{(LONG)(out.Width - dw) / 2, (LONG)(out.Height - dh) / 2, 0, 0};
-    dst.right = dst.left + dw;
-    dst.bottom = dst.top + dh;
+    RECT dst = FitRect((int)out.Width, (int)out.Height, srcW, srcH);
     RECT full{0, 0, (LONG)out.Width, (LONG)out.Height};
     vctx_->VideoProcessorSetStreamSourceRect(vp_.Get(), 0, TRUE, &src);
     vctx_->VideoProcessorSetStreamDestRect(vp_.Get(), 0, TRUE, &dst);

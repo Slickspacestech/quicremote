@@ -143,7 +143,7 @@ if(QR_TRANSPORT AND WIN32)
   target_link_libraries(qr_upstream_media PUBLIC advapi32 d3d11 d3dcompiler dxgi shcore windowsapp mfplat mfuuid ole32 oleaut32 user32 gdi32)
 
   # ---- host: frame sources, the capture -> encode -> QUIC sender, qr_host ----
-  add_library(qr_host_core STATIC host/qr_source.cpp host/qr_sender.cpp)
+  add_library(qr_host_core STATIC host/qr_source.cpp host/qr_sender.cpp host/qr_input.cpp)
   target_include_directories(qr_host_core PUBLIC host)
   target_link_libraries(qr_host_core PUBLIC qr_transport qr_upstream_media qr_bench d2d1 dwrite)
   qr_strict(qr_host_core)

@@ -70,7 +70,7 @@ struct PtsEntry {
 } // namespace
 
 VideoSender::VideoSender(Session &s, uint64_t displayId, OpenSource open, const SenderConfig &cfg)
-    : s_(s), displayId_(displayId), open_(std::move(open)), cfg_(cfg) {
+    : s_(s), displayId_(displayId), open_(std::move(open)), cfg_(cfg), showCursor_(cfg.showCursor) {
     bitrate_ = std::clamp(cfg_.bitrate, cfg_.minBitrate, cfg_.maxBitrate);
     fps_ = std::max(1, cfg_.fps);
     stats_.bitrate = bitrate_;
@@ -323,6 +323,8 @@ void VideoSender::run() {
     int settle = 0, errors = 0;
     bool valid = false, dirty = false;
     SourceFrame frame;
+    std::string cursorShape; // as last sent to the viewer
+    int cursorVisible = -1;
     auto setError = [&](const std::string &e) {
         std::lock_guard lock(mu_);
         stats_.error = e;
@@ -375,7 +377,21 @@ void VideoSender::run() {
             }
         }
         SourceFrame f;
+        src->SetShowCursor(showCursor_);
         SourceResult r = src->Next(waitMs, f, err);
+        // The pointer's shape, for the viewer's own pointer (a text beam over text, a hand on a link).
+        if (const char *shape = src->CursorShape()) {
+            const int visible = src->CursorVisible() ? 1 : 0;
+            if (cursorShape != shape || cursorVisible != visible) {
+                cursorShape = shape;
+                cursorVisible = visible;
+                qr_msg m{};
+                m.type = QR_MSG_CURSOR;
+                m.u.cursor.shape = {(const uint8_t *)cursorShape.data(), cursorShape.size()};
+                m.u.cursor.visible = (uint64_t)visible;
+                s_.SendControl(m);
+            }
+        }
         if (r == SourceResult::Recreate) {
             src.reset();
             continue;

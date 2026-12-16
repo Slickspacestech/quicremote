@@ -43,15 +43,21 @@ public:
     std::unique_ptr<tv::Desktop> desk;
     UINT vendor = 0;
     SourceFrame last;
+    bool showCursor = true, cursorVisible = true;
 
     ID3D11Device *Device() const override { return desk->device(); }
     UINT Vendor() const override { return vendor; }
     int Width() const override { return desk->width(); }
     int Height() const override { return desk->height(); }
     const char *Name() const override { return desk->captureMode(); }
+    void SetShowCursor(bool show) override { showCursor = show; }
+    const char *CursorShape() const override { return desk->cursorShape(); }
+    bool CursorVisible() const override { return cursorVisible; }
 
     SourceResult Next(unsigned timeoutMs, SourceFrame &out, std::string &err) override {
-        switch (desk->captureFrame(timeoutMs, true, &err)) {
+        CURSORINFO ci{sizeof ci};
+        cursorVisible = GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING);
+        switch (desk->captureFrame(timeoutMs, showCursor, &err)) {
         case tv::CaptureResult::Frame:
             last.nv12 = desk->texture();
             last.nv12Data = desk->nv12Data();
