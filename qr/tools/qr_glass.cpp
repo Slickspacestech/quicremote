@@ -204,7 +204,10 @@ int main(int argc, char **argv) {
     bool found = false;
     int misses = 0;
     uint32_t lastValue = 0;
-    uint64_t composed = 0, stamps = 0, repeats = 0, unread = 0, lastPrint = now_us();
+    uint64_t composed = 0, stamps = 0, repeats = 0, unread = 0, implausible = 0, lastPrint = now_us();
+    // A misread that still passes the CRC (1 in 65,536) decodes to any time at all, so an age
+    // below the clock's error or over 10 s is a misread, not a measurement.
+    const double minAgeMs = -(double)rtt0 / 2000.0 - 5.0, maxAgeMs = 10000.0;
     const uint64_t start = lastPrint, end = start + (uint64_t)a.seconds * 1000000;
     std::vector<double> ages, window;
 
@@ -279,11 +282,15 @@ int main(int argc, char **argv) {
                     repeats++; // something else on screen changed; the stamp did not
                 } else {
                     lastValue = value;
-                    stamps++;
                     double age = qr_stamp_age_us(value, glassUs + clk.get()) / 1000.0;
-                    ages.push_back(age);
-                    window.push_back(age);
-                    if (csv) fprintf(csv, "%.3f,%.2f\n", (glassUs - start) / 1e6, age);
+                    if (age < minAgeMs || age > maxAgeMs) {
+                        implausible++;
+                    } else {
+                        stamps++;
+                        ages.push_back(age);
+                        window.push_back(age);
+                        if (csv) fprintf(csv, "%.3f,%.2f\n", (glassUs - start) / 1e6, age);
+                    }
                 }
             } else {
                 unread++;
@@ -296,7 +303,10 @@ int main(int argc, char **argv) {
         d.dup->ReleaseFrame();
         uint64_t now = now_us();
         if (now - lastPrint >= 2000000) {
-            if (window.empty())
+            if (window.empty() && stamps)
+                printf("no new stamp for 2 s (%llu screen updates)%s\n", (unsigned long long)composed,
+                       found ? "" : ": is the viewer still showing qr_stampwin's barcode?");
+            else if (window.empty())
                 printf("no stamp seen yet (%llu screen updates)%s\n", (unsigned long long)composed,
                        found ? "" : ": is qr_stampwin's barcode visible in the viewer?");
             else
@@ -316,6 +326,8 @@ int main(int argc, char **argv) {
     if (!ages.empty())
         printf("age        p50 %6.1f  p95 %6.1f  p99 %6.1f  max %6.1f ms\n", pct(ages, 0.5), pct(ages, 0.95), pct(ages, 0.99),
                pct(ages, 1.0));
+    if (implausible)
+        printf("misread    %llu stamp(s) decoded to an impossible time and were left out\n", (unsigned long long)implausible);
     printf("clock      offset %+.3f ms, error at most %.2f ms\n", off / 1000.0, rtt / 2000.0);
     closesocket(clk.s);
     WSACleanup();

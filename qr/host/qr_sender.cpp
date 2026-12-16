@@ -5,7 +5,9 @@
 #include "qr_h264.h"
 
 #include <windows.h>
+#include <dxgi.h>
 #include <roapi.h>
+#include <wrl/client.h>
 
 #include <algorithm>
 #include <chrono>
@@ -45,6 +47,21 @@ void sleep_us(HANDLE timer, uint64_t us) {
     std::this_thread::sleep_for(std::chrono::microseconds(us));
 }
 
+// Frame rates rate control steps through on a thin link, highest first.
+constexpr int kFpsSteps[] = {60, 30, 20, 15, 10};
+constexpr int kMinFps = 10;
+
+std::string AdapterName(ID3D11Device *dev) {
+    Microsoft::WRL::ComPtr<IDXGIDevice> dxgi;
+    Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+    DXGI_ADAPTER_DESC d{};
+    if (!dev || FAILED(dev->QueryInterface(IID_PPV_ARGS(&dxgi))) || FAILED(dxgi->GetAdapter(&adapter)) || FAILED(adapter->GetDesc(&d)))
+        return "an unknown GPU";
+    char name[256];
+    if (!WideCharToMultiByte(CP_UTF8, 0, d.Description, -1, name, sizeof name, nullptr, nullptr)) return "an unknown GPU";
+    return name;
+}
+
 struct PtsEntry {
     int64_t pts = -1;
     uint64_t captureUs = 0;
@@ -55,7 +72,9 @@ struct PtsEntry {
 VideoSender::VideoSender(Session &s, uint64_t displayId, OpenSource open, const SenderConfig &cfg)
     : s_(s), displayId_(displayId), open_(std::move(open)), cfg_(cfg) {
     bitrate_ = std::clamp(cfg_.bitrate, cfg_.minBitrate, cfg_.maxBitrate);
+    fps_ = std::max(1, cfg_.fps);
     stats_.bitrate = bitrate_;
+    stats_.fpsCap = fps_;
     windowStartUs_ = NowUs();
     thread_ = std::thread([this] { run(); });
 }
@@ -98,6 +117,14 @@ SenderStats VideoSender::Stats() {
     return stats_;
 }
 
+// The encoder was opened for cfg_.fps, and its one-frame rate-control buffer holds bitrate / fps.
+// Below that frame rate each picture may use the budget of the ones not sent, so the link still
+// carries about bitrate_.
+void VideoSender::applyBitrate(void *encoderPtr) {
+    if (auto *encoder = static_cast<tv::Encoder *>(encoderPtr))
+        encoder->setBitrate((int)std::min<int64_t>((int64_t)bitrate_ * std::max(1, cfg_.fps) / std::max(1, fps_), 100000000));
+}
+
 // Every 250 ms. Congestion is any of:
 //   - a standing queue: even the quickest frame waits well beyond the path's minimum RTT;
 //   - a picture held back by a full send pipe while frames still come back: the link
@@ -118,7 +145,15 @@ SenderStats VideoSender::Stats() {
 // stall shows; a stall delays packets, an overflowing queue drops them). If going back
 // brings the queue back within a second, the rate that was clean stays, and there are no such
 // restores for 20 s. Otherwise the rate climbs while the encoder uses most of its budget: 8% a
-// step for 5 s after a cut, 15% after that.
+// step for 5 s after a cut, 15% after that, 25% while well under what the link carried in the
+// last 30 s (a busy Wi-Fi or someone else's download passing).
+//
+// The encoder has a smallest picture for a given screen and motion, and asked for less it sends
+// that anyway: scrolling a page at 1440p it sent 1.7 Mbit/s at 30 pictures a second when asked
+// for 0.4, so the lower target only blurred the picture. A cut that leaves the encoder's output
+// well above the new rate lowers the frame rate instead (60, 30, 20, 15, 10), and at 10 the
+// rate stops at what the encoder makes. The frame rate goes back up a step once the pictures
+// being made would fit the budget at the higher rate.
 void VideoSender::adapt(uint64_t now, void *encoderPtr) {
     if (!cfg_.adapt || now - lastAdaptUs_ < 250000) return;
     auto *encoder = static_cast<tv::Encoder *>(encoderPtr);
@@ -148,6 +183,10 @@ void VideoSender::adapt(uint64_t now, void *encoderPtr) {
         sentPktsAtAdapt_ = ls.sentPackets;
     }
     const uint64_t rtt = haveStats && ls.rttUs ? ls.rttUs : 50000;
+    // What the encoder made, sent or not: new pictures only (a still resend is tiny).
+    const double producedBps = (double)producedBytes_ * 8 / secs;
+    const double perFrameBits = producedFrames_ ? (double)producedBytes_ * 8 / (double)producedFrames_ : 0;
+    producedBytes_ = producedFrames_ = 0;
     // A standing queue delays every frame, even the smallest sent into an idle moment; a
     // burst (a big frame) only delays itself and the few behind it. So: the quickest frame
     // of the last 250 ms, from SendFrame to its last byte acknowledged, against the path's
@@ -181,7 +220,11 @@ void VideoSender::adapt(uint64_t now, void *encoderPtr) {
     const bool holding = lastDecreaseUs_ && now - lastDecreaseUs_ < std::max<uint64_t>(400000, 3 * rtt);
     const bool congested = queueing || heavyLoss || longStall || behind;
     cleanWindows_ = !congested && !blocked && ackedFrames >= 3 ? cleanWindows_ + 1 : 0;
-    int next = bitrate_;
+    if (cleanWindows_ && (usedBps > goodBps_ || now - goodUs_ > 30000000)) {
+        goodBps_ = usedBps;
+        goodUs_ = now;
+    }
+    int next = bitrate_, nextFps = fps_;
     const char *why = nullptr;
     if (congested && !holding) {
         if (restoredUs_ && now - restoredUs_ < 1000000) {
@@ -199,6 +242,16 @@ void VideoSender::adapt(uint64_t now, void *encoderPtr) {
             if (usedBps > 0) target = std::min(target, usedBps * 0.85);
             next = std::max(cfg_.minBitrate, (int)std::max(target, bitrate_ * 0.7));
             why = queueing ? "queueing" : heavyLoss ? "heavy loss" : longStall ? "stalled" : "skipped captures";
+            if (perFrameBits > 0 && producedBps > 1.25 * next) {
+                nextFps = kMinFps;
+                for (int step : kFpsSteps)
+                    if (step <= fps_ && perFrameBits * step <= next) {
+                        nextFps = step;
+                        break;
+                    }
+                if (nextFps >= fps_) nextFps = fps_;
+                if (nextFps <= kMinFps) next = std::max(next, std::min(bitrate_, (int)(0.8 * producedBps)));
+            }
         }
         restoredUs_ = 0;
         lastDecreaseUs_ = now;
@@ -215,20 +268,33 @@ void VideoSender::adapt(uint64_t now, void *encoderPtr) {
         // A window that only settles a run of cuts can still climb. Under random loss the
         // cuts come every couple of seconds, and losing a window per cycle cost ~20% bitrate.
         if (!why && !blocked && !queueing && !heavyLoss && now - lastDecreaseUs_ > 1500000 && usedBps > 0.6 * bitrate_) {
-            const double step = now - lastDecreaseUs_ > 5000000 ? 1.15 : 1.08;
+            double step = now - lastDecreaseUs_ > 5000000 ? 1.15 : 1.08;
+            if (goodBps_ > 0 && now - goodUs_ < 30000000 && bitrate_ < 0.6 * goodBps_) step = 1.25;
             next = std::min(cfg_.maxBitrate, (int)(bitrate_ * step));
             why = "clean";
+        }
+        if (fps_ < cfg_.fps && cleanWindows_ >= 2 && now - fpsChangedUs_ > 1000000) {
+            int up = cfg_.fps;
+            for (int step : kFpsSteps)
+                if (step > fps_ && step < up) up = step;
+            if (perFrameBits * up <= 0.8 * next) nextFps = up;
         }
     }
     if (cfg_.logAdapt && why && next != bitrate_)
         std::fprintf(stderr, "adapt %.2f -> %.2f Mbit/s (%s; used %.2f, queue %.1f ms, rtt %.1f ms, lost %llu/%llu, blocked %llu)\n",
                      bitrate_ / 1e6, next / 1e6, why, usedBps / 1e6, queueUs / 1000.0, rtt / 1000.0, (unsigned long long)lostDelta,
                      (unsigned long long)sentDelta, (unsigned long long)blocked);
-    if (next != bitrate_) {
+    if (cfg_.logAdapt && nextFps != fps_)
+        std::fprintf(stderr, "adapt %d -> %d pictures/s (encoder made %.2f Mbit/s, %.0f kbit a picture, for %.2f)\n", fps_, nextFps,
+                     producedBps / 1e6, perFrameBits / 1e3, next / 1e6);
+    if (next != bitrate_ || nextFps != fps_) {
+        if (nextFps != fps_) fpsChangedUs_ = now;
         bitrate_ = next;
-        if (encoder) encoder->setBitrate(bitrate_);
+        fps_ = nextFps;
+        applyBitrate(encoder);
         std::lock_guard lock(mu_);
         stats_.bitrate = bitrate_;
+        stats_.fpsCap = fps_;
     }
 }
 
@@ -240,6 +306,8 @@ void VideoSender::run() {
     std::unique_ptr<tv::Encoder> enc;
     std::string impl;
     std::vector<std::string> failed;
+    int encodeFailures = 0;      // of the open encoder, in a row
+    uint64_t softwareSinceUs = 0; // when failures left this session on the software encoder
     PtsEntry ring[64];
     size_t ringWrite = 0;
     int64_t lastPts = 0;
@@ -263,6 +331,13 @@ void VideoSender::run() {
                 std::this_thread::sleep_for(std::chrono::milliseconds(500));
                 continue;
             }
+            if (cfg_.gpuThreadPriority) {
+                Microsoft::WRL::ComPtr<IDXGIDevice> dxgi;
+                HRESULT hr = src->Device() ? src->Device()->QueryInterface(IID_PPV_ARGS(&dxgi)) : E_NOINTERFACE;
+                if (SUCCEEDED(hr)) hr = dxgi->SetGPUThreadPriority(cfg_.gpuThreadPriority);
+                std::fprintf(stderr, "GPU thread priority %d: %s (0x%08lx)\n", cfg_.gpuThreadPriority, SUCCEEDED(hr) ? "set" : "refused",
+                             (unsigned long)hr);
+            }
             enc.reset();
             failed.clear();
             valid = dirty = false;
@@ -274,7 +349,7 @@ void VideoSender::run() {
         }
 
         uint64_t now = NowUs();
-        const uint64_t frameUs = 1000000u / (uint64_t)std::max(1, cfg_.fps);
+        const uint64_t frameUs = 1000000u / (uint64_t)std::max(1, fps_);
         // Hold to the frame rate on a fixed grid, not "an interval after the last picture": a
         // 100 Hz screen then gives 60 pictures a second (some 10 ms apart, some 20), not 50. A
         // picture that is owed (a keyframe, one waiting on the link) never waits for the grid.
@@ -342,14 +417,22 @@ void VideoSender::run() {
             continue;
         }
 
+        // A minute on the software encoder after hardware failures: try the hardware again.
+        if (enc && softwareSinceUs && now - softwareSinceUs > 60000000) {
+            failed.erase(std::remove_if(failed.begin(), failed.end(), [](const std::string &f) { return f.find("software") == std::string::npos; }),
+                         failed.end());
+            softwareSinceUs = 0;
+            enc.reset();
+        }
         if (!enc) {
             // The viewer asks for a keyframe whenever it loses its place, so periodic ones only
             // cost bandwidth: each is a burst several frames long that holds up the frames
             // behind it. One every two minutes stays as a backstop.
             tv::setH264GopFrames(cfg_.fps * 120);
             tv::setVbvFrames(cfg_.vbvFrames);
-            enc = frame.nv12 ? tv::selectEncoder(frame.nv12, src->Vendor(), tv::VideoCodec::H264, cfg_.fps, bitrate_, impl, failed, &err)
-                             : tv::selectSoftwareEncoder(src->Width(), src->Height(), tv::VideoCodec::H264, cfg_.fps, bitrate_, impl,
+            const int encBitrate = (int)std::min<int64_t>((int64_t)bitrate_ * std::max(1, cfg_.fps) / std::max(1, fps_), 100000000);
+            enc = frame.nv12 ? tv::selectEncoder(frame.nv12, src->Vendor(), tv::VideoCodec::H264, cfg_.fps, encBitrate, impl, failed, &err)
+                             : tv::selectSoftwareEncoder(src->Width(), src->Height(), tv::VideoCodec::H264, cfg_.fps, encBitrate, impl,
                                                          failed, &err);
             if (!enc) {
                 setError(err.empty() ? "no H.264 encoder" : err);
@@ -358,6 +441,9 @@ void VideoSender::run() {
                 continue;
             }
             key = true;
+            const bool software = impl.find("software") != std::string::npos;
+            if (software && !softwareSinceUs && !failed.empty()) softwareSinceUs = NowUs();
+            std::fprintf(stderr, "encoder %s; the screen is captured on %s\n", impl.c_str(), AdapterName(src->Device()).c_str());
             std::lock_guard lock(mu_);
             stats_.encoder = impl;
             stats_.error.clear();
@@ -394,6 +480,10 @@ void VideoSender::run() {
                 if (p.key) stats_.keyframes++;
                 if (e.repeat) stats_.repeats++;
                 else if (e.pts >= 0) encodeMs_.push_back((double)(t - e.captureUs) / 1000.0);
+                if (!e.repeat) {
+                    producedBytes_ += au.size();
+                    producedFrames_++;
+                }
                 windowFrames_++;
                 windowBytes_ += au.size();
             }
@@ -401,12 +491,20 @@ void VideoSender::run() {
         bool ok = frame.nv12 ? enc->encode(frame.nv12, pts, key, onPacket, &err, !dirty)
                              : enc->encodeNv12(frame.nv12Data, pts, key, onPacket, &err, !dirty);
         if (!ok) {
+            // A hardware encoder that fails once under load (a busy GPU, a driver hiccup) usually
+            // works again when reopened, which costs a keyframe. Ruling it out at the first
+            // failure left a 1440p session on the software encoder at 10 pictures a second.
+            std::fprintf(stderr, "encoder %s failed: %s\n", impl.c_str(), err.c_str());
             setError(err);
-            failed.push_back(impl);
+            if (impl.find("software") != std::string::npos || ++encodeFailures >= 3) {
+                failed.push_back(impl);
+                encodeFailures = 0;
+            }
             enc.reset();
             keyPending_ = true;
             continue;
         }
+        encodeFailures = 0;
         lastSentUs = now;
         if (dirty) nextCaptureUs = nextCaptureUs + frameUs > now ? nextCaptureUs + frameUs : now + frameUs;
         if (!dirty && settle > 0) settle--;

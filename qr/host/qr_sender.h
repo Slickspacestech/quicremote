@@ -29,11 +29,15 @@ struct SenderConfig {
     // (at 40 ms RTT the slowest 5% of frames dropped from 70 to 42 ms). 0 = upstream's half second.
     int vbvFrames = 1;
     bool logAdapt = false; // print each bitrate change and why, to stderr
+    // IDXGIDevice::SetGPUThreadPriority for the capture device (-7..7; 0 = leave it). Positive
+    // values need SeIncreaseBasePriorityPrivilege: the service has it, an elevated console can.
+    int gpuThreadPriority = 0;
 };
 
 struct SenderStats {
     std::string source, encoder, error;
     int width = 0, height = 0, bitrate = 0;
+    int fpsCap = 0; // the frame rate rate control allows now (below SenderConfig::fps on a thin link)
     uint64_t encoded = 0, repeats = 0, keyframes = 0, bytes = 0;
     uint64_t skipped = 0; // pictures replaced by a newer one before they could be sent
     uint64_t delivered = 0, undelivered = 0;
@@ -87,6 +91,14 @@ private:
     uint64_t restoredUs_ = 0, noRestoreUntilUs_ = 0;
     uint64_t lastAdaptUs_ = 0, lastDecreaseUs_ = 0, adaptBytes_ = 0, lostAtAdapt_ = 0, sentPktsAtAdapt_ = 0;
     uint64_t blocked_ = 0, blockedAtAdapt_ = 0; // capture-loop passes with a picture held back by the link
+    // Thin links (sender thread only). The encoder has a smallest picture for a given screen and
+    // motion and sends that whatever it is asked for, so below it the frame rate has to give.
+    int fps_ = 0;                                  // pictures a second allowed now
+    uint64_t fpsChangedUs_ = 0;
+    uint64_t producedBytes_ = 0, producedFrames_ = 0; // encoder output since the last adapt step
+    double goodBps_ = 0;                           // the most a clean window delivered lately
+    uint64_t goodUs_ = 0;                          // when goodBps_ was set
+    void applyBitrate(void *encoder);
 };
 
 } // namespace qr

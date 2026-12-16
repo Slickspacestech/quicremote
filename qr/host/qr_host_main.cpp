@@ -5,7 +5,12 @@
 //   qr_host [--source desktop|synthetic] [--port N | --relay H:P --token HEX]
 //           [--fps 60] [--bitrate 6000000] [--fixed-bitrate] [--size 1920x1080] [--no-stamp]
 //           [--max-bitrate 20000000] [--vbv-frames 1] [--capture-min-ms MS] [--source-fps N]
-//           [--once] [--seconds N] [--bbr] [--log-adapt]
+//           [--once] [--seconds N] [--bbr] [--log-adapt] [--gpu-priority normal|high|realtime]
+//
+// --gpu-priority: the GPU scheduling class of this process (D3DKMTSetProcessSchedulingPriorityClass)
+// and the capture device's GPU thread priority, so a game or a browser scrolling at 165 Hz does
+// not starve capture and encoding (OBS does the same when it runs elevated). high and realtime
+// need SeIncreaseBasePriorityPrivilege: run elevated, or as the service. Default normal.
 //
 // --capture-min-ms: the shortest interval Windows Graphics Capture may deliver frames at.
 // Default: half a frame interval, so a 100 or 144 Hz screen is not held to Windows' own
@@ -50,11 +55,36 @@ void KeepFineTimers() {
     timeBeginPeriod(1);
 }
 
+// D3DKMT_SCHEDULINGPRIORITYCLASS values (d3dkmthk.h is in the WDK, not the SDK).
+constexpr int kGpuClassNormal = 2, kGpuClassHigh = 4, kGpuClassRealtime = 5;
+
+// Returns what happened, for the log.
+std::string SetGpuPriority(const std::string &mode) {
+    if (mode == "normal") return "normal";
+    HANDLE token = nullptr;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token)) {
+        TOKEN_PRIVILEGES tp{};
+        tp.PrivilegeCount = 1;
+        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        if (LookupPrivilegeValueW(nullptr, SE_INC_BASE_PRIORITY_NAME, &tp.Privileges[0].Luid))
+            AdjustTokenPrivileges(token, FALSE, &tp, sizeof tp, nullptr, nullptr);
+        CloseHandle(token);
+    }
+    using SetClass = LONG(APIENTRY *)(HANDLE, int);
+    auto fn = reinterpret_cast<SetClass>(GetProcAddress(GetModuleHandleW(L"gdi32.dll"), "D3DKMTSetProcessSchedulingPriorityClass"));
+    if (!fn) return mode + " unavailable";
+    const LONG status = fn(GetCurrentProcess(), mode == "realtime" ? kGpuClassRealtime : kGpuClassHigh);
+    char buf[64];
+    std::snprintf(buf, sizeof buf, "%s (status 0x%08lx)", mode.c_str(), (unsigned long)status);
+    return status == 0 ? mode : std::string("refused: ") + buf;
+}
+
 struct Args {
     std::string source = "desktop", relay, token;
     int port = 0, fps = 60, bitrate = 6000000, maxBitrate = 20000000, vbvFrames = 1, seconds = 0, width = 1920, height = 1080;
     int sourceFps = 0;
     double captureMinMs = -1; // -1: half a frame interval
+    std::string gpuPriority = "normal";
     bool fixed = false, stamp = true, once = false, bbr = false, logAdapt = false;
 };
 
@@ -84,11 +114,13 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--seconds") a.seconds = atoi(v.c_str());
         else if (k == "--source-fps") a.sourceFps = atoi(v.c_str());
         else if (k == "--capture-min-ms") a.captureMinMs = atof(v.c_str());
+        else if (k == "--gpu-priority") a.gpuPriority = v;
         else if (k == "--size") {
             if (sscanf_s(v.c_str(), "%dx%d", &a.width, &a.height) != 2) return false;
         } else return false;
     }
-    return (a.source == "desktop" || a.source == "synthetic") && a.fps > 0 && a.fps <= 240 && a.sourceFps >= 0 && a.sourceFps <= 1000;
+    return (a.source == "desktop" || a.source == "synthetic") && a.fps > 0 && a.fps <= 240 && a.sourceFps >= 0 && a.sourceFps <= 1000 &&
+           (a.gpuPriority == "normal" || a.gpuPriority == "high" || a.gpuPriority == "realtime");
 }
 
 // CPU use of this process since the last call: total = share of the whole machine (what Task
@@ -204,6 +236,7 @@ struct Host : SessionHandler {
             cfg.maxBitrate = std::max(a.maxBitrate, a.bitrate);
             cfg.vbvFrames = a.vbvFrames;
             cfg.logAdapt = a.logAdapt;
+            cfg.gpuThreadPriority = a.gpuPriority == "normal" ? 0 : 7;
             // Phase 2: one display per viewer. A second SUBSCRIBE replaces the first; the old
             // sender is stopped by main, never here (its thread can't be joined in a callback).
             auto sender = std::make_shared<VideoSender>(s, id, open, cfg);
@@ -276,9 +309,11 @@ struct Host : SessionHandler {
             std::printf("cpu %.1f%% (%.0f%% of a core), waiting for a viewer\n", total, core);
         } else {
             SenderStats st = snd->Stats();
-            std::printf("%s %dx%d via %s | %.0f fps %.2f Mbit/s (target %.1f) | encode p50 %.1f p95 %.1f ms | ack p50 %.1f p95 %.1f ms | "
+            char cap[32] = "";
+            if (st.fpsCap && st.fpsCap < a.fps) std::snprintf(cap, sizeof cap, " (max %d)", st.fpsCap);
+            std::printf("%s %dx%d via %s | %.0f fps%s %.2f Mbit/s (target %.1f) | encode p50 %.1f p95 %.1f ms | ack p50 %.1f p95 %.1f ms | "
                         "skipped %llu | cpu %.1f%% (%.0f%% of a core)%s%s\n",
-                        st.source.c_str(), st.width, st.height, st.encoder.empty() ? "-" : st.encoder.c_str(), st.fps, st.mbps,
+                        st.source.c_str(), st.width, st.height, st.encoder.empty() ? "-" : st.encoder.c_str(), st.fps, cap, st.mbps,
                         st.bitrate / 1e6, st.encodeMsP50, st.encodeMsP95, st.ackMsP50, st.ackMsP95, (unsigned long long)st.skipped,
                         total, core, st.error.empty() ? "" : " | ", st.error.c_str());
         }
@@ -293,11 +328,13 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "usage: qr_host [--source desktop|synthetic] [--port N | --relay H:P --token HEX] [--fps 60]\n"
                              "               [--bitrate 6000000] [--fixed-bitrate] [--size 1920x1080] [--no-stamp] [--once]\n"
                              "               [--seconds N] [--bbr] [--log-adapt] [--max-bitrate 20000000]\n"
-                             "               [--vbv-frames 1] [--capture-min-ms MS] [--source-fps N]\n");
+                             "               [--vbv-frames 1] [--capture-min-ms MS] [--source-fps N]\n"
+                             "               [--gpu-priority normal|high|realtime]\n");
         return 2;
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     KeepFineTimers();
+    if (a.gpuPriority != "normal") std::printf("GPU priority: %s\n", SetGpuPriority(a.gpuPriority).c_str());
     tv::setCaptureMinUpdateInterval(a.captureMinMs < 0 ? 500000 / a.fps : (int)(a.captureMinMs * 1000));
     std::string err;
     Host host;
