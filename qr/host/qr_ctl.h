@@ -11,13 +11,22 @@
 //                                                  -> ok, session, port, fingerprint, version (service: checks
 //                                                     the host token, then asks the host to listen)
 //   op=session_end session=HEX                     -> ok                  (ends it: Elixir revoked it)
+//   op=sessions                                    -> ok, host (1 = the host is running), active,
+//                                                     ended (build 21: the agent polls it while a
+//                                                     platform session is open, to say when it ends)
 //
-// The host child understands op=status, op=listen (the service's checked session_start: session,
-// relay, relay_token, permissions, approval, tech) and op=end.
+// active is the platform sessions the host still has ("HEX,HEX"); ended is the ones that ended in
+// the last hour, newest last ("HEX:reason,HEX:reason"). A reason is one of kEndReasons. With
+// host=0 the host isn't running, so it has no sessions: they ended with it.
+//
+// The host child understands op=status, op=sessions, op=listen (the service's checked
+// session_start: session, relay, relay_token, permissions, approval, tech) and op=end.
 #pragma once
 #include <windows.h>
 
+#include <chrono>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <string>
 #include <vector>
@@ -43,6 +52,33 @@ inline CtlMsg CtlError(const std::string &why) { return {{"ok", "0"}, {"error", 
 
 std::string HexOf(const uint8_t *p, size_t n);
 bool BytesOfHex(const std::string &hex, std::vector<uint8_t> &out);
+
+// Why a platform session ended (op=sessions):
+//   viewer_gone        the technician's viewer closed or lost the connection
+//   no_viewer          nobody came through the relay in time
+//   ended_at_pc        the person at the PC clicked End session
+//   ended_by_platform  op=session_end
+//   denied             the person at the PC said no (Ask first), or nobody answered
+//   refused            the viewer's token was refused
+constexpr const char *kEndReasons[] = {"viewer_gone", "no_viewer", "ended_at_pc", "ended_by_platform", "denied", "refused"};
+
+// The ended list of op=sessions: the last kMax, none older than kKeep. Not thread-safe.
+class EndedSessions {
+  public:
+    using Clock = std::chrono::steady_clock;
+    static constexpr size_t kMax = 64;
+    static constexpr std::chrono::minutes kKeep{60};
+    void Add(const std::string &session, const std::string &reason, Clock::time_point now);
+    // "HEX:reason,HEX:reason", oldest first; what is older than kKeep is dropped first.
+    std::string List(Clock::time_point now);
+
+  private:
+    struct Item {
+        std::string session, reason;
+        Clock::time_point at;
+    };
+    std::deque<Item> items_;
+};
 
 // SDDL for SYSTEM, Administrators and, when given, one more SID (string form).
 std::wstring CtlSddl(const std::wstring &extraSid = L"");

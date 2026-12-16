@@ -4,6 +4,7 @@
 //   qr_ctl [--pipe NAME] op=status
 //   qr_ctl op=session_start host_token=@token.hex relay=relay.example:51822 relay_token=HEX
 //   qr_ctl op=session_end session=HEX
+//   qr_ctl op=sessions                   (what is open, what ended lately and why)
 //
 // KEY=@FILE reads the value from a file (whitespace trimmed). Prints the reply's lines; exits 0
 // when the reply says ok=1. The agent speaks the same protocol on \\.\pipe\QuicRemoteHost.

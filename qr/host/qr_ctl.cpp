@@ -54,6 +54,21 @@ int CtlParse(std::string &buf, CtlMsg &out) {
     return 1;
 }
 
+void EndedSessions::Add(const std::string &session, const std::string &reason, Clock::time_point now) {
+    items_.push_back({session, reason, now});
+    while (items_.size() > kMax) items_.pop_front();
+}
+
+std::string EndedSessions::List(Clock::time_point now) {
+    while (!items_.empty() && now - items_.front().at > kKeep) items_.pop_front();
+    std::string out;
+    for (const auto &i : items_) {
+        if (!out.empty()) out += ',';
+        out += i.session + ':' + i.reason;
+    }
+    return out;
+}
+
 bool CtlReadMsg(HANDLE h, std::string &buf, CtlMsg &out) {
     for (;;) {
         const int rc = CtlParse(buf, out);

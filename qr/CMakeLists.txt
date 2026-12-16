@@ -12,7 +12,7 @@ project(QuicRemoteCore LANGUAGES C CXX)
 
 # The test kit's build number is the minor version: bump it with each kit (status reports it,
 # so the platform knows what a PC's host can do).
-set(QR_VERSION "0.20.0")
+set(QR_VERSION "0.21.0")
 
 option(QR_BUILD_TESTS "Build QuicRemote core tests" ON)
 option(QR_ASAN "Build with AddressSanitizer" OFF)
@@ -300,6 +300,12 @@ if(QR_BUILD_TESTS)
     target_link_libraries(test_notice PRIVATE user32)
     qr_strict(test_notice)
     add_test(NAME test_notice COMMAND test_notice)
+
+    add_executable(test_ctl tests/test_ctl.cpp host/qr_ctl.cpp)
+    target_include_directories(test_ctl PRIVATE host)
+    target_link_libraries(test_ctl PRIVATE advapi32)
+    qr_strict(test_ctl)
+    add_test(NAME test_ctl COMMAND test_ctl)
 
     add_executable(test_files tests/test_files.cpp)
     target_link_libraries(test_files PRIVATE qr_common)

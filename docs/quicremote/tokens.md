@@ -160,12 +160,20 @@ agent ──pipe──▶ service (SYSTEM) ──inherited pipe──▶ qr_host
 - **`op=session_end`** `session=HEX` closes that session's viewer and its listener. The viewer
   gets an ERROR `QR_ERR_ENDED` ("the session was ended from the platform") 2 s before the close,
   says so, doesn't reconnect, and exits with code 0.
+- **`op=sessions`** (build 21) says which platform sessions are still open and which ended in
+  the last hour, and why: `active=HEX,HEX`, `ended=HEX:reason,HEX:reason`, `host=1` (`host=0`:
+  no host is running, so it has no sessions). The reasons are `viewer_gone`, `no_viewer`,
+  `ended_at_pc`, `ended_by_platform`, `denied` (Ask first said no, or nobody could be asked) and
+  `refused` (the viewer's token); a listener is in one list or the other, never neither. The
+  agent asks every 5 s while a session is open and tells the platform once it ends, so a session
+  that ends without the platform (the viewer closed, nobody came, End session on the PC) doesn't
+  stay open there.
 - **`op=status`** gives the version, the fingerprint, whether the service is managed, the host
   child's pid and session, and how many sessions and listeners the child has.
 - **The host child gets its own channel**: the service makes a SYSTEM-only, first-instance pipe
   under a random name, opens its client end inheritable, and passes it as `--control-handle`
   (the child inherits that handle and the certificate pipe and nothing else). The child takes
-  `op=listen` / `op=end` / `op=status` on it.
+  `op=listen` / `op=end` / `op=status` / `op=sessions` on it.
 - **A listener takes one viewer, for its own session.** The viewer's token must name the same
   session, and the host token's `permissions` and `approval` bound what the viewer gets. A
   listener nobody reaches within 45 s is closed, and so is one whose viewer left.
@@ -178,6 +186,11 @@ Through the real service on a test PC (2026-12-16, relay on loopback): a token f
 a viewer token used as a host token and the same host token used twice were refused, each with
 its own reason. The right one started a listener; a headless viewer came through the relay and
 got the lock screen at 2560x1440; `session_end` closed both.
+
+`op=sessions` on loopback (synthetic host, 2026-12-16): a viewer that left after 4 s gave
+`viewer_gone`, a viewer token for another PC `refused`, `op=end` `ended_by_platform`, and a
+session nobody reached `no_viewer` after 45 s. `ended_at_pc` and `denied` need the PC's own
+windows and wait for a test PC.
 
 ## Not built yet
 

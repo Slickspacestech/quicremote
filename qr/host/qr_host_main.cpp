@@ -313,9 +313,11 @@ struct Host : SessionHandler {
         uint64_t approval = QR_APPROVAL_UNATTENDED;    // from the host token: ASK wins over the viewer's
         std::chrono::steady_clock::time_point started;
         bool connected = false, ending = false;
+        std::string endReason; // kEndReasons; the first one set wins (reap picks one if none was)
     };
     static constexpr auto kListenerWait = std::chrono::seconds(45);
     std::vector<std::shared_ptr<Listener>> listeners; // under mu
+    EndedSessions ended;                              // under mu: op=sessions' ended list
     struct Entry {
         Session *s;
         std::map<uint64_t, std::shared_ptr<VideoSender>> senders; // by display id
@@ -360,7 +362,10 @@ struct Host : SessionHandler {
                         e.refused = true;
                         e.closeCode = QR_ERR_ENDED;
                         e.closeAt = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-                        if (e.via) e.via->ending = true;
+                        if (e.via) {
+                            e.via->ending = true;
+                            if (e.via->endReason.empty()) e.via->endReason = "ended_at_pc";
+                        }
                     }
                 std::printf("the person at the PC ended the session\n");
                 std::fflush(stdout);
@@ -543,6 +548,8 @@ struct Host : SessionHandler {
                 en.refused = true;
                 en.closeCode = code;
                 en.closeAt = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+                // A platform session has one viewer: refusing it ends the session.
+                if (en.via && en.via->endReason.empty()) en.via->endReason = code == QR_ERR_DENIED ? "denied" : "refused";
             }
     }
 
@@ -682,6 +689,18 @@ struct Host : SessionHandler {
                     {"managed", grants.HasKeys() ? "1" : "0"},
                     {"device_id", std::to_string(a.deviceId)}};
         }
+        if (op == "sessions") {
+            // A listener is listed until reap closes it, then it is in ended: never in neither.
+            std::lock_guard lock(mu);
+            std::string active;
+            size_t n = 0;
+            for (const auto &l : listeners) {
+                if (n++ == 200) break; // stays well inside kCtlMaxBytes
+                if (!active.empty()) active += ',';
+                active += HexOf(l->session.data(), 16);
+            }
+            return {{"ok", "1"}, {"host", "1"}, {"active", active}, {"ended", ended.List(std::chrono::steady_clock::now())}};
+        }
         if (op == "listen") {
             if (!grants.HasKeys()) return CtlError("this host has no platform key, so it takes no platform sessions");
             std::vector<uint8_t> sid, rtok;
@@ -729,6 +748,7 @@ struct Host : SessionHandler {
                 if (!memcmp(l->session.data(), sid.data(), 16)) {
                     found = true;
                     l->ending = true;
+                    if (l->endReason.empty()) l->endReason = "ended_by_platform";
                     // The viewer is told why, then closed 2 s later (as a refusal is): an
                     // immediate close would abort the ERROR still in flight.
                     const std::string why = "the session was ended from the platform";
@@ -1150,9 +1170,11 @@ struct Host : SessionHandler {
                     ++it;
                     continue;
                 }
-                std::printf("session %s: %s\n", HexOf(l->session.data(), 16).c_str(),
-                            nobody ? "no viewer came through the relay in time" : "over, its listener is closed");
+                const std::string reason = !l->endReason.empty() ? l->endReason : nobody ? "no_viewer" : "viewer_gone";
+                std::printf("session %s: %s (%s)\n", HexOf(l->session.data(), 16).c_str(),
+                            nobody ? "no viewer came through the relay in time" : "over, its listener is closed", reason.c_str());
                 std::fflush(stdout);
+                ended.Add(HexOf(l->session.data(), 16), reason, now);
                 stopping.push_back(l);
                 it = listeners.erase(it);
             }

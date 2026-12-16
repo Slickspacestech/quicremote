@@ -418,6 +418,17 @@ CtlMsg HandleRequest(const CtlMsg &req) {
             Log("session %s: the host refused: %s", session.c_str(), reply["error"].c_str());
         return reply;
     }
+    if (op == "sessions") {
+        // No host running = no sessions: they ended with it (a renewal or a new console user
+        // restarts it). The agent then says so to the platform.
+        {
+            std::lock_guard lock(gChildMu);
+            if (!gChildCtl) return {{"ok", "1"}, {"host", "0"}, {"active", ""}, {"ended", ""}};
+        }
+        CtlMsg reply;
+        if (!AskChild({{"op", "sessions"}}, reply, err)) return CtlError(err);
+        return reply;
+    }
     if (op == "session_end") {
         CtlMsg reply;
         if (!AskChild({{"op", "end"}, {"session", get("session")}}, reply, err)) return CtlError(err);
