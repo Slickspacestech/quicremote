@@ -1541,13 +1541,21 @@ int main(int argc, char **argv) {
         std::printf("%s", rx.Report().c_str());
         closeStatus = rx.CloseStatus();
         if (const uint64_t why = rx.Refused()) {
-            // Refused by the PC: say why, and don't knock again (a reconnect would get the same).
+            // Refused by the PC, or ended by the platform: say why, and don't knock again (a
+            // reconnect would get the same).
             std::string text = rx.RefusedWhy();
-            if (text.empty()) text = why == QR_ERR_DENIED ? "refused at the PC" : "the session token was not accepted";
-            std::fprintf(stderr, "the PC refused the session: %s\n", text.c_str());
-            if (hwnd) MessageBoxW(hwnd, widen("The PC refused the session:\n\n" + text).c_str(), L"QuicRemote", MB_OK | MB_ICONWARNING);
+            if (text.empty())
+                text = why == QR_ERR_DENIED  ? "refused at the PC"
+                       : why == QR_ERR_ENDED ? "the session was ended from the platform"
+                                             : "the session token was not accepted";
+            const bool ended = why == QR_ERR_ENDED;
+            std::fprintf(stderr, "%s: %s\n", ended ? "the session ended" : "the PC refused the session", text.c_str());
+            if (hwnd)
+                MessageBoxW(hwnd, widen(std::string(ended ? "The session ended:" : "The PC refused the session:") + "\n\n" + text).c_str(),
+                            L"QuicRemote", MB_OK | (ended ? MB_ICONINFORMATION : MB_ICONWARNING));
             quit = true;
-            rc = 5;
+            if (ended) everConnected = true; // a normal end: exit code 0
+            else rc = 5;
             break;
         }
         if (connected) {

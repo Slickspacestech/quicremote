@@ -116,7 +116,8 @@ enum {
     QR_ERR_VERSION = 2,
     QR_ERR_GRANT = 3, /* grant missing, bad signature, expired, used, wrong device */
     QR_ERR_DENIED = 4, /* refused at the PC (Ask first) */
-    QR_ERR_INTERNAL = 5
+    QR_ERR_INTERNAL = 5,
+    QR_ERR_ENDED = 6 /* ended by the platform: the session is over, don't reconnect */
 };
 
 typedef struct {

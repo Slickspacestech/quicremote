@@ -526,8 +526,9 @@ void Receiver::OnControl(Session &s, const qr_msg &m) {
     case QR_MSG_ERROR: {
         std::lock_guard lock(smu_);
         lastError_.assign((const char *)m.u.error.message.p, m.u.error.message.n);
-        // Refused (no token, a bad one, Ask first said no): the session is over, the PC closes it.
-        if (m.u.error.code == QR_ERR_GRANT || m.u.error.code == QR_ERR_DENIED) {
+        // Refused (no token, a bad one, Ask first said no) or ended by the platform: the session
+        // is over, the PC closes it.
+        if (m.u.error.code == QR_ERR_GRANT || m.u.error.code == QR_ERR_DENIED || m.u.error.code == QR_ERR_ENDED) {
             refusedWhy_ = lastError_;
             refused_ = m.u.error.code;
             finished_ = true;
@@ -640,7 +641,7 @@ std::string Receiver::RefusedWhy() {
 
 void Receiver::OnClosed(Session &, QUIC_STATUS st, uint64_t appError) {
     closeStatus_ = st;
-    if (!refused_ && (appError == QR_ERR_GRANT || appError == QR_ERR_DENIED)) refused_ = appError;
+    if (!refused_ && (appError == QR_ERR_GRANT || appError == QR_ERR_DENIED || appError == QR_ERR_ENDED)) refused_ = appError;
     connected_ = false;
     finished_ = true;
 }

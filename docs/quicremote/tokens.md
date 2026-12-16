@@ -124,7 +124,9 @@ agent ──pipe──▶ service (SYSTEM) ──inherited pipe──▶ qr_host
 - **`op=session_start`** `host_token=HEX relay=HOST:PORT relay_token=HEX`. The service checks the
   token (kind, device, time, signature) and uses it once, then asks the host child to listen. The
   reply has `session` and the relay's `port`.
-- **`op=session_end`** `session=HEX` closes that session's viewer and its listener.
+- **`op=session_end`** `session=HEX` closes that session's viewer and its listener. The viewer
+  gets an ERROR `QR_ERR_ENDED` ("the session was ended from the platform") 2 s before the close,
+  says so, doesn't reconnect, and exits with code 0.
 - **`op=status`** gives the fingerprint, whether the service is managed, the host child's pid and
   session, and how many sessions and listeners the child has.
 - **The host child gets its own channel**: the service makes a SYSTEM-only, first-instance pipe
@@ -149,4 +151,3 @@ got the lock screen at 2560x1440; `session_end` closed both.
 - **The agent's side:** an SSE `rd_session_start` / `rd_session_end` that the agent hands to the
   pipe, and the platform's context that signs both tokens and the relay tokens.
 - **The technician's name on the PC** (the privacy notice and a "connected" notice).
-- **A reason in the viewer when the platform ends a session** (it closes with code 0 now).

@@ -691,11 +691,19 @@ struct Host : SessionHandler {
                 if (!memcmp(l->session.data(), sid.data(), 16)) {
                     found = true;
                     l->ending = true;
+                    // The viewer is told why, then closed 2 s later (as a refusal is): an
+                    // immediate close would abort the ERROR still in flight.
+                    const std::string why = "the session was ended from the platform";
+                    qr_msg x{};
+                    x.type = QR_MSG_ERROR;
+                    x.u.error.code = QR_ERR_ENDED;
+                    x.u.error.message = {(const uint8_t *)why.data(), why.size()};
                     for (auto &e : sessions)
                         if (e.via == l && e.closeAt == std::chrono::steady_clock::time_point{}) {
+                            e.s->SendControl(x); // under mu, as the display updates are
                             e.refused = true;
-                            e.closeCode = 0;
-                            e.closeAt = std::chrono::steady_clock::now();
+                            e.closeCode = QR_ERR_ENDED;
+                            e.closeAt = std::chrono::steady_clock::now() + std::chrono::seconds(2);
                         }
                 }
             if (!found) return CtlError("no such session");
