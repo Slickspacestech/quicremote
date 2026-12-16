@@ -8,8 +8,8 @@
 //   op=status                                      -> ok, version, fingerprint, managed, device_id,
 //                                                     host_pid, host_session, sessions, listeners
 //   op=session_start host_token=HEX relay=H:P relay_token=HEX
-//                                                  -> ok, session, port   (service: checks the host
-//                                                     token, then asks the host to listen)
+//                                                  -> ok, session, port, fingerprint, version (service: checks
+//                                                     the host token, then asks the host to listen)
 //   op=session_end session=HEX                     -> ok                  (ends it: Elixir revoked it)
 //
 // The host child understands op=status, op=listen (the service's checked session_start: session,

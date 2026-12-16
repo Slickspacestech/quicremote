@@ -123,12 +123,14 @@ agent ──pipe──▶ service (SYSTEM) ──inherited pipe──▶ qr_host
   (`qr/host/qr_ctl.h`); a reply has `ok=1`, or `ok=0` and `error=`.
 - **`op=session_start`** `host_token=HEX relay=HOST:PORT relay_token=HEX`. The service checks the
   token (kind, device, time, signature) and uses it once, then asks the host child to listen. The
-  reply has `session` and the relay's `port`.
+  reply has `session`, the relay's `port`, the certificate `fingerprint` the viewer must pin, and
+  `version` (from build 18). The fingerprint changes whenever the service restarts or renews its
+  certificate, so the platform takes it from this reply, never from an earlier one.
 - **`op=session_end`** `session=HEX` closes that session's viewer and its listener. The viewer
   gets an ERROR `QR_ERR_ENDED` ("the session was ended from the platform") 2 s before the close,
   says so, doesn't reconnect, and exits with code 0.
-- **`op=status`** gives the fingerprint, whether the service is managed, the host child's pid and
-  session, and how many sessions and listeners the child has.
+- **`op=status`** gives the version, the fingerprint, whether the service is managed, the host
+  child's pid and session, and how many sessions and listeners the child has.
 - **The host child gets its own channel**: the service makes a SYSTEM-only, first-instance pipe
   under a random name, opens its client end inheritable, and passes it as `--control-handle`
   (the child inherits that handle and the certificate pipe and nothing else). The child takes
@@ -148,6 +150,7 @@ got the lock screen at 2560x1440; `session_end` closed both.
 
 ## Not built yet
 
-- **The agent's side:** an SSE `rd_session_start` / `rd_session_end` that the agent hands to the
-  pipe, and the platform's context that signs both tokens and the relay tokens.
+- **The platform's side:** the context that signs host and viewer tokens, picks the relay and
+  mints its tokens, and sends the agent `rd_session_start` / `rd_session_end` (the agent's side is
+  built: it checks that the pipe's server is the service's own process before sending a token).
 - **The technician's name on the PC** (the privacy notice and a "connected" notice).

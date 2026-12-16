@@ -10,6 +10,10 @@
 cmake_minimum_required(VERSION 3.24)
 project(QuicRemoteCore LANGUAGES C CXX)
 
+# The test kit's build number is the minor version: bump it with each kit (status reports it,
+# so the platform knows what a PC's host can do).
+set(QR_VERSION "0.18.0")
+
 option(QR_BUILD_TESTS "Build QuicRemote core tests" ON)
 option(QR_ASAN "Build with AddressSanitizer" OFF)
 option(QR_TRANSPORT "Build the msquic transport (fetches msquic)" ON)
@@ -27,6 +31,7 @@ if(MSVC)
   endforeach()
   add_compile_options(/utf-8 /permissive- $<$<COMPILE_LANGUAGE:CXX>:/GR-> $<$<COMPILE_LANGUAGE:CXX>:/EHs-c->)
   set(QR_WARNINGS /W4)
+  add_compile_definitions(QR_VERSION="${QR_VERSION}")
   add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE _WIN32_WINNT=0x0A00
                           $<$<COMPILE_LANGUAGE:CXX>:_HAS_EXCEPTIONS=0>)
   if(QR_ASAN)

@@ -161,7 +161,7 @@ std::mutex gChildMu;
 HANDLE gChildCtl = nullptr; // overlapped; ours to close when the child goes
 std::string gChildBuf;      // bytes read past the last reply
 DWORD gChildPid = 0, gChildSession = 0xFFFFFFFF;
-std::string gFingerprint;
+std::string gFingerprint; // under gChildMu: a renewed certificate changes it
 GrantVerifier *gGrants = nullptr; // the platform's keys, from --grant-key (none = unmanaged)
 uint64_t gDeviceId = 0;
 
@@ -362,9 +362,10 @@ CtlMsg HandleRequest(const CtlMsg &req) {
     const std::string op = get("op");
     std::string err;
     if (op == "status") {
-        CtlMsg r{{"ok", "1"}, {"fingerprint", gFingerprint}, {"managed", gGrants ? "1" : "0"}, {"device_id", std::to_string(gDeviceId)}};
+        CtlMsg r{{"ok", "1"}, {"version", QR_VERSION}, {"managed", gGrants ? "1" : "0"}, {"device_id", std::to_string(gDeviceId)}};
         {
             std::lock_guard lock(gChildMu);
+            r["fingerprint"] = gFingerprint;
             r["host_pid"] = std::to_string(gChildPid);
             r["host_session"] = gChildSession == 0xFFFFFFFF ? "" : std::to_string(gChildSession);
         }
@@ -403,6 +404,13 @@ CtlMsg HandleRequest(const CtlMsg &req) {
                       reply, err)) {
             Log("session %s: %s", session.c_str(), err.c_str());
             return CtlError(err);
+        }
+        if (reply["ok"] == "1") {
+            // The platform gives the viewer this pin. Read after the reply: the host that
+            // answered is the one this fingerprint belongs to (a renewal restarts it).
+            std::lock_guard lock(gChildMu);
+            reply["fingerprint"] = gFingerprint;
+            reply["version"] = QR_VERSION;
         }
         if (reply["ok"] == "1")
             Log("session %s for %s: listening through the relay %s", session.c_str(), tech.c_str(), get("relay").c_str());
@@ -563,7 +571,10 @@ void WINAPI ServiceMain(DWORD, LPWSTR *) {
     }
     uint64_t certMadeMs = GetTickCount64();
     Log("fingerprint %s", Hex(cert.sha256.data(), 32).c_str());
-    gFingerprint = Hex(cert.sha256.data(), 32);
+    {
+        std::lock_guard lock(gChildMu);
+        gFingerprint = Hex(cert.sha256.data(), 32);
+    }
 
     // Managed: the platform's keys and this PC's id come from the host's own arguments.
     GrantVerifier grants;
@@ -603,7 +614,9 @@ void WINAPI ServiceMain(DWORD, LPWSTR *) {
                 cert = std::move(fresh);
                 certMadeMs = now;
                 Log("certificate renewed: fingerprint %s; restarting the host", Hex(cert.sha256.data(), 32).c_str());
-                StopChild(child, childStop);
+                StopChild(child, childStop); // first: the old host must not answer with the new pin
+                std::lock_guard lock(gChildMu);
+                gFingerprint = Hex(cert.sha256.data(), 32);
             }
         }
         const DWORD active = WTSGetActiveConsoleSessionId();
