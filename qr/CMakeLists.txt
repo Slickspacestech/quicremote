@@ -12,7 +12,7 @@ project(QuicRemoteCore LANGUAGES C CXX)
 
 # The test kit's build number is the minor version: bump it with each kit (status reports it,
 # so the platform knows what a PC's host can do).
-set(QR_VERSION "0.25.0")
+set(QR_VERSION "0.26.0")
 
 option(QR_BUILD_TESTS "Build QuicRemote core tests" ON)
 option(QR_ASAN "Build with AddressSanitizer" OFF)
@@ -113,11 +113,11 @@ if(QR_TRANSPORT AND WIN32)
     IMPORTED_IMPLIB "${QR_MSQUIC_DIR}/lib/x64/msquic.lib"
     INTERFACE_INCLUDE_DIRECTORIES "${QR_MSQUIC_DIR}/include")
 
-  add_library(qr_transport STATIC transport/qr_quic.cpp transport/qr_cert.cpp transport/qr_relay_bind.cpp)
+  add_library(qr_transport STATIC transport/qr_quic.cpp transport/qr_cert.cpp transport/qr_relay_bind.cpp transport/qr_direct.cpp)
   target_include_directories(qr_transport PUBLIC transport)
   # BBR congestion control is a preview feature of the msquic API.
   target_compile_definitions(qr_transport PUBLIC QUIC_API_ENABLE_PREVIEW_FEATURES)
-  target_link_libraries(qr_transport PUBLIC qr_protocol msquic ws2_32 crypt32 bcrypt ncrypt)
+  target_link_libraries(qr_transport PUBLIC qr_protocol msquic ws2_32 iphlpapi crypt32 bcrypt ncrypt)
   qr_strict(qr_transport)
 
   # Every program that loads msquic gets the DLL next to it.
@@ -211,7 +211,7 @@ if(QR_TRANSPORT AND WIN32)
 
   # ---- viewer: decoder, renderer, session, QuicRemoteViewer ----
   add_library(qr_viewer_core STATIC viewer/qr_decoder.cpp viewer/qr_render.cpp viewer/qr_receiver.cpp viewer/qr_view.cpp
-                                    viewer/qr_audio_player.cpp)
+                                    viewer/qr_audio_player.cpp viewer/qr_direct_path.cpp)
   target_include_directories(qr_viewer_core PUBLIC viewer)
   target_link_libraries(qr_viewer_core PUBLIC qr_transport qr_common qr_bench opus d3d11 dxgi mfplat mfuuid wmcodecdspuuid ole32)
   qr_strict(qr_viewer_core)
@@ -286,6 +286,12 @@ if(QR_BUILD_TESTS)
     qr_strict(test_transport)
     qr_with_msquic(test_transport)
     add_test(NAME test_transport COMMAND test_transport)
+
+    add_executable(test_direct tests/test_direct.cpp)
+    target_link_libraries(test_direct PRIVATE qr_transport ws2_32)
+    qr_strict(test_direct)
+    qr_with_msquic(test_direct)
+    add_test(NAME test_direct COMMAND test_direct)
 
     add_executable(test_audio tests/test_audio.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../shared/TailOpus.c)
     target_include_directories(test_audio PRIVATE common ${CMAKE_CURRENT_SOURCE_DIR}/../shared)

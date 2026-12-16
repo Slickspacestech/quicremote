@@ -15,6 +15,9 @@ struct Endpoint {
     std::string text; // "ip:port" as given
 };
 
+// Starts Winsock for this process (once; the functions here call it themselves).
+void EnsureWinsock();
+
 // Resolves "host:port" or "[v6]:port".
 bool ResolveEndpoint(const std::string &hostport, Endpoint &out, std::string &err);
 

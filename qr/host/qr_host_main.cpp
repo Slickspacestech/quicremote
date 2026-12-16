@@ -9,7 +9,7 @@
 //           [--once] [--seconds N] [--bbr] [--log-adapt] [--gpu-priority normal|high|realtime]
 //           [--control | --secret HEX] [--log-input] [--copy-files PATH;PATH] [--log PATH]
 //           [--files-to DIR] [--no-bulk-pacing] [--displays-change S:N] [--audio-tone] [--no-encoder-warmup]
-//           [--no-notice]
+//           [--no-notice] [--no-direct]
 //   qr_host --install-service ARGS | --uninstall-service      (see qr_service.h)
 //
 // --control: let a viewer drive the mouse and keyboard, paste keystrokes, share the clipboard
@@ -24,6 +24,15 @@
 // a viewer's files in DIR instead, and allows files with the synthetic source too (benchmarks of
 // file transfers beside video). --no-bulk-pacing sends files with the old fixed 16 MB window
 // instead of pacing them by the round trip (A/B tests; see qr_bulk_pacer.h).
+//
+// Direct connections: a platform session that came through the relay may also try a direct one
+// (QR_PERM_DIRECT in its tokens; qr_wire.h PATHS, qr_direct.h). Asked by the viewer, the host
+// takes a fresh UDP port, learns where the relay sees it, punches towards the viewer's address,
+// lets that address in with the "QuicRemote host (direct)" firewall rule and listens on the port.
+// The viewer's second connection (HELLO caps QR_CAP_PATH, the same token) joins the session
+// beside the relayed one, which stays as the standby: the one the viewer last subscribed on
+// carries the picture. A direct listener nobody used goes after 20 s. --no-direct offers none;
+// --no-firewall leaves the rule alone (tests on one PC, where loopback needs none).
 //
 // Sound: a viewer with the secret may turn on the PC's sound (AUDIO); it is off at the start of
 // every session and nothing is captured until then (qr_audio_sender.h). --audio-tone sends a
@@ -55,6 +64,8 @@
 #include "qr_audio_sender.h"
 #include "qr_ask.h"
 #include "qr_ctl.h"
+#include "qr_direct.h"
+#include "qr_firewall.h"
 #include "qr_relay.h"
 #include "qr_grant.h"
 #include "qr_notice.h"
@@ -152,6 +163,8 @@ struct Args {
     int askSeconds = 45;       // Ask first: how long the PC's user has to answer
     bool noListen = false;     // no listener of its own: sessions only through op=listen (managed)
     bool noNotice = false;     // --no-notice: no "connected" notice on the PC
+    bool noDirect = false;     // --no-direct: platform sessions stay relayed (no PATHS)
+    bool noFirewall = false;   // --no-firewall: leave the direct rule alone (tests on one PC)
     uintptr_t controlHandle = 0; // from the service: its end of the control pipe (qr_ctl.h)
     std::string controlPipe;   // tests: serve the control protocol on this pipe name
     std::string platformFile;  // from the service: the platform's keys, device id and brand (qr_ctl.h)
@@ -178,6 +191,8 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--no-encoder-warmup") a.encoderWarmup = false;
         else if (k == "--no-listen") a.noListen = true;
         else if (k == "--no-notice") a.noNotice = true;
+        else if (k == "--no-direct") a.noDirect = true;
+        else if (k == "--no-firewall") a.noFirewall = true;
         else if (!val(v)) return false;
         else if (k == "--secret") a.secret = v;
         else if (k == "--device-id") a.deviceId = _strtoui64(v.c_str(), nullptr, 10);
@@ -328,9 +343,30 @@ struct Host : SessionHandler {
         std::array<uint8_t, 32> admitted{}; // SHA-256 of the viewer token let in (granted)
         bool rejoin = false;                // made again after the host restarted
         std::chrono::steady_clock::time_point lostAt{}; // its viewer's connection was lost (not closed by it)
+        // A direct path (PATHS): where the relay is and the host's token, for PROBE (expired is
+        // fine); the listener on a fresh port while one is offered, and what it lets in.
+        Endpoint relay;
+        std::vector<uint8_t> relayToken;
+        std::unique_ptr<Server> direct;
+        uint16_t directPort = 0;
+        uint64_t directAttempt = 0;
+        Endpoint directSeen;                         // where the relay sees directPort
+        std::vector<Endpoint> directLan;             // this PC's addresses on it, when on one site
+        std::vector<std::string> directAllowed;      // the viewer's addresses the firewall lets in
+        std::chrono::steady_clock::time_point directSince{};
+        bool directUsed = false;                     // a viewer was let in through it
+        bool preparing = false;                      // its thread is making one (under mu)
+        std::thread prep;                            // joined by reap or at exit, never under mu
     };
     static constexpr auto kListenerWait = std::chrono::seconds(45);
     static constexpr auto kRejoinWait = std::chrono::seconds(90);
+    static constexpr auto kDirectWait = std::chrono::seconds(20);
+    // Direct listeners taken from their session (unused, replaced, its connection gone): stopped
+    // by reap once no connection of theirs is left. Under mu.
+    std::vector<std::unique_ptr<Server>> retiredDirect;
+    std::mutex fwMu;             // one firewall update at a time (prep threads and the reaper); never inside mu
+    std::string directRuleError; // the last one logged, so a PC without the firewall says it once (fwMu)
+    bool directRuleTouched = false; // this host changed the direct rule: remove it at the end (fwMu)
     std::vector<std::shared_ptr<Listener>> listeners; // under mu
     EndedSessions ended;                              // under mu: op=sessions' ended list
     struct Entry {
@@ -354,7 +390,15 @@ struct Host : SessionHandler {
         bool hasGrant = false;
         std::array<uint8_t, 32> grantSha{};   // SHA-256 of its HELLO's token (the listener keeps it when granted)
         bool lost = false;                    // closed by the transport (timeout, unreachable), not by either end
+        bool direct = false;                  // came through its listener's direct server, not the relay
+        // Its sibling (the same viewer's other connection) carries the session: the viewer last
+        // subscribed there. Its clipboard sends nothing meanwhile.
+        std::shared_ptr<std::atomic<bool>> standby = std::make_shared<std::atomic<bool>>(false);
     };
+    // The same viewer's other connection of one session (a direct path beside the relayed one).
+    static bool siblings(const Entry &x, const Entry &y) {
+        return x.s != y.s && x.via && x.via == y.via && x.hasGrant && y.hasGrant && x.grantSha == y.grantSha;
+    }
     std::vector<Entry> sessions; // each held (Retain) until main drops it
     std::atomic<int> connections{0}, closedCount{0};
     std::unique_ptr<SessionNotice> sessionNotice; // the PC's "connected" notice (desktop source)
@@ -388,8 +432,14 @@ struct Host : SessionHandler {
                 std::printf("the person at the PC ended the session\n");
                 std::fflush(stdout);
             }
-            for (const auto &e : sessions)
-                if (e.perms && !e.refused) now.push_back({e.tech, (e.perms & QR_PERM_CONTROL) != 0, e.org});
+            for (size_t i = 0; i < sessions.size(); i++) {
+                const Entry &e = sessions[i];
+                if (!e.perms || e.refused) continue;
+                bool shown = false; // one viewer on two connections is one line
+                for (size_t j = 0; j < i; j++)
+                    if (sessions[j].perms && !sessions[j].refused && siblings(sessions[j], e)) shown = true;
+                if (!shown) now.push_back({e.tech, (e.perms & QR_PERM_CONTROL) != 0, e.org});
+            }
         }
         sessionNotice->Update(now, PrivacyOn());
     }
@@ -599,6 +649,7 @@ struct Host : SessionHandler {
                     e.via->lostAt = {};
                     e.via->rejoin = false; // let in (and asked, if Ask first) by this host
                 }
+                if (e.direct && e.via) e.via->directUsed = true;
                 Session *sp = &s;
                 if (perms & QR_PERM_CONTROL) {
                     std::map<uint64_t, RECT> rects;
@@ -607,7 +658,8 @@ struct Host : SessionHandler {
                 }
                 if (perms & QR_PERM_CLIPBOARD) {
                     e.clip = std::make_shared<ClipboardSync>(
-                        [sp](uint64_t id, uint64_t format, const std::vector<uint8_t> &data) {
+                        [sp, standby = e.standby](uint64_t id, uint64_t format, const std::vector<uint8_t> &data) {
+                            if (standby->load()) return; // its sibling sends it
                             qr_bulk b{QR_BULK_CLIPBOARD, id, format, 0};
                             sp->SendBulk(b, data.data(), data.size());
                         },
@@ -677,8 +729,11 @@ struct Host : SessionHandler {
         s.Retain(); // main releases it once the session is closed and its sender stopped
         std::lock_guard lock(mu);
         std::shared_ptr<Listener> via;
-        for (auto &l : listeners)
+        bool direct = false;
+        for (auto &l : listeners) {
             if (l->server.get() == s.owner) via = l;
+            if (l->direct && l->direct.get() == s.owner) via = l, direct = true;
+        }
         bool second = false;
         if (via) {
             for (const auto &e : sessions)
@@ -688,6 +743,7 @@ struct Host : SessionHandler {
         sessions.push_back({&s, {}});
         Entry &e = sessions.back();
         e.via = via;
+        e.direct = direct;
         // One viewer per platform session. Once one was let in, its HELLO decides instead: the
         // same viewer back from a lost connection this host hasn't noticed yet replaces it.
         const bool refuse = (second && !via->hasAdmitted) || (via && via->ending);
@@ -697,7 +753,7 @@ struct Host : SessionHandler {
             e.closeAt = std::chrono::steady_clock::now();
         }
         if (via)
-            std::printf("viewer connected through the relay for session %s%s\n", HexOf(via->session.data(), 16).c_str(),
+            std::printf("viewer connected %s for session %s%s\n", direct ? "directly" : "through the relay", HexOf(via->session.data(), 16).c_str(),
                         refuse && second ? ": refused, the session has its viewer"
                         : second         ? ": the session has a viewer, its HELLO decides"
                                          : "");
@@ -755,8 +811,9 @@ struct Host : SessionHandler {
             // connected: the ones whose viewer the host let in (its HELLO was granted).
             // rejoin (for the service, which takes it out): "HEX:port:sha,…", what it needs to make
             // a listener again in a restarted host; sha is empty until a viewer was let in.
+            // direct: the ones a direct connection carries now (the viewer subscribed on it).
             std::lock_guard lock(mu);
-            std::string active, connected, rejoin;
+            std::string active, connected, rejoin, direct;
             size_t n = 0;
             for (const auto &l : listeners) {
                 if (n++ == 100) break; // stays well inside kCtlMaxBytes
@@ -769,6 +826,12 @@ struct Host : SessionHandler {
                         connected += hex;
                         break;
                     }
+                for (const auto &e : sessions)
+                    if (e.via == l && e.direct && e.perms && !e.refused && !e.s->closed() && !e.standby->load() && !e.senders.empty()) {
+                        if (!direct.empty()) direct += ',';
+                        direct += hex;
+                        break;
+                    }
                 if (l->port && !l->ending) {
                     if (!rejoin.empty()) rejoin += ',';
                     rejoin += hex + ":" + std::to_string(l->port) + ":" + (l->hasAdmitted ? HexOf(l->admitted.data(), 32) : "");
@@ -778,6 +841,7 @@ struct Host : SessionHandler {
                     {"host", "1"},
                     {"active", active},
                     {"connected", connected},
+                    {"direct", direct},
                     {"rejoin", rejoin},
                     {"ended", ended.List(std::chrono::steady_clock::now())}};
         }
@@ -826,6 +890,8 @@ struct Host : SessionHandler {
             l->started = std::chrono::steady_clock::now();
             l->port = r.local_port;
             l->rejoin = rejoin;
+            l->relay = ep;
+            l->relayToken = rtok;
             if (admitted.size() == 32) {
                 l->hasAdmitted = true;
                 memcpy(l->admitted.data(), admitted.data(), 32);
@@ -880,6 +946,206 @@ struct Host : SessionHandler {
         return CtlError("unknown op \"" + op + "\"");
     }
 
+    // ---- Direct paths (PATHS): see the comment at the top and qr_direct.h ----
+
+    static std::wstring OwnProgram() {
+        wchar_t buf[MAX_PATH * 2];
+        const DWORD n = GetModuleFileNameW(nullptr, buf, (DWORD)(sizeof buf / sizeof buf[0]));
+        return n && n < sizeof buf / sizeof buf[0] ? std::wstring(buf, n) : std::wstring();
+    }
+
+    // The firewall lets in exactly the viewers of the direct listeners there are now, to their
+    // ports. Never under mu (COM). A host that may not change the firewall (run by hand, not
+    // elevated) says so once; a PC with the firewall off, or a rule of its own, needs none.
+    void updateDirectRule() {
+        if (a.noFirewall) return;
+        std::lock_guard fw(fwMu);
+        directRuleTouched = true;
+        std::vector<std::string> addrs;
+        std::vector<uint16_t> ports;
+        {
+            std::lock_guard lock(mu);
+            for (const auto &l : listeners) {
+                if (!l->direct || !l->directPort) continue;
+                ports.push_back(l->directPort);
+                for (const auto &x : l->directAllowed)
+                    if (std::find(addrs.begin(), addrs.end(), x) == addrs.end()) addrs.push_back(x);
+            }
+        }
+        std::string err, note;
+        if (!SetDirectRule(OwnProgram(), addrs, ports, err, note)) {
+            if (err != directRuleError) std::printf("firewall (direct): %s; a direct path may be blocked\n", err.c_str());
+            directRuleError = err;
+        } else {
+            directRuleError.clear();
+            if (!note.empty()) std::printf("firewall (direct): %s\n", note.c_str());
+        }
+        std::fflush(stdout);
+    }
+
+    // The answer to a PATHS: READY with where this host listens, or GIVE_UP.
+    static void sendPaths(Session &s, uint64_t attempt, uint64_t flags, const std::vector<qr_path> &paths) {
+        qr_msg r{};
+        r.type = QR_MSG_PATHS;
+        r.u.paths.attempt = attempt;
+        r.u.paths.flags = flags;
+        for (const auto &p : paths)
+            if (r.u.paths.path_count < QR_MAX_PATHS) r.u.paths.paths[r.u.paths.path_count++] = p;
+        s.SendControl(r);
+    }
+
+    // Under mu: the paths a READY offers for this listener's direct port.
+    static std::vector<qr_path> offered(const Listener &l) {
+        std::vector<qr_path> out;
+        for (const auto &e : l.directLan) out.push_back(PathOf(e, QR_PATH_LAN));
+        out.push_back(PathOf(l.directSeen, QR_PATH_PUBLIC));
+        return out;
+    }
+
+    // A viewer's PATHS (from a callback): the work goes to the listener's own thread, since it
+    // waits for the relay and the firewall.
+    void onPaths(Session &s, const qr_paths &m) {
+        std::shared_ptr<Listener> via;
+        uint64_t perms = 0;
+        bool direct = false;
+        {
+            std::lock_guard lock(mu);
+            for (const auto &e : sessions)
+                if (e.s == &s) via = e.via, perms = e.perms, direct = e.direct;
+        }
+        if (m.flags & QR_PATHS_GIVE_UP) { // the viewer stopped trying: its listener goes now
+            std::lock_guard lock(mu);
+            if (via && via->direct && via->directAttempt == m.attempt && !via->directUsed) {
+                std::printf("session %s: the viewer gave up on the direct listener on port %u\n", HexOf(via->session.data(), 16).c_str(),
+                            via->directPort);
+                std::fflush(stdout);
+                retiredDirect.push_back(std::move(via->direct));
+                via->directPort = 0;
+                via->directAllowed.clear();
+            }
+            return;
+        }
+        if (m.flags & QR_PATHS_READY) return; // a host's answer: not ours to take
+        if (!via || direct || !(perms & QR_PERM_DIRECT) || a.noDirect) {
+            sendPaths(s, m.attempt, QR_PATHS_GIVE_UP, {});
+            return;
+        }
+        std::vector<Endpoint> to;
+        for (uint32_t i = 0; i < m.path_count; i++) {
+            Endpoint e;
+            const uint64_t kind = m.paths[i].kind;
+            if ((kind == QR_PATH_PUBLIC || kind == QR_PATH_LAN) && EndpointOfPath(m.paths[i], e)) to.push_back(e);
+        }
+        const bool lan = (m.flags & QR_PATHS_SAME_SITE) != 0;
+        std::thread old;
+        {
+            std::lock_guard lock(mu);
+            if (via->preparing || via->ending) return; // one at a time: the viewer asks again later
+            if (lan && (!via->direct || via->directAttempt != m.attempt)) {
+                sendPaths(s, m.attempt, QR_PATHS_GIVE_UP, {});
+                return;
+            }
+            if (!lan && via->direct && via->directUsed) {
+                // The viewer asks again only when it isn't on its direct path: the one it had is
+                // dead to it (it moved back to the relay), so that connection goes now.
+                for (auto &e : sessions)
+                    if (e.s->owner == via->direct.get() && !e.s->closed() && !e.refused) {
+                        e.refused = true;
+                        e.closeCode = 0;
+                        e.closeAt = std::chrono::steady_clock::now();
+                    }
+                retiredDirect.push_back(std::move(via->direct));
+                via->directPort = 0;
+                via->directAllowed.clear();
+                std::printf("session %s: the viewer looks for a new direct path; the old one goes\n", HexOf(via->session.data(), 16).c_str());
+                std::fflush(stdout);
+            }
+            via->preparing = true;
+            old.swap(via->prep); // finished: preparing was false
+        }
+        if (old.joinable()) old.join();
+        s.Retain(); // the thread answers on it; released when it is done
+        std::thread t([this, via, sp = &s, attempt = m.attempt, to, lan] {
+            prepareDirect(via, *sp, attempt, to, lan);
+            sp->Release();
+        });
+        std::lock_guard lock(mu);
+        via->prep = std::move(t);
+    }
+
+    // The listener's thread. First (the viewer's public address): a fresh port, where the relay
+    // sees it, a punch towards the viewer, the firewall, a listener on it, READY. Then, only when
+    // both ends were seen at one public address (SAME_SITE), the viewer's LAN addresses get in too.
+    void prepareDirect(const std::shared_ptr<Listener> &via, Session &s, uint64_t attempt, const std::vector<Endpoint> &to, bool lan) {
+        const std::string sid = HexOf(via->session.data(), 16);
+        auto done = [&] {
+            std::lock_guard lock(mu);
+            via->preparing = false;
+        };
+        std::vector<std::string> theirs;
+        for (const auto &e : to) theirs.push_back(AddressText(e));
+        if (lan) {
+            std::vector<qr_path> paths;
+            {
+                std::lock_guard lock(mu);
+                for (const auto &x : theirs)
+                    if (via->directAllowed.size() < 8 && std::find(via->directAllowed.begin(), via->directAllowed.end(), x) == via->directAllowed.end())
+                        via->directAllowed.push_back(x);
+                paths = offered(*via);
+            }
+            updateDirectRule();
+            std::printf("session %s: the viewer's own network addresses may reach the direct listener too\n", sid.c_str());
+            std::fflush(stdout);
+            sendPaths(s, attempt, QR_PATHS_READY | QR_PATHS_SAME_SITE, paths);
+            done();
+            return;
+        }
+        std::string err;
+        DirectPort dp;
+        auto srv = std::make_unique<Server>();
+        const bool ok = PrepareDirectPort(via->relay, via->relayToken.data(), via->relayToken.size(), to, dp, err) &&
+                        srv->Start(cert, dp.localPort, this, ts, err);
+        if (!ok) {
+            std::printf("session %s: no direct path: %s\n", sid.c_str(), err.c_str());
+            std::fflush(stdout);
+            sendPaths(s, attempt, QR_PATHS_GIVE_UP, {});
+            done();
+            return;
+        }
+        bool sameSite = false;
+        for (const auto &e : to) sameSite |= SameAddress(e, dp.seen);
+        std::vector<qr_path> paths;
+        {
+            std::lock_guard lock(mu);
+            if (via->ending) {
+                retiredDirect.push_back(std::move(srv));
+                via->preparing = false;
+                return;
+            }
+            if (via->direct) retiredDirect.push_back(std::move(via->direct)); // an earlier try nobody used
+            via->direct = std::move(srv);
+            via->directPort = dp.localPort;
+            via->directAttempt = attempt;
+            via->directSeen = dp.seen;
+            via->directLan = sameSite ? LocalAddresses(dp.localPort) : std::vector<Endpoint>{};
+            via->directAllowed = theirs;
+            via->directSince = std::chrono::steady_clock::now();
+            via->directUsed = false;
+            paths = offered(*via);
+        }
+        updateDirectRule();
+        std::string list;
+        for (const auto &p : paths) {
+            Endpoint e;
+            if (EndpointOfPath(p, e)) list += (list.empty() ? "" : ", ") + EndpointText(e);
+        }
+        std::printf("session %s: direct listener on port %u (%s)%s\n", sid.c_str(), dp.localPort, list.c_str(),
+                    sameSite ? "; the viewer is on this PC's network" : "");
+        std::fflush(stdout);
+        sendPaths(s, attempt, QR_PATHS_READY | (sameSite ? QR_PATHS_SAME_SITE : 0), paths);
+        done();
+    }
+
     void OnControl(Session &s, const qr_msg &m) override {
         qr_msg r;
         memset(&r, 0, sizeof r);
@@ -899,14 +1165,19 @@ struct Host : SessionHandler {
             qr_token tok{};
             std::string tech, org;
             bool ask = false;
+            std::shared_ptr<Listener> helloVia; // the platform session's listener, if it came through one
             if (grants.HasKeys()) {
                 std::string why;
                 std::shared_ptr<Listener> via;
+                bool direct = false;
                 {
                     std::lock_guard lock(mu);
                     for (const auto &e : sessions)
-                        if (e.s == &s) via = e.via;
+                        if (e.s == &s) via = e.via, direct = e.direct;
                 }
+                helloVia = via;
+                // A direct path's connection says so: the viewer's other one (through the relay) stays.
+                const bool path = (m.u.hello.caps & QR_CAP_PATH) != 0;
                 // The viewer this listener let in, back after a lost connection or a restarted
                 // host: its own token, which may have expired since (everything else is checked).
                 uint8_t sha[32] = {};
@@ -932,8 +1203,9 @@ struct Host : SessionHandler {
                     }
                     // One viewer per session: a connection still open through this listener is,
                     // for the viewer that is back, its own old one, which this host hasn't seen
-                    // drop yet. It goes; anyone else is refused.
-                    bool taken = false;
+                    // drop yet. It goes; anyone else is refused. A direct path keeps the viewer's
+                    // connection that came the other way (relayed, or direct) as its sibling.
+                    bool taken = false, joined = false;
                     {
                         std::lock_guard lock(mu);
                         for (auto &e : sessions) {
@@ -946,6 +1218,12 @@ struct Host : SessionHandler {
                                 taken = true;
                                 continue;
                             }
+                            if (path && e.direct != direct) {
+                                std::printf("a direct path joins the session beside the viewer's %s connection\n",
+                                            e.direct ? "direct" : "relayed");
+                                joined = true;
+                                continue;
+                            }
                             e.refused = true; // answers nothing more; not "lost": the listener has its viewer
                             e.closeCode = 0;
                             e.closeAt = std::chrono::steady_clock::now();
@@ -956,7 +1234,7 @@ struct Host : SessionHandler {
                         refuse(s, QR_ERR_GRANT, "the session has its viewer", viewer);
                         break;
                     }
-                    if (back) std::printf("the viewer of session %s is back\n", HexOf(via->session.data(), 16).c_str());
+                    if (back && !joined) std::printf("the viewer of session %s is back\n", HexOf(via->session.data(), 16).c_str());
                     tok.permissions &= via->perms;
                     if (via->approval == QR_APPROVAL_ASK) tok.approval = QR_APPROVAL_ASK;
                 }
@@ -992,6 +1270,8 @@ struct Host : SessionHandler {
                 perms |= QR_PERM_FILES; // a benchmark: files beside the synthetic picture
             if (full && (a.source == "desktop" || a.audioTone)) perms |= QR_PERM_AUDIO;
             if (perms & QR_PERM_CONTROL) perms |= QR_PERM_PRIVACY; // whoever may drive the PC may blank it
+            // A session through the relay may look for a direct path too (PATHS), if its tokens say so.
+            if (helloVia && !a.noDirect && helloVia->relayToken.size() == QR_RELAY_TOKEN_LEN) perms |= QR_PERM_DIRECT;
             if (grants.HasKeys()) perms &= tok.permissions;    // never more than the platform allowed
             if (!ask) {
                 grant(s, perms, tech, org, viewer, user, folder);
@@ -1092,8 +1372,10 @@ struct Host : SessionHandler {
             // gets a new sender too (a fresh keyframe). Old senders are stopped by main, never here.
             auto sender = std::make_shared<VideoSender>(s, id, open, cfg);
             std::lock_guard lock(mu);
+            Entry *own = nullptr;
             for (auto &e : sessions)
                 if (e.s == &s) {
+                    own = &e;
                     if (mode == QR_SUBSCRIBE_ONLY) {
                         for (auto &kv : e.senders) retired.push_back(kv.second);
                         e.senders.clear();
@@ -1102,6 +1384,19 @@ struct Host : SessionHandler {
                     }
                     e.senders[id] = sender;
                 }
+            // The viewer subscribes on the connection that carries its session: the other one
+            // (a direct path's sibling) stops streaming and waits as the standby.
+            if (own) {
+                own->standby->store(false);
+                for (auto &e : sessions)
+                    if (siblings(e, *own) && !e.standby->exchange(true)) {
+                        for (auto &kv : e.senders) retired.push_back(kv.second);
+                        e.senders.clear();
+                        std::printf("session %s: carried by the viewer's %s connection now\n", HexOf(own->via->session.data(), 16).c_str(),
+                                    own->direct ? "direct" : "relayed");
+                        std::fflush(stdout);
+                    }
+            }
             break;
         }
         case QR_MSG_KEYFRAME_REQUEST:
@@ -1195,7 +1490,7 @@ struct Host : SessionHandler {
                 s.SendControl(x);
             };
             uint64_t perms = 0;
-            std::shared_ptr<void> hold;
+            std::shared_ptr<void> hold, siblingHold;
             {
                 std::lock_guard lock(mu);
                 for (auto &e : sessions)
@@ -1203,9 +1498,14 @@ struct Host : SessionHandler {
                         perms = e.perms;
                         if (!m.u.privacy.on) hold.swap(e.privacy);
                         else hold = e.privacy;
+                        // Off is off for the viewer: the hold its other connection took goes too.
+                        if (!m.u.privacy.on)
+                            for (auto &o : sessions)
+                                if (siblings(o, e) && o.privacy) siblingHold.swap(o.privacy);
                     }
             }
             if (!m.u.privacy.on) {
+                siblingHold.reset();
                 hold.reset(); // the last hold ends it (joins the privacy thread: never under mu)
                 state(QR_PRIVACY_OFF, PrivacyOn() ? "another technician still has privacy mode on" : "");
                 break;
@@ -1244,6 +1544,9 @@ struct Host : SessionHandler {
             else notice(s, "this session may not take files from the PC");
             break;
         }
+        case QR_MSG_PATHS:
+            onPaths(s, m.u.paths);
+            break;
         case QR_MSG_PING:
             r.type = QR_MSG_PONG;
             r.u.ping.timestamp_us = m.u.ping.timestamp_us;
@@ -1292,8 +1595,17 @@ struct Host : SessionHandler {
             for (size_t i = 0; i < sessions.size();) {
                 if (sessions[i].s->closed()) {
                     const Entry &e = sessions[i];
+                    // Its other connection (a direct path's sibling) still carries the viewer.
+                    bool sibling = false;
+                    for (const auto &o : sessions)
+                        if (siblings(o, e) && !o.s->closed() && o.perms && !o.refused) sibling = true;
+                    if (sibling) {
+                        std::printf("session %s: the viewer's %s connection is gone; its %s one goes on\n",
+                                    HexOf(e.via->session.data(), 16).c_str(), e.direct ? "direct" : "relayed", e.direct ? "relayed" : "direct");
+                        std::fflush(stdout);
+                    }
                     // A viewer that was in and lost its connection may come back (kRejoinWait).
-                    if (e.lost && e.perms && !e.refused && e.via && !e.via->ending && e.via->hasAdmitted &&
+                    if (!sibling && e.lost && e.perms && !e.refused && e.via && !e.via->ending && e.via->hasAdmitted &&
                         e.via->lostAt == std::chrono::steady_clock::time_point{}) {
                         e.via->lostAt = now;
                         std::printf("session %s: its viewer lost the connection; waiting up to %lld s for it to come back\n",
@@ -1321,9 +1633,38 @@ struct Host : SessionHandler {
         }
         done.clear(); // drops their hold on a listener too
         std::vector<std::shared_ptr<Listener>> stopping;
+        std::vector<std::unique_ptr<Server>> stopDirect;
+        bool directChanged = false;
         {
             std::lock_guard lock(mu);
             const auto now = std::chrono::steady_clock::now();
+            // A direct listener goes once nobody used it for kDirectWait, or its connection is gone.
+            for (auto &l : listeners) {
+                if (!l->direct || l->preparing) continue;
+                bool live = false;
+                for (const auto &e : sessions)
+                    if (e.s->owner == l->direct.get()) live = true;
+                if ((l->directUsed && !live) || (!l->directUsed && !live && now - l->directSince > kDirectWait)) {
+                    std::printf("session %s: direct listener on port %u closed (%s)\n", HexOf(l->session.data(), 16).c_str(), l->directPort,
+                                l->directUsed ? "its connection is gone" : "nobody came");
+                    std::fflush(stdout);
+                    retiredDirect.push_back(std::move(l->direct));
+                    l->directPort = 0;
+                    l->directAllowed.clear();
+                    directChanged = true;
+                }
+            }
+            for (auto it = retiredDirect.begin(); it != retiredDirect.end();) {
+                bool live = false;
+                for (const auto &e : sessions)
+                    if (e.s->owner == it->get()) live = true;
+                if (live) {
+                    ++it;
+                } else {
+                    stopDirect.push_back(std::move(*it));
+                    it = retiredDirect.erase(it);
+                }
+            }
             for (auto it = listeners.begin(); it != listeners.end();) {
                 const auto &l = *it;
                 bool live = false;
@@ -1351,11 +1692,21 @@ struct Host : SessionHandler {
                             reason.c_str());
                 std::fflush(stdout);
                 ended.Add(HexOf(l->session.data(), 16), reason, now);
+                l->ending = true; // its thread making a direct listener gives it up
+                if (l->direct) {
+                    stopDirect.push_back(std::move(l->direct));
+                    directChanged = true;
+                }
                 stopping.push_back(l);
                 it = listeners.erase(it);
             }
         }
-        for (auto &l : stopping) l->server->Stop(); // outside mu: it waits for msquic
+        for (auto &l : stopping) {
+            l->server->Stop(); // outside mu: it waits for msquic
+            if (l->prep.joinable()) l->prep.join(); // before the listener can go
+        }
+        for (auto &d : stopDirect) d->Stop();
+        if (directChanged && !a.noDirect) updateDirectRule();
     }
 
     void printStats(CpuMeter &cpu) {
@@ -1365,10 +1716,12 @@ struct Host : SessionHandler {
         std::shared_ptr<AudioSender> au;
         {
             std::lock_guard lock(mu);
-            if (!sessions.empty()) {
-                snds = sessions.front().senders;
-                au = sessions.front().audio;
-            }
+            for (const auto &e : sessions) // the connection carrying the picture (not a standby)
+                if (!e.senders.empty() || &e == &sessions.back()) {
+                    snds = e.senders;
+                    au = e.audio;
+                    break;
+                }
         }
         // Idle: once, then every 10 minutes (the service's host runs for days; its log is a file).
         if (snds.empty() && idleReports++ % 300 == 0) std::printf("cpu %.1f%% (%.0f%% of a core), waiting for a viewer\n", total, core);
@@ -1451,7 +1804,8 @@ int main(int argc, char **argv) {
                              "               [--vbv-frames 1] [--capture-min-ms MS] [--source-fps N]\n"
                              "               [--gpu-priority normal|high|realtime] [--control | --secret HEX] [--log-input]\n"
                              "               [--copy-files PATH;PATH] [--device-id N --grant-key HEX [--grant-key HEX]]\n"
-                             "               [--platform-file PATH] [--control-pipe NAME] [--no-notice]\n");
+                             "               [--platform-file PATH] [--control-pipe NAME] [--no-notice] [--no-direct]\n"
+                             "               [--no-firewall]\n");
         return 2;
     }
     if (!a.log.empty()) LogTo(a.log);
@@ -1649,10 +2003,18 @@ int main(int argc, char **argv) {
             host.retired.clear();
         }
         std::vector<std::shared_ptr<Host::Listener>> listeners;
+        std::vector<std::unique_ptr<Server>> direct;
         {
             std::lock_guard lock(host.mu);
             listeners.swap(host.listeners);
+            direct.swap(host.retiredDirect);
+            for (auto &l : listeners) {
+                l->ending = true;
+                if (l->direct) direct.push_back(std::move(l->direct));
+            }
         }
+        for (auto &l : listeners)
+            if (l->prep.joinable()) l->prep.join();
         for (auto &e : left) {
             e.ask.reset(); // before the release: the prompt's thread may still use the session
             e.input.reset();
@@ -1663,6 +2025,16 @@ int main(int argc, char **argv) {
             e.privacy.reset();
             e.senders.clear();
             e.s->Release();
+        }
+        for (auto &d : direct) d->Stop();
+        {
+            std::lock_guard lock(host.mu); // a thread that was making one may have left it there
+            direct.swap(host.retiredDirect);
+        }
+        for (auto &d : direct) d->Stop();
+        if (!a.noDirect && !a.noFirewall) {
+            std::lock_guard fw(host.fwMu);
+            if (host.directRuleTouched) RemoveDirectRule();
         }
     }
     if (control.joinable()) {

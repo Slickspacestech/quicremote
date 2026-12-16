@@ -19,6 +19,19 @@ int qr_relay_build_bind(uint8_t out[QR_RELAY_BIND_LEN], const uint8_t nonce[8], 
     return 0;
 }
 
+int qr_relay_build_probe(uint8_t out[QR_RELAY_PROBE_LEN], const uint8_t nonce[8], const uint8_t *token,
+                         size_t token_len) {
+    if (qr_relay_build_bind(out, nonce, token, token_len) != 0) return -1;
+    out[3] = QR_RELAY_PROBE;
+    return 0;
+}
+
+void qr_relay_build_punch(uint8_t out[QR_RELAY_PUNCH_LEN], const uint8_t nonce[8]) {
+    memcpy(out, kMagic, 3);
+    out[3] = QR_RELAY_PUNCH;
+    memcpy(out + 4, nonce, 8);
+}
+
 int qr_relay_parse_reply(const uint8_t *buf, size_t n, qr_relay_reply *out) {
     if (!buf || !out || !qr_relay_is_control(buf, n)) return -1;
     memset(out, 0, sizeof *out);
@@ -34,6 +47,13 @@ int qr_relay_parse_reply(const uint8_t *buf, size_t n, qr_relay_reply *out) {
         memcpy(out->nonce, buf + 4, 8);
         out->code = buf[12];
         return 0;
+    }
+    if (buf[3] == QR_RELAY_SEEN && n == QR_RELAY_SEEN_LEN && (buf[12] == 4 || buf[12] == 6)) {
+        memcpy(out->nonce, buf + 4, 8);
+        out->family = buf[12];
+        memcpy(out->addr, buf + 13, 16);
+        out->port = (uint16_t)(buf[29] << 8 | buf[30]);
+        return out->port ? 0 : -1;
     }
     return -1;
 }

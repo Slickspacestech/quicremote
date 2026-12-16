@@ -50,7 +50,7 @@ struct Receiver::Stream {
 };
 
 Receiver::Receiver(const ViewerOptions &o, ID3D11Device *dev, PictureSink *sink)
-    : o_(o), dev_(dev), sink_(sink), showRemoteCursor_(o.showRemoteCursor), shareClipboard_(o.shareClipboard) {
+    : o_(o), dev_(dev), sink_(sink), parked_(o.parked), showRemoteCursor_(o.showRemoteCursor), shareClipboard_(o.shareClipboard) {
     dev_->GetImmediateContext(&ctx_);
 }
 
@@ -111,16 +111,88 @@ void Receiver::Stop() {
     stopStreams(all);
 }
 
-void Receiver::stopStreams(std::vector<std::shared_ptr<Stream>> &dropped) {
+void Receiver::stopStreams(std::vector<std::shared_ptr<Stream>> &dropped, bool forget) {
     for (auto &st : dropped) {
         st->stop = true;
         st->qcv.notify_all();
     }
     for (auto &st : dropped) {
         if (st->thread.joinable()) st->thread.join();
-        if (sink_) sink_->Forget(st->id);
+        if (sink_ && forget) sink_->Forget(st->id);
     }
     dropped.clear();
+}
+
+void Receiver::makeClipboard(Session &s) {
+    if (!(perms_ & QR_PERM_CLIPBOARD) || clip_) return;
+    Session *sp = &s;
+    clip_ = std::make_unique<ClipboardSync>(
+        [sp](uint64_t id, uint64_t format, const std::vector<uint8_t> &data) {
+            qr_bulk b{QR_BULK_CLIPBOARD, id, format, 0};
+            sp->SendBulk(b, data.data(), data.size());
+        },
+        [this](const std::string &t) { note(t, 8000000); }, "the PC", false);
+    // Only what is copied from now on: connecting must not replace what the person at
+    // the PC has copied (files they are about to hand over, say).
+    clip_->SetEnabled(shareClipboard_);
+}
+
+void Receiver::Park() {
+    if (parked_.exchange(true)) return;
+    if (soundOn_) SetSound(false); // tells the PC on this connection, stops the player
+    std::unique_ptr<ClipboardSync> clip;
+    {
+        std::lock_guard lock(xmu_);
+        clip.swap(clip_);
+    }
+    clip.reset();
+    std::vector<std::shared_ptr<Stream>> all;
+    {
+        std::lock_guard lock(stmu_);
+        all.swap(streams_);
+        streamCount_ = 0;
+    }
+    stopStreams(all, false); // the windows keep the picture until the other connection's arrive
+}
+
+CarryOn Receiver::State() {
+    CarryOn c;
+    c.displays = Shown();
+    c.sound = soundOn_;
+    c.privacy = privacyOn_;
+    c.showRemoteCursor = showRemoteCursor_;
+    c.shareClipboard = shareClipboard_;
+    return c;
+}
+
+void Receiver::Resume(const CarryOn &c) {
+    if (!session_ || !Welcomed()) return;
+    parked_ = false;
+    shareClipboard_ = c.shareClipboard;
+    {
+        std::lock_guard lock(xmu_);
+        makeClipboard(*session_);
+    }
+    // The displays it had, else (unplugged meanwhile) the primary.
+    std::vector<uint64_t> ids = c.displays;
+    if (!Show(ids)) {
+        ids.clear();
+        for (const auto &d : Displays())
+            if (d.primary) ids.push_back(d.id);
+        if (ids.empty() && !Displays().empty()) ids.push_back(Displays().front().id);
+        Show(ids);
+    }
+    SetShowRemoteCursor(c.showRemoteCursor);
+    if (c.sound && CanHearSound()) SetSound(true);
+    if (c.privacy && CanUsePrivacy()) SetPrivacy(true);
+    if (o_.notify) PostMessageW(o_.notify, kMsgPermissions, 0, 0);
+}
+
+std::vector<qr_paths> Receiver::TakePaths() {
+    std::lock_guard lock(smu_);
+    std::vector<qr_paths> out;
+    out.swap(pathsIn_);
+    return out;
 }
 
 void Receiver::OnConnected(Session &s) {
@@ -133,6 +205,7 @@ void Receiver::OnConnected(Session &s) {
     m.u.hello.viewer_name.n = o_.name.size();
     m.u.hello.grant.p = o_.grant.data();
     m.u.hello.grant.n = o_.grant.size();
+    m.u.hello.caps = o_.caps;
     s.SendControl(m);
 }
 
@@ -386,6 +459,7 @@ void Receiver::OnControl(Session &s, const qr_msg &m) {
                         st->displayH = d.height;
                     }
         }
+        if (parked_) break; // the connection carrying the session tells the windows
         std::string list;
         for (const auto &d : next) list += (list.empty() ? "" : ", ") + std::to_string(d.width) + "x" + std::to_string(d.height);
         note("the PC's displays changed: " + (list.empty() ? std::string("none") : list), 6000000);
@@ -409,23 +483,16 @@ void Receiver::OnControl(Session &s, const qr_msg &m) {
         perms_ = w.permissions;
         {
             std::lock_guard lock(xmu_);
-            Session *sp = &s;
             auto say = [this](const std::string &t) { note(t, 8000000); };
-            if ((w.permissions & QR_PERM_CLIPBOARD) && !clip_) {
-                clip_ = std::make_unique<ClipboardSync>(
-                    [sp](uint64_t id, uint64_t format, const std::vector<uint8_t> &data) {
-                        qr_bulk b{QR_BULK_CLIPBOARD, id, format, 0};
-                        sp->SendBulk(b, data.data(), data.size());
-                    },
-                    say, "the PC", false);
-                // Only what is copied from now on: connecting must not replace what the person at
-                // the PC has copied (files they are about to hand over, say).
-                clip_->SetEnabled(shareClipboard_);
-            }
+            if (!parked_) makeClipboard(s);
             if ((w.permissions & QR_PERM_FILES) && !filesOut_) {
                 filesOut_ = std::make_unique<FileSender>(s, true, say, false);
                 filesIn_ = std::make_unique<FileReceiver>(s, say, false); // closed until asked
             }
+        }
+        if (parked_) { // a direct path's connection: the owner moves the session here (Resume)
+            if (o_.notify) PostMessageW(o_.notify, kMsgPermissions, 0, 0);
+            break;
         }
         // What to show first: the ones asked for, else the primary; then, for every display, the
         // others in WELCOME's order. The first is the main window's.
@@ -456,6 +523,7 @@ void Receiver::OnControl(Session &s, const qr_msg &m) {
         break;
     }
     case QR_MSG_AUDIO_STATE: {
+        if (parked_) break; // its sound was turned off here; the other connection has it
         const qr_audio_state &a = m.u.audio_state;
         std::string why((const char *)a.message.p, a.message.n);
         if (a.state == QR_AUDIO_ON) {
@@ -469,6 +537,7 @@ void Receiver::OnControl(Session &s, const qr_msg &m) {
         break;
     }
     case QR_MSG_PRIVACY_STATE: {
+        if (parked_) break;
         const qr_privacy_state &p = m.u.privacy_state;
         std::string why((const char *)p.message.p, p.message.n);
         const bool was = privacyOn_.exchange(p.state == QR_PRIVACY_ON);
@@ -487,7 +556,7 @@ void Receiver::OnControl(Session &s, const qr_msg &m) {
             std::lock_guard lock(smu_);
             cursorShape_.assign((const char *)m.u.cursor.shape.p, m.u.cursor.shape.n);
         }
-        if (o_.notify) PostMessageW(o_.notify, kMsgCursor, 0, 0);
+        if (o_.notify && !parked_) PostMessageW(o_.notify, kMsgCursor, 0, 0);
         break;
     }
     case QR_MSG_TYPE_DONE: {
@@ -510,9 +579,15 @@ void Receiver::OnControl(Session &s, const qr_msg &m) {
         note("the PC: " + text, 12000000);
         break;
     }
+    case QR_MSG_PATHS: {
+        std::lock_guard lock(smu_);
+        if (pathsIn_.size() < 16) pathsIn_.push_back(m.u.paths);
+        break;
+    }
     case QR_MSG_PONG: {
         uint64_t now = NowUs();
         if (m.u.ping.timestamp_us > now) break;
+        lastPongUs_ = now;
         uint64_t rtt = now - m.u.ping.timestamp_us;
         std::lock_guard lock(smu_);
         rtts_.push_back(rtt);
@@ -647,7 +722,7 @@ void Receiver::OnClosed(Session &, QUIC_STATUS st, uint64_t appError) {
 }
 
 void Receiver::SendPing() {
-    if (!sink_ && displaysChanged_.exchange(false)) {
+    if (!sink_ && !parked_ && displaysChanged_.exchange(false)) {
         // Keep the displays still there; with every display asked for, add the new ones; with
         // none left, the main one.
         const auto known = Displays();

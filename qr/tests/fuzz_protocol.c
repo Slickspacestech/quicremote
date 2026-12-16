@@ -76,7 +76,7 @@ static size_t seed(uint8_t *buf, size_t cap, int which) {
     qr_msg m;
     memset(&m, 0, sizeof m);
     static const char name[] = "Tech \xc3\xa9";
-    switch (which % 6) {
+    switch (which % 7) {
     case 0:
         m.type = QR_MSG_HELLO;
         m.u.hello.grant.p = (const uint8_t *)"grant";
@@ -100,6 +100,18 @@ static size_t seed(uint8_t *buf, size_t cap, int which) {
     case 3:
         m.type = QR_MSG_SUBSCRIBE;
         m.u.subscribe.max_fps = 30;
+        break;
+    case 5:
+        m.type = QR_MSG_PATHS;
+        m.u.paths.attempt = 2;
+        m.u.paths.flags = QR_PATHS_READY;
+        m.u.paths.path_count = 2;
+        m.u.paths.paths[0].kind = QR_PATH_PUBLIC;
+        m.u.paths.paths[0].family = 4;
+        m.u.paths.paths[0].port = 50000;
+        m.u.paths.paths[1].kind = QR_PATH_LAN;
+        m.u.paths.paths[1].family = 6;
+        m.u.paths.paths[1].port = 1;
         break;
     case 4:
         m.type = QR_MSG_ERROR;

@@ -80,6 +80,7 @@ typedef enum {
     QR_MSG_AUDIO_STATE = 0x1F,  /* host -> viewer: sound is on, off, failed or refused */
     QR_MSG_PRIVACY = 0x20,      /* viewer -> host: blank the PC's own screens and block its keyboard and mouse, or stop */
     QR_MSG_PRIVACY_STATE = 0x21, /* host -> viewer: privacy mode is on, off, failed or refused */
+    QR_MSG_PATHS = 0x22,         /* either way: addresses for a direct connection beside the relay */
     QR_MSG_FRAME = 0x40, /* first message of every video stream */
     QR_MSG_BULK = 0x41   /* first message of a bulk stream (clipboard, file pieces), either way */
 } qr_msg_type;
@@ -92,7 +93,15 @@ enum {
     QR_PERM_FILES = 1u << 3,
     QR_PERM_KEYPASTE = 1u << 4, /* paste clipboard as keystrokes */
     QR_PERM_AUDIO = 1u << 5,    /* hear the PC's sound (still off until the viewer asks) */
-    QR_PERM_PRIVACY = 1u << 6   /* privacy mode (still off until the viewer asks) */
+    QR_PERM_PRIVACY = 1u << 6,  /* privacy mode (still off until the viewer asks) */
+    QR_PERM_DIRECT = 1u << 7    /* a relayed session may also try a direct connection (PATHS) */
+};
+
+/* HELLO caps. */
+enum {
+    QR_CAP_PATH = 1u << 0 /* another connection of a session this token is in already (a direct
+                             path): the host keeps the one it has, and the viewer picks which
+                             carries the session by subscribing on it */
 };
 
 /* Host features, in WELCOME. */
@@ -129,7 +138,7 @@ typedef struct {
     uint64_t version;
     qr_bytes grant;       /* opaque to the protocol: the platform-signed session grant */
     qr_bytes viewer_name; /* UTF-8, shown at the PC */
-    uint64_t caps;        /* viewer capabilities, reserved (0) */
+    uint64_t caps;        /* QR_CAP_x */
 } qr_hello;
 
 typedef struct {
@@ -267,6 +276,33 @@ typedef struct {
     qr_bytes message; /* why, for FAILED and REFUSED (may be empty) */
 } qr_privacy_state;
 
+/* PATHS: how a relayed session (QR_PERM_DIRECT) finds a direct connection. QUIC itself has no
+   NAT traversal, so each end learns from the relay where it sees a fresh UDP port (qr_relay.h
+   PROBE), and the host opens its NAT and firewall towards the viewer's addresses before it
+   listens on that port. The viewer then connects to the host's addresses from its own fresh port,
+   with HELLO caps QR_CAP_PATH; the relayed connection stays as the standby.
+     viewer -> host: attempt, flags 0, its public address (PUBLIC)
+     host -> viewer: READY and the addresses it listens on (PUBLIC, and LAN only with SAME_SITE:
+                     both ends seen at one public address), or GIVE_UP
+     viewer -> host (SAME_SITE only): its own LAN addresses, so the host lets them in; the host
+                     answers READY again
+   attempt numbers a try (the viewer's); an answer for an older attempt is ignored. */
+#define QR_MAX_PATHS 8u
+enum { QR_PATH_PUBLIC = 1, QR_PATH_LAN = 2 };
+enum { QR_PATHS_SAME_SITE = 1u << 0, QR_PATHS_READY = 1u << 1, QR_PATHS_GIVE_UP = 1u << 2 };
+typedef struct {
+    uint64_t kind;    /* QR_PATH_x; skip one of a kind you don't know */
+    uint64_t family;  /* 4 or 6 */
+    uint8_t addr[16]; /* IPv4 in the first 4 bytes */
+    uint64_t port;
+} qr_path;
+typedef struct {
+    uint64_t attempt;
+    uint64_t flags; /* QR_PATHS_x */
+    uint32_t path_count;
+    qr_path paths[QR_MAX_PATHS];
+} qr_paths;
+
 typedef struct {
     qr_bytes shape;   /* a CSS cursor name: "default", "text", "pointer", "ew-resize", ... */
     uint64_t visible; /* 0 = the PC shows no cursor */
@@ -325,6 +361,7 @@ typedef struct {
         qr_audio_state audio_state;
         qr_privacy privacy;
         qr_privacy_state privacy_state;
+        qr_paths paths;
         qr_file_offer file_offer;
         qr_file_result file_result;
         qr_file_cancel file_cancel;

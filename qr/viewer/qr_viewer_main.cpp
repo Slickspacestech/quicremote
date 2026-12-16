@@ -74,6 +74,11 @@
 // on this PC, so delays are measured on one clock. --stamp: also read the timestamp barcode
 // (the host's synthetic source draws it). --csv: a line per picture, for plotting.
 // --reconnect: a headless run reconnects after a lost connection as a window does (tests).
+//
+// Through a relay, the viewer also looks for a direct connection when the PC allows it
+// (qr_direct_path.h): the session moves onto it, and back to the relay if it fails, and the
+// title says which carries it. --no-direct stays on the relay.
+#include "qr_direct_path.h"
 #include "qr_grant.h"
 #include "qr_link.h"
 #include "qr_receiver.h"
@@ -129,6 +134,7 @@ struct Args {
     bool sound = false, soundToSpeaker = false;
     bool privacy = false, luma = false;
     bool reconnect = false; // --reconnect: reconnect headless too (tests); a window always does
+    bool noDirect = false;  // --no-direct: a relayed session stays on the relay
     int privacyAt = 0, privacyOffAt = 0; // --privacy-at S / --privacy-off-at S (tests)
     int testIntervalMs = 20;
     int sasAt = 0;                 // --sas-at S: send Ctrl+Alt+Del S seconds after connecting (tests)
@@ -201,6 +207,7 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--luma") a.luma = true;
         else if (k == "--clip-picture") a.clipPicture = true;
         else if (k == "--reconnect") a.reconnect = true;
+        else if (k == "--no-direct") a.noDirect = true;
         else if (k == "--no-remember") a.remember = false;
         else if (k == "--status-log") a.statusLog = true;
         else if (k == "--no-bulk-pacing") FileSender::Pacing = false;
@@ -1648,6 +1655,33 @@ int main(int argc, char **argv) {
             continue;
         }
 
+        // The receiver carrying the session: the relayed one, or a direct path's (qr_direct_path.h).
+        Receiver *act = &rx;
+        std::unique_ptr<DirectPath> direct;
+        if (!a.relay.empty() && !a.noDirect) {
+            DirectPath::Config dc;
+            std::vector<uint8_t> token;
+            if (ParseHex(a.token, token) && ResolveEndpoint(a.relay, dc.relay, err)) {
+                dc.token = token;
+                memcpy(dc.pin.data(), pin.data(), 32);
+                dc.ts = ts;
+                dc.vo = vo;
+                dc.dev = dev.Get();
+                dc.sink = a.headless ? nullptr : &g_ui.view;
+                direct = std::make_unique<DirectPath>(std::move(dc));
+            }
+        }
+        auto carryTo = [&](Receiver *to, const char *what) {
+            const CarryOn c = act->State();
+            act->Park();
+            to->Resume(c);
+            act = to;
+            g_receiver = to;
+            g_ui.view.Attach(to);
+            if (hwnd) UpdateMenu();
+            std::printf("%s\n", what);
+            std::fflush(stdout);
+        };
         auto lastPing = std::chrono::steady_clock::now();
         std::string lastTitle;
         bool connected = false, sasSent = false, filesSent = false, privacySent = false, privacyOffSent = false;
@@ -1667,8 +1701,8 @@ int main(int argc, char **argv) {
             } else {
                 std::this_thread::sleep_for(std::chrono::milliseconds(50));
             }
-            if (!connected && rx.Connected()) connectedAt = std::chrono::steady_clock::now();
-            connected |= rx.Connected();
+            if (!connected && act->Connected()) connectedAt = std::chrono::steady_clock::now();
+            connected |= act->Connected();
             if (box.Visible()) { // reconnecting: back, cancelled, or out of time
                 if (connected) {
                     box.Hide();
@@ -1683,33 +1717,33 @@ int main(int argc, char **argv) {
                     break;
                 }
             }
-            if (a.sasAt && connected && !sasSent && rx.Permissions() &&
+            if (a.sasAt && connected && !sasSent && act->Permissions() &&
                 std::chrono::steady_clock::now() - connectedAt >= std::chrono::seconds(a.sasAt)) {
                 sasSent = true;
                 qr_msg m{};
                 m.type = QR_MSG_SAS;
-                rx.Send(m);
+                act->Send(m);
                 std::printf("sent Ctrl+Alt+Del\n");
             }
             for (auto [at, on, done] : {std::tuple{a.privacyAt, true, &privacySent}, std::tuple{a.privacyOffAt, false, &privacyOffSent}}) {
-                if (at && connected && !*done && rx.Permissions() &&
+                if (at && connected && !*done && act->Permissions() &&
                     std::chrono::steady_clock::now() - connectedAt >= std::chrono::seconds(at)) {
                     *done = true;
-                    rx.SetPrivacy(on);
+                    act->SetPrivacy(on);
                     std::printf("asked for privacy mode %s\n", on ? "on" : "off");
                     std::fflush(stdout);
                 }
             }
-            if (a.sendAt && !filesSent && connected && rx.CanTransferFiles() &&
+            if (a.sendAt && !filesSent && connected && act->CanTransferFiles() &&
                 std::chrono::steady_clock::now() - connectedAt >= std::chrono::seconds(a.sendAt)) {
                 filesSent = true;
                 std::vector<std::wstring> paths;
                 for (const auto &p : a.send) paths.push_back(widen(p));
-                rx.SendFiles(std::move(paths));
+                act->SendFiles(std::move(paths));
                 std::printf("sending %zu path(s)\n", a.send.size());
                 std::fflush(stdout);
             }
-            if (showStep < a.showAt.size() && connected && rx.Permissions() &&
+            if (showStep < a.showAt.size() && connected && act->Permissions() &&
                 std::chrono::steady_clock::now() - connectedAt >= std::chrono::seconds(a.showAt[showStep].first)) {
                 const auto &ids = a.showAt[showStep++].second;
                 if (hwnd) {
@@ -1717,29 +1751,47 @@ int main(int argc, char **argv) {
                     g_ui.oneDisplay = ids.front();
                     ApplyLayout();
                 } else {
-                    rx.Show(ids);
+                    act->Show(ids);
                 }
                 std::string list;
-                for (uint64_t id : rx.Shown()) list += (list.empty() ? "" : ",") + std::to_string(id);
+                for (uint64_t id : act->Shown()) list += (list.empty() ? "" : ",") + std::to_string(id);
                 std::printf("showing display(s) %s\n", list.c_str());
                 std::fflush(stdout);
             }
             // In front no more without a deactivation (the secure desktop after Ctrl+Alt+Del,
             // Win+L): the key releases go to the other desktop, so let go of everything now.
             if (hwnd && !IsOurs(GetForegroundWindow()) && !g_ui.keysDown.empty()) ReleaseAll();
-            if (a.inputTest && rx.Connected()) {
+            if (a.inputTest && act->Connected()) {
                 test.tick();
                 if (test.finished) {
                     quit = true;
                     break;
                 }
             }
+            if (direct) {
+                direct->Tick(rx);
+                if (Receiver *d = direct->Ready()) {
+                    carryTo(d, "the session moved to the direct connection; the relayed one waits as the standby");
+                    direct->Took();
+                } else if (direct->Active() && act != &rx && !rx.Finished()) {
+                    // The direct connection closed, or stopped answering while the relayed one
+                    // still does: back to the relay at once.
+                    const uint64_t t = NowUs(), heard = std::max(act->LastPongUs(), direct->ActiveSinceUs());
+                    const bool stalled = t - heard > 3000000 && rx.LastPongUs() && t - rx.LastPongUs() < 1500000;
+                    if ((act->Finished() && act->Refused() != QR_ERR_ENDED) || stalled) {
+                        carryTo(&rx, "the session moved back to the relay");
+                        direct->Drop(stalled ? "stopped answering" : "closed");
+                    }
+                }
+            }
             auto now = std::chrono::steady_clock::now();
             if (now - lastPing >= std::chrono::milliseconds(250)) {
-                rx.SendPing();
+                act->SendPing();
+                if (act != &rx && !rx.Finished()) rx.SendPing(); // the standby: is it still there?
                 lastPing = now;
-                if (a.statusLog && rx.Connected()) {
-                    const std::string line = rx.Title() + (rx.Status().empty() ? "" : "  |  " + rx.Status());
+                if (a.statusLog && act->Connected()) {
+                    const std::string line = act->Title() + (direct && act != &rx ? "  " + direct->Label() : "") +
+                                             (act->Status().empty() ? "" : "  |  " + act->Status());
                     if (line != lastStatusLine) {
                         lastStatusLine = line;
                         std::printf("%5.1f s  %s\n", std::chrono::duration<double>(now - start).count(), line.c_str());
@@ -1747,16 +1799,17 @@ int main(int argc, char **argv) {
                     }
                 }
                 if (hwnd) {
-                    std::string t = rx.Title(), status = rx.Status();
+                    std::string t = act->Title(), status = act->Status();
+                    if (direct && act != &rx) t += "  " + direct->Label();
                     if (!status.empty()) t = status + "  |  " + t;
-                    if (!CanControl() && rx.Connected() && rx.Permissions()) t = "view only  |  " + t;
+                    if (!CanControl() && act->Connected() && act->Permissions()) t = "view only  |  " + t;
                     if (t != lastTitle) {
                         lastTitle = t;
                         SetWindowTextW(hwnd, (widen(g_titleName.empty() ? "" : g_titleName + "  -  ") + g_appName + widen("  " + t)).c_str());
                     }
                 }
             }
-            if (rx.Finished()) break;
+            if (act->Finished()) break;
             if (a.seconds && now - start >= std::chrono::seconds(a.seconds)) {
                 quit = true;
                 break;
@@ -1764,19 +1817,26 @@ int main(int argc, char **argv) {
         }
         ReleaseAll();
         // Reconnect to the same displays (all of them, if that was the layout, plugged in since or not).
-        if (!rx.Shown().empty()) vo.displays = rx.Shown();
+        if (!act->Shown().empty()) vo.displays = act->Shown();
         vo.allDisplays = g_ui.arrange == Arrange::All;
+        // What ended it: the connection carrying it, or the other one (the PC ends both).
+        Receiver *ender = act->Refused() ? act : rx.Refused() ? &rx : act;
+        closeStatus = ender->CloseStatus();
+        const uint64_t why = ender->Refused();
+        const std::string refusedWhy = ender->RefusedWhy();
         rx.Stop(); // the decode threads use the session (keyframe requests): stop them first
+        if (direct) direct->Stop();
         client.Close();
         g_ui.view.Detach();
         g_receiver = nullptr;
         if (hwnd) UpdateMenu();
         std::printf("%s", rx.Report().c_str());
-        closeStatus = rx.CloseStatus();
-        if (const uint64_t why = rx.Refused()) {
+        if (direct && direct->Rx()) std::printf("the direct connection: %s", direct->Rx()->Report().c_str());
+        direct.reset();
+        if (why) {
             // Refused by the PC, or ended by the platform: say why, and don't knock again (a
             // reconnect would get the same).
-            std::string text = rx.RefusedWhy();
+            std::string text = refusedWhy;
             if (text.empty())
                 text = why == QR_ERR_DENIED  ? "refused at the PC"
                        : why == QR_ERR_ENDED ? "the session was ended from the platform"

@@ -7,14 +7,22 @@
 // for its own program (the host child is the same file): UDP from the relays its sessions used,
 // most recent first, at most kMaxRelayAddresses. It adds it before each session listens, and
 // removes it when it stops.
+//
+// A direct connection (qr_wire.h PATHS) has the same trouble: its listener's socket never sent
+// the viewer anything (the punch went from the socket before it). The host keeps a second rule,
+// for exactly the viewers of its direct listeners and exactly their ports, while they last; the
+// service removes it when it stops and before it starts a host, in case one was left behind.
 #pragma once
 #include <cstddef>
+#include <cstdint>
 #include <string>
+#include <vector>
 
 namespace qr {
 
 constexpr size_t kMaxRelayAddresses = 8;
 constexpr wchar_t kRelayRuleName[] = L"QuicRemote host (relay)";
+constexpr wchar_t kDirectRuleName[] = L"QuicRemote host (direct)";
 
 // addr added to a rule's RemoteAddresses ("a,b"), most recent first, at most max. Windows
 // reads a single address back as "a/255.255.255.255" (IPv4) or "a/128": both count as a. "*" or
@@ -31,5 +39,11 @@ bool AllowRelayIn(const std::wstring &program, const std::string &addr, std::str
 
 // Removes the rule (the service stopping).
 void RemoveRelayRule();
+
+// The direct rule lets UDP in to program from exactly addrs, to exactly ports (it is replaced
+// each time); with no addresses or ports it goes. err and note as AllowRelayIn.
+bool SetDirectRule(const std::wstring &program, const std::vector<std::string> &addrs, const std::vector<uint16_t> &ports,
+                   std::string &err, std::string &note);
+void RemoveDirectRule();
 
 } // namespace qr

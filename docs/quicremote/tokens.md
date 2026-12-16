@@ -273,6 +273,63 @@ the viewer came back with its expired token; a second host listening again on th
 port let the same expired token in and refused another expired token for the same session.
 `test_carry` covers the service's side.
 
+## Direct connections beside the relay (build 26)
+
+QUIC has no NAT traversal of its own, so a session through the relay finds a direct path the way
+the relay registration does, on fresh UDP ports, and keeps the relayed connection as a standby.
+
+- **Who may**: the viewer token's `QR_PERM_DIRECT` (bit 7, `0x80`) and the listener's
+  `permissions`. A platform that mints `0x7F` keeps every session relayed. `--no-direct` on the
+  host or the viewer turns it off there.
+- **Where the ends are**: a new relay message, `PROBE` (`00 51 52 04 | nonce(8) | token(58)`, the
+  body of a BIND), answered with `SEEN` (`00 51 52 05 | nonce(8) | family(1) | addr(16) |
+  port(2)`: family 4 or 6, an IPv4 address in the first 4 bytes, port big-endian) or `REJECT`.
+  Either role's token is accepted, expired up to a day ago (a session carried over a lost
+  connection still finds a path); nothing is registered. SEEN is smaller than PROBE, so a
+  spoofed PROBE gains nothing. A relay without PROBE never answers: after 5 tries the viewer
+  stays relayed for the session.
+- **`PATHS`** (`0x22`, either way, on the relayed connection): `attempt`, `flags`
+  (`SAME_SITE` 1, `READY` 2, `GIVE_UP` 4), then up to 8 addresses, each `kind` (`PUBLIC` 1,
+  `LAN` 2), `family`, the address (4 or 16 bytes) and the port. Unknown flags and kinds are
+  ignored, so a later build can add some.
+  1. The viewer probes from a fresh port and sends `PATHS{attempt, [PUBLIC: where the relay saw
+     it]}`.
+  2. The host probes from its own fresh port, sends `PUNCH` (`00 51 52 06 | nonce(8)`, 12 bytes)
+     from it to the viewer's address (which opens its NAT to the viewer's replies), closes it,
+     adds the viewer's addresses to the **"QuicRemote host (direct)"** firewall rule (UDP, this
+     program, to exactly the direct ports; Windows Firewall keeps UDP state per socket, so the
+     punch doesn't count for msquic's) and listens on that port. It answers `READY` with its
+     public address, and when both ends are seen at one public address, `SAME_SITE` and its own
+     LAN addresses as well.
+  3. On one site the viewer sends its LAN addresses (`SAME_SITE`) and the host lets those in too
+     before answering `READY` again. LAN addresses are never shared between two sites.
+  4. The viewer connects: each LAN address for 1.5 s from any port, then the public one for 4 s
+     from the port the relay saw, with HELLO `caps` `QR_CAP_PATH`. The host takes the same
+     token on both connections.
+- **Moving over**: when the direct connection is in, the viewer subscribes on it; the host
+  moves the streams there and the relayed connection waits as the standby (still pinged). If the
+  direct connection closes, or stops answering for 3 s while the relayed one answers, the viewer
+  moves back at once and tries again after 15, 30, 60, 120 then 300 s. A direct path that held
+  for a minute starts that count again. If the relay goes instead, the session carries on
+  direct; if both go, the reconnect above takes over.
+- **On the host**: one direct listener per session; one nobody used goes after 20 s, one whose
+  connection went goes with it (and with it its addresses in the rule). The service removes the
+  rule when it starts and when it stops. `op=sessions` lists in `direct` the sessions carried by
+  a direct connection now. `--no-firewall` leaves the rule alone (tests on one PC).
+
+Limits: a symmetric NAT (carrier-grade NAT, many mobile networks) on both ends gives every
+destination its own port, so the address the relay saw is wrong for the other end and the
+session stays relayed. One end behind it is usually fine, since the other end's address is
+right. LAN addresses are IPv4 only.
+
+Tested on loopback (2026-12-16, `qr/tests/e2e/direct_e2e.py`; `fake_relay.py` plays the
+network: a forwarding "NAT" port for the host's direct path, another loopback address for the
+viewer): the session moved to the direct path; with that path cut it was back on the relay
+after 3 s and direct again on the next try; with the relay cut for longer than its idle timeout
+it carried on direct; a direct path that never opened, a relay without PROBE and a token without
+`0x80` all stayed relayed; on one site the viewer came in on a LAN address. `test_direct` covers
+PROBE, SEEN, REJECT and the punches.
+
 ## Not built yet
 
 - **The platform's side** is built but not deployed (Brightpass `RemoteDesktop`, a branch): it

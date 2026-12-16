@@ -1,4 +1,4 @@
-// The Windows Firewall rule that lets the relay reach the host (see qr_firewall.h).
+// The Windows Firewall rules that let the relay and a direct viewer reach the host (see qr_firewall.h).
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "qr_firewall.h"
 
@@ -13,6 +13,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <vector>
 
 namespace qr {
@@ -127,7 +128,13 @@ bool RelayAddress(const std::string &relay, std::string &addr, std::string &err)
     return true;
 }
 
-bool AllowRelayIn(const std::wstring &program, const std::string &addr, std::string &err, std::string &note) {
+namespace {
+
+// Makes or puts right the rule called name: UDP in to program from remote ("a,b"), to localPorts
+// when not empty. read gets the addresses the rule had before (empty when it was new).
+bool PutRule(const wchar_t *name, const wchar_t *description, const std::wstring &program, const std::string &remote,
+             const std::string &localPorts, std::string &err, std::string &note,
+             const std::function<std::string(const std::string &)> &addresses) {
     note.clear();
     Com com;
     if (!com.ok) return err = "COM", false;
@@ -137,10 +144,10 @@ bool AllowRelayIn(const std::wstring &program, const std::string &addr, std::str
     HRESULT hr = policy->get_Rules(&rules);
     if (FAILED(hr) || !rules) return err = Hr("the firewall rules", hr), false;
 
-    Bstr name(kRelayRuleName);
+    Bstr bname(name);
     ComPtr<INetFwRule> rule;
     std::string existing;
-    const bool found = SUCCEEDED(rules->Item(name.p, &rule)) && rule;
+    const bool found = SUCCEEDED(rules->Item(bname.p, &rule)) && rule;
     if (found) {
         Bstr have;
         if (SUCCEEDED(rule->get_RemoteAddresses(have.put()))) existing = Narrow(have.p);
@@ -148,22 +155,23 @@ bool AllowRelayIn(const std::wstring &program, const std::string &addr, std::str
         hr = CoCreateInstance(__uuidof(NetFwRule), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&rule));
         if (FAILED(hr)) return err = Hr("a new firewall rule", hr), false;
     }
-    const std::string list = MergeRemoteAddresses(existing, addr);
-    Bstr app(program), remote(Wide(list)), group(L"QuicRemote"),
-        description(L"Lets the remote desktop relay reach this PC's QuicRemote host. Kept by the QuicRemote service.");
+    const std::string list = addresses ? addresses(existing) : remote;
+    Bstr app(program), bremote(Wide(list)), group(L"QuicRemote"), bdescription(description);
     // Every field, every time: an older rule (another path, switched off) is put right.
     if (!found) {
-        rule->put_Name(name.p);
+        rule->put_Name(bname.p);
         rule->put_Grouping(group.p);
     }
-    rule->put_Description(description.p);
+    rule->put_Description(bdescription.p);
     rule->put_ApplicationName(app.p);
     rule->put_Protocol(NET_FW_IP_PROTOCOL_UDP);
     rule->put_Direction(NET_FW_RULE_DIR_IN);
     rule->put_Action(NET_FW_ACTION_ALLOW);
     rule->put_Profiles(kAllProfiles);
     rule->put_InterfaceTypes(Bstr(L"All").p);
-    hr = rule->put_RemoteAddresses(remote.p);
+    hr = rule->put_LocalPorts(Bstr(localPorts.empty() ? std::wstring(L"*") : Wide(localPorts)).p);
+    if (FAILED(hr)) return err = Hr("setting the rule's ports", hr), false;
+    hr = rule->put_RemoteAddresses(bremote.p);
     if (FAILED(hr)) return err = Hr("setting the rule's addresses", hr), false;
     rule->put_Enabled(VARIANT_TRUE);
     if (!found) {
@@ -175,28 +183,55 @@ bool AllowRelayIn(const std::wstring &program, const std::string &addr, std::str
     NET_FW_MODIFY_STATE state = NET_FW_MODIFY_STATE_OK;
     if (SUCCEEDED(policy->get_LocalPolicyModifyState(&state))) {
         if (state == NET_FW_MODIFY_STATE_GP_OVERRIDE)
-            note = "Group Policy keeps this PC's own firewall rules out: the relay's packets get in only if a policy rule lets UDP from " +
-                   addr + " in to the QuicRemote host";
+            note = "Group Policy keeps this PC's own firewall rules out: packets from " + list +
+                   " get in only if a policy rule lets UDP in to the QuicRemote host";
         else if (state == NET_FW_MODIFY_STATE_INBOUND_BLOCKED)
-            note = "the firewall blocks all inbound connections on the current network: the relay's packets won't get in";
+            note = "the firewall blocks all inbound connections on the current network: packets from " + list + " won't get in";
     }
     return true;
 }
 
-void RemoveRelayRule() {
+void RemoveRule(const wchar_t *name) {
     Com com;
     if (!com.ok) return;
     std::string err;
     ComPtr<INetFwPolicy2> policy = Policy(err);
     ComPtr<INetFwRules> rules;
     if (!policy || FAILED(policy->get_Rules(&rules)) || !rules) return;
-    Bstr name(kRelayRuleName);
+    Bstr bname(name);
     for (int i = 0; i < 8; i++) { // one, unless someone made copies by hand
         ComPtr<INetFwRule> rule;
-        if (FAILED(rules->Item(name.p, &rule)) || !rule) break;
+        if (FAILED(rules->Item(bname.p, &rule)) || !rule) break;
         rule.Reset();
-        if (FAILED(rules->Remove(name.p))) break;
+        if (FAILED(rules->Remove(bname.p))) break;
     }
 }
+
+} // namespace
+
+bool AllowRelayIn(const std::wstring &program, const std::string &addr, std::string &err, std::string &note) {
+    return PutRule(kRelayRuleName, L"Lets the remote desktop relay reach this PC's QuicRemote host. Kept by the QuicRemote service.", program,
+                   {}, {}, err, note, [&](const std::string &existing) { return MergeRemoteAddresses(existing, addr); });
+}
+
+bool SetDirectRule(const std::wstring &program, const std::vector<std::string> &addrs, const std::vector<uint16_t> &ports,
+                   std::string &err, std::string &note) {
+    note.clear();
+    if (addrs.empty() || ports.empty()) {
+        RemoveDirectRule();
+        return true;
+    }
+    std::string remote, local;
+    for (const auto &a : addrs) remote += (remote.empty() ? "" : ",") + a;
+    for (uint16_t p : ports) local += (local.empty() ? "" : ",") + std::to_string(p);
+    return PutRule(kDirectRuleName,
+                   L"Lets a technician's viewer reach this PC's QuicRemote host directly, for the session it is in. Kept by the "
+                   L"QuicRemote host while the session lasts.",
+                   program, remote, local, err, note, nullptr);
+}
+
+void RemoveDirectRule() { RemoveRule(kDirectRuleName); }
+
+void RemoveRelayRule() { RemoveRule(kRelayRuleName); }
 
 } // namespace qr

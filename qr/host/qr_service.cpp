@@ -803,6 +803,7 @@ void WINAPI ServiceMain(DWORD, LPWSTR *) {
         }
         if (!child && active != 0xFFFFFFFF && now >= retryAtMs) {
             HANDLE ctl = nullptr;
+            RemoveDirectRule(); // a host before this one may have left its direct listeners' rule
             child.reset(LaunchChild(active, args, cert, ctl, err));
             if (child) {
                 childSession = active;
@@ -855,6 +856,7 @@ void WINAPI ServiceMain(DWORD, LPWSTR *) {
     if (rejoiner.joinable()) rejoiner.join();
     gRejoinNow = nullptr;
     RemoveRelayRule(); // added again before the next session
+    RemoveDirectRule();
     Log("service stopped");
     {
         std::lock_guard lock(gLogMu);

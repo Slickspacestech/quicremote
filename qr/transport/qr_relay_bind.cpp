@@ -7,20 +7,23 @@
 #include <mswsock.h> // SIO_UDP_CONNRESET
 
 #include <cstring>
+#include <mutex>
 
 namespace qr {
 
 namespace {
-bool g_wsa = false;
-void ensureWinsock() {
-    if (g_wsa) return;
-    WSADATA d;
-    if (WSAStartup(MAKEWORD(2, 2), &d) == 0) g_wsa = true;
-}
+std::once_flag g_wsa;
 } // namespace
 
+void EnsureWinsock() {
+    std::call_once(g_wsa, [] {
+        WSADATA d;
+        WSAStartup(MAKEWORD(2, 2), &d);
+    });
+}
+
 bool ResolveEndpoint(const std::string &hostport, Endpoint &out, std::string &err) {
-    ensureWinsock();
+    EnsureWinsock();
     std::string host, port;
     if (!hostport.empty() && hostport[0] == '[') {
         size_t close = hostport.find(']');
@@ -68,7 +71,7 @@ static bool sameAddr(const sockaddr_storage &a, const sockaddr_storage &b) {
 
 bool RelayBind(const Endpoint &relay, const uint8_t *token, size_t tokenLen, uint16_t localPort,
                RelayBindResult &out, std::string &err, int attempts, int timeoutMs) {
-    ensureWinsock();
+    EnsureWinsock();
     out = RelayBindResult{};
     uint8_t nonce[8];
     uint8_t packet[QR_RELAY_BIND_LEN];

@@ -484,6 +484,92 @@ static void test_relay_vectors(void) {
     n = unhex(reject_expired, buf, sizeof buf);
     CHECK(n == QR_RELAY_REJECT_LEN && qr_relay_parse_reply(buf, n, &r) == 0);
     CHECK(r.kind == QR_RELAY_REJECT && r.code == QR_RELAY_REJECT_EXPIRED && memcmp(r.nonce, nonce, 8) == 0);
+
+    /* Direct paths: PROBE, SEEN (IPv4 and IPv6) and PUNCH. */
+    static const char token_viewer[] =
+        "010200112233445566778899aabbccddeeff00000000713fb300c1d2ba9cfefbe1532cb0ce02629748b4b177f486958211ed9e3d119148668a54";
+    static const char probe_viewer[] =
+        "005152040102030405060708010200112233445566778899aabbccddeeff00000000713fb300c1d2ba9cfefbe1532cb0ce02629748b4b177f486958211ed9e3d119148668a54";
+    static const char seen_v4[] = "005152050102030405060708" "04" "cb007107000000000000000000000000" "c350";
+    static const char seen_v6[] = "005152050102030405060708" "06" "20010db8000000000000000000000001" "01bb";
+    static const char punch[] = "005152060102030405060708";
+    CHECK(unhex(token_viewer, token, sizeof token) == QR_RELAY_TOKEN_LEN);
+    CHECK(unhex(probe_viewer, want, sizeof want) == QR_RELAY_PROBE_LEN);
+    CHECK(qr_relay_build_probe(got, nonce, token, sizeof token) == 0);
+    CHECK(memcmp(got, want, QR_RELAY_PROBE_LEN) == 0);
+    CHECK(qr_relay_build_probe(got, nonce, token, sizeof token - 1) == -1);
+    n = unhex(seen_v4, buf, sizeof buf);
+    CHECK(n == QR_RELAY_SEEN_LEN && qr_relay_parse_reply(buf, n, &r) == 0);
+    CHECK(r.kind == QR_RELAY_SEEN && r.family == 4 && r.addr[0] == 203 && r.addr[3] == 7 && r.port == 50000);
+    CHECK(memcmp(r.nonce, nonce, 8) == 0);
+    CHECK(qr_relay_parse_reply(buf, n - 1, &r) == -1);
+    buf[12] = 5; /* no such family */
+    CHECK(qr_relay_parse_reply(buf, n, &r) == -1);
+    n = unhex(seen_v6, buf, sizeof buf);
+    CHECK(n == QR_RELAY_SEEN_LEN && qr_relay_parse_reply(buf, n, &r) == 0);
+    CHECK(r.family == 6 && r.addr[0] == 0x20 && r.addr[15] == 1 && r.port == 443);
+    _Static_assert(QR_RELAY_SEEN_LEN < QR_RELAY_PROBE_LEN, "SEEN never amplifies");
+    uint8_t p[QR_RELAY_PUNCH_LEN], pw[QR_RELAY_PUNCH_LEN];
+    qr_relay_build_punch(p, nonce);
+    CHECK(unhex(punch, pw, sizeof pw) == QR_RELAY_PUNCH_LEN && memcmp(p, pw, sizeof p) == 0);
+    CHECK(qr_relay_is_control(p, sizeof p) && qr_relay_parse_reply(p, sizeof p, &r) == -1);
+}
+
+/* PATHS: a direct path's addresses. */
+static void test_paths(void) {
+    uint8_t buf[512];
+    qr_msg m, d;
+    memset(&m, 0, sizeof m);
+    m.type = QR_MSG_PATHS;
+    m.u.paths.attempt = 3;
+    m.u.paths.flags = QR_PATHS_READY | QR_PATHS_SAME_SITE;
+    m.u.paths.path_count = 2;
+    m.u.paths.paths[0].kind = QR_PATH_PUBLIC;
+    m.u.paths.paths[0].family = 4;
+    m.u.paths.paths[0].addr[0] = 203;
+    m.u.paths.paths[0].addr[3] = 7;
+    m.u.paths.paths[0].port = 50000;
+    m.u.paths.paths[1].kind = QR_PATH_LAN;
+    m.u.paths.paths[1].family = 6;
+    m.u.paths.paths[1].addr[0] = 0xfd;
+    m.u.paths.paths[1].addr[15] = 9;
+    m.u.paths.paths[1].port = 443;
+    size_t n = encode(&m, buf, sizeof buf);
+    CHECK(qr_msg_decode(buf, n, &d) == QR_OK && d.type == QR_MSG_PATHS);
+    CHECK(d.u.paths.attempt == 3 && d.u.paths.flags == (QR_PATHS_READY | QR_PATHS_SAME_SITE) && d.u.paths.path_count == 2);
+    CHECK(d.u.paths.paths[0].family == 4 && d.u.paths.paths[0].addr[0] == 203 && d.u.paths.paths[0].addr[3] == 7);
+    CHECK(d.u.paths.paths[0].addr[4] == 0 && d.u.paths.paths[0].port == 50000);
+    CHECK(d.u.paths.paths[1].kind == QR_PATH_LAN && d.u.paths.paths[1].family == 6 && d.u.paths.paths[1].addr[15] == 9);
+    for (size_t k = 0; k < n; k++) CHECK(qr_msg_decode(buf, k, &d) == QR_E_TRUNCATED);
+    m.u.paths.flags = 0x40; /* a newer flag: ignored, not fatal */
+    m.u.paths.paths[0].kind = 9; /* a newer kind: decoded, the reader skips it */
+    n = encode(&m, buf, sizeof buf);
+    CHECK(qr_msg_decode(buf, n, &d) == QR_OK && d.u.paths.paths[0].kind == 9);
+    m.u.paths.paths[0].family = 5; /* no such family */
+    n = encode(&m, buf, sizeof buf);
+    CHECK(qr_msg_decode(buf, n, &d) == QR_E_INVALID);
+    m.u.paths.paths[0].family = 4;
+    m.u.paths.paths[0].port = 0; /* no port */
+    n = encode(&m, buf, sizeof buf);
+    CHECK(qr_msg_decode(buf, n, &d) == QR_E_INVALID);
+    m.u.paths.paths[0].port = 70000;
+    n = encode(&m, buf, sizeof buf);
+    CHECK(qr_msg_decode(buf, n, &d) == QR_E_TOO_BIG);
+    m.u.paths.path_count = QR_MAX_PATHS + 1;
+    qr_writer w;
+    qr_writer_init(&w, buf, sizeof buf);
+    CHECK(qr_msg_encode(&w, &m) == QR_E_TOO_BIG);
+    m.u.paths.path_count = 0; /* GIVE_UP carries none */
+    m.u.paths.flags = QR_PATHS_GIVE_UP;
+    n = encode(&m, buf, sizeof buf);
+    CHECK(qr_msg_decode(buf, n, &d) == QR_OK && d.u.paths.path_count == 0 && d.u.paths.flags == QR_PATHS_GIVE_UP);
+
+    /* HELLO caps: a direct path's HELLO. */
+    memset(&m, 0, sizeof m);
+    m.type = QR_MSG_HELLO;
+    m.u.hello.caps = QR_CAP_PATH;
+    n = encode(&m, buf, sizeof buf);
+    CHECK(qr_msg_decode(buf, n, &d) == QR_OK && d.u.hello.caps == QR_CAP_PATH);
 }
 
 /* DISPLAYS: the list after a monitor was plugged in or removed. */
@@ -600,6 +686,7 @@ int main(void) {
     test_displays_message();
     test_audio();
     test_privacy();
+    test_paths();
     test_stream_of_messages();
     test_forward_compat_and_errors();
     test_relay_framing();

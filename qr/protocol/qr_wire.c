@@ -299,6 +299,27 @@ static int decode_body(uint64_t type, qr_reader *r, qr_msg *m) {
         return rd_u(r, &m->u.file_cancel.id);
     case QR_MSG_FILE_REQUEST:
         return QR_OK;
+    case QR_MSG_PATHS: {
+        qr_paths *ps = &m->u.paths;
+        uint64_t count;
+        TRY(rd_u(r, &ps->attempt));
+        TRY(rd_u(r, &ps->flags)); /* bits this build doesn't know are ignored */
+        TRY(rd_u_max(r, &count, QR_MAX_PATHS));
+        ps->path_count = (uint32_t)count;
+        for (uint32_t i = 0; i < ps->path_count; i++) {
+            qr_path *p = &ps->paths[i];
+            qr_bytes a;
+            TRY(rd_u(r, &p->kind)); /* a kind this build doesn't know: the reader skips that path */
+            TRY(rd_u(r, &p->family));
+            TRY(rd_blob(r, &a, 16));
+            if (!((p->family == 4 && a.n == 4) || (p->family == 6 && a.n == 16))) return QR_E_INVALID;
+            memset(p->addr, 0, sizeof p->addr);
+            memcpy(p->addr, a.p, a.n);
+            TRY(rd_u_max(r, &p->port, 65535));
+            if (!p->port) return QR_E_INVALID;
+        }
+        return QR_OK;
+    }
     case QR_MSG_BULK:
         TRY(rd_enum(r, &m->u.bulk.kind, QR_BULK_CLIPBOARD, QR_BULK_FILE));
         TRY(rd_u(r, &m->u.bulk.id));
@@ -477,6 +498,25 @@ static void encode_body(qr_writer *w, const qr_msg *m) {
         break;
     case QR_MSG_FILE_REQUEST:
         break;
+    case QR_MSG_PATHS: {
+        const qr_paths *ps = &m->u.paths;
+        if (ps->path_count > QR_MAX_PATHS) {
+            if (!w->err) w->err = QR_E_TOO_BIG;
+            return;
+        }
+        qr_write_varint(w, ps->attempt);
+        qr_write_varint(w, ps->flags);
+        qr_write_varint(w, ps->path_count);
+        for (uint32_t i = 0; i < ps->path_count; i++) {
+            const qr_path *p = &ps->paths[i];
+            qr_bytes a = {p->addr, p->family == 6 ? 16u : 4u};
+            qr_write_varint(w, p->kind);
+            qr_write_varint(w, p->family);
+            wr_blob(w, a, 16);
+            qr_write_varint(w, p->port);
+        }
+        break;
+    }
     case QR_MSG_BULK:
         qr_write_varint(w, m->u.bulk.kind);
         qr_write_varint(w, m->u.bulk.id);

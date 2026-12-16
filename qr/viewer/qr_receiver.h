@@ -51,6 +51,15 @@ struct ViewerOptions {
     bool soundToSpeaker = true;    // false: decode and count, play nothing (headless tests)
     bool privacy = false;          // ask for privacy mode at WELCOME (a reconnect keeps the choice)
     bool luma = false;             // headless: print each display's picture brightness about once a second (tests)
+    uint64_t caps = 0;             // HELLO caps (QR_CAP_PATH: a direct path of a session this viewer is in)
+    bool parked = false;           // start as the standby: WELCOME starts nothing until Resume
+};
+
+// What a connection that takes over a session carries on with: the displays shown and the
+// choices made so far (Receiver::Resume).
+struct CarryOn {
+    std::vector<uint64_t> displays;
+    bool sound = false, privacy = false, showRemoteCursor = false, shareClipboard = true;
 };
 
 // One of the PC's displays, as WELCOME described it (the PC's pixels, virtual-desktop position).
@@ -105,6 +114,19 @@ public:
     void SendPing();
     bool Finished() const { return finished_; }
     bool Connected() const { return connected_; }
+    bool Welcomed() const { return perms_ != 0; } // the PC let this connection in
+
+    // A session on two connections (a direct path beside the relayed one): the one that doesn't
+    // carry it is parked. Park stops its pictures (the windows keep the last one until the
+    // other connection's come), its sound and its clipboard; files under way go on. Resume
+    // subscribes here and carries on as `c` says. Both from the owner's thread.
+    void Park();
+    void Resume(const CarryOn &c);
+    bool Parked() const { return parked_; }
+    CarryOn State(); // what Resume needs to carry on from here
+    uint64_t LastPongUs() const { return lastPongUs_; } // NowUs of the last PONG, 0 before one
+    // PATHS from the PC (answers to the viewer's), oldest first; taken by the owner's thread.
+    std::vector<qr_paths> TakePaths();
     QUIC_STATUS CloseStatus() const { return closeStatus_; }
     // QR_ERR_GRANT or QR_ERR_DENIED once the PC refused the session (its ERROR, or the close
     // that follows it), else 0; RefusedWhy is the PC's reason when its ERROR arrived.
@@ -162,7 +184,8 @@ private:
     struct Stream;  // one display: its thread, queue and decode state
     std::shared_ptr<Stream> streamFor(uint64_t displayId);
     bool showLocked(std::vector<uint64_t> ids, std::vector<qr_msg> &msgs, std::vector<std::shared_ptr<Stream>> &dropped);
-    void stopStreams(std::vector<std::shared_ptr<Stream>> &dropped);
+    void stopStreams(std::vector<std::shared_ptr<Stream>> &dropped, bool forget = true);
+    void makeClipboard(Session &s); // under xmu_
     void streamThread(std::shared_ptr<Stream> st);
     void decodeLoop(Stream &st, H264Decoder &decoder);
     void handle(Stream &st, H264Decoder &decoder, Pending &f);
@@ -183,6 +206,9 @@ private:
     Session *session_ = nullptr;
     std::atomic<uint64_t> features_{0};
     std::atomic<bool> displaysChanged_{false}; // DISPLAYS came; headless: reconcile in SendPing
+    std::atomic<bool> parked_{false};
+    std::atomic<uint64_t> lastPongUs_{0};
+    std::vector<qr_paths> pathsIn_; // under smu_
 
     // The displays streaming, in the order Show gave (under stmu_). A stream's thread is joined
     // outside the lock: OnFrame holds a reference while it queues.
