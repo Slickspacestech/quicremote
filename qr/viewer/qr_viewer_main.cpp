@@ -44,6 +44,12 @@
 // starts with it on; headless, it is decoded and counted but not played unless
 // --sound-to-speaker.
 //
+// Privacy mode: "Privacy: off" on the menu bar blanks the PC's own screens (a notice that the
+// picture leaves out) and blocks its keyboard and mouse, until "Privacy: on" or the session ends;
+// a reconnect keeps the choice. --privacy starts with it on. Tests: --privacy-at S and
+// --privacy-off-at S turn it on and off S seconds after connecting, and --luma prints the
+// picture's brightness about once a second (headless), so a run can tell a desktop from black.
+//
 // Shortcuts (Options > Viewer shortcuts turns them off, so the PC gets these keys too):
 // Ctrl+Shift+V types the clipboard, Ctrl+Shift+1..9 show the PC's first to ninth display (in a
 // window per display: bring its window to the front), Ctrl+Shift+0 all displays in one window.
@@ -76,6 +82,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <tuple>
 
 using namespace qr;
 
@@ -102,6 +109,8 @@ struct Args {
     bool headless = false, sameClock = false, stamp = false, softwareDecode = false, bbr = false;
     bool remoteCursor = false, inputTest = false, noClipboard = false, clipPicture = false;
     bool sound = false, soundToSpeaker = false;
+    bool privacy = false, luma = false;
+    int privacyAt = 0, privacyOffAt = 0; // --privacy-at S / --privacy-off-at S (tests)
     int testIntervalMs = 20;
     int sasAt = 0;                 // --sas-at S: send Ctrl+Alt+Del S seconds after connecting (tests)
     int sendAt = 0;                // --send-at S: send the --send paths S seconds after connecting
@@ -131,6 +140,8 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--no-clipboard") a.noClipboard = true;
         else if (k == "--sound") a.sound = true;
         else if (k == "--sound-to-speaker") a.soundToSpeaker = true;
+        else if (k == "--privacy") a.privacy = true;
+        else if (k == "--luma") a.luma = true;
         else if (k == "--clip-picture") a.clipPicture = true;
         else if (k == "--no-remember") a.remember = false;
         else if (k == "--status-log") a.statusLog = true;
@@ -141,6 +152,8 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--get") a.get = v;
         else if (k == "--test-interval") a.testIntervalMs = atoi(v.c_str());
         else if (k == "--sas-at") a.sasAt = atoi(v.c_str());
+        else if (k == "--privacy-at") a.privacyAt = atoi(v.c_str());
+        else if (k == "--privacy-off-at") a.privacyOffAt = atoi(v.c_str());
         else if (k == "--send-at") a.sendAt = atoi(v.c_str());
         else if (k == "--show-at") {
             size_t i0 = 0;
@@ -210,6 +223,7 @@ enum : UINT {
     kCmdArrangeWindows,
     kCmdToggleAll,
     kCmdSound,
+    kCmdPrivacy,
     kCmdDisplayFirst = 200, // + index in the PC's display list, up to QR_MAX_DISPLAYS
 };
 
@@ -227,6 +241,7 @@ struct Ui {
     std::set<uint32_t> swallowed; // virtual keys of shortcuts: their releases stay here too
     bool remoteCursor = false;
     bool sound = false; // the technician's choice; the receiver says whether it is really on
+    bool privacy = false; // the same for privacy mode
     uint64_t typeIntervalMs = 20;
     std::set<uint32_t> keysDown; // scan codes (0x1000 | vk for Pause) the PC has as held
     uint32_t buttons = 0;        // QR_BUTTON_x bits the PC has as held
@@ -744,6 +759,9 @@ void UpdateMenu() {
     const bool hear = g_receiver && g_receiver->CanHearSound();
     ModifyMenuW(g_ui.menu, kCmdSound, MF_BYCOMMAND | MF_STRING | (hear ? MF_ENABLED : MF_GRAYED), kCmdSound,
                 hear && g_receiver->SoundOn() ? L"Sound: on" : L"Sound: off");
+    const bool priv = g_receiver && g_receiver->CanUsePrivacy();
+    ModifyMenuW(g_ui.menu, kCmdPrivacy, MF_BYCOMMAND | MF_STRING | (priv ? MF_ENABLED : MF_GRAYED), kCmdPrivacy,
+                priv && g_receiver->PrivacyOn() ? L"Privacy: on" : L"Privacy: off");
     DrawMenuBar(g_ui.hwnd);
 }
 
@@ -779,6 +797,7 @@ HMENU BuildMenu() {
     AppendMenuW(bar, MF_POPUP, (UINT_PTR)g_ui.viewMenu, L"View");
     AppendMenuW(bar, MF_POPUP, (UINT_PTR)options, L"Options");
     AppendMenuW(bar, MF_STRING | MF_GRAYED, kCmdSound, L"Sound: off"); // a button on the bar, not a menu
+    AppendMenuW(bar, MF_STRING | MF_GRAYED, kCmdPrivacy, L"Privacy: off");
     return bar;
 }
 
@@ -814,6 +833,12 @@ void OnCommand(UINT id) {
             g_ui.sound = !g_receiver->SoundOn();
             g_receiver->SetSound(g_ui.sound);
             UpdateMenu();
+        }
+        break;
+    case kCmdPrivacy:
+        if (g_receiver && g_receiver->CanUsePrivacy()) {
+            g_ui.privacy = !g_receiver->PrivacyOn();
+            g_receiver->SetPrivacy(g_ui.privacy);
         }
         break;
     case kCmdSendFiles:
@@ -937,6 +962,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case kMsgSound: // the host turned the sound on, off, or couldn't
         if (g_receiver && !g_receiver->SoundOn()) g_ui.sound = false;
+        UpdateMenu();
+        return 0;
+    case kMsgPrivacy: // privacy mode went on, off, or couldn't
+        if (g_receiver) g_ui.privacy = g_receiver->PrivacyOn();
         UpdateMenu();
         return 0;
     case kMsgLayout:
@@ -1175,7 +1204,7 @@ int main(int argc, char **argv) {
                              "       [--csv FILE] [--secret HEX] [--remote-cursor] [--no-clipboard]\n"
                              "       [--input-test [--test-interval MS] [--send PATH]... [--get FOLDER] [--clip-picture]]\n"
                              "       [--device KEY] [--no-remember] [--send-at S] [--status-log] [--no-bulk-pacing]\n"
-                             "       [--sound] [--sound-to-speaker]\n");
+                             "       [--sound] [--sound-to-speaker] [--privacy] [--privacy-at S] [--privacy-off-at S] [--luma]\n");
         return 2;
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -1271,6 +1300,9 @@ int main(int argc, char **argv) {
     vo.sound = a.sound;
     vo.soundToSpeaker = !a.headless || a.soundToSpeaker;
     g_ui.sound = a.sound;
+    vo.privacy = a.privacy;
+    vo.luma = a.luma && a.headless;
+    g_ui.privacy = a.privacy;
     if (hwnd) {
         // Every key while the window is in front, the Windows key and Alt+Tab included.
         g_ui.hook = SetWindowsHookExW(WH_KEYBOARD_LL, KeyboardHook, GetModuleHandleW(nullptr), 0);
@@ -1314,6 +1346,7 @@ int main(int argc, char **argv) {
             vo.showRemoteCursor = g_ui.remoteCursor;
             vo.shareClipboard = g_ui.shareClipboard;
             vo.sound = g_ui.sound;
+            vo.privacy = g_ui.privacy;
         }
         Receiver rx(vo, dev.Get(), a.headless ? nullptr : &g_ui.view);
         g_receiver = &rx;
@@ -1358,7 +1391,7 @@ int main(int argc, char **argv) {
 
         auto lastPing = std::chrono::steady_clock::now();
         std::string lastTitle;
-        bool connected = false, sasSent = false, filesSent = false;
+        bool connected = false, sasSent = false, filesSent = false, privacySent = false, privacyOffSent = false;
         std::string lastStatusLine;
         size_t showStep = 0;
         auto connectedAt = std::chrono::steady_clock::time_point{};
@@ -1384,6 +1417,15 @@ int main(int argc, char **argv) {
                 m.type = QR_MSG_SAS;
                 rx.Send(m);
                 std::printf("sent Ctrl+Alt+Del\n");
+            }
+            for (auto [at, on, done] : {std::tuple{a.privacyAt, true, &privacySent}, std::tuple{a.privacyOffAt, false, &privacyOffSent}}) {
+                if (at && connected && !*done && rx.Permissions() &&
+                    std::chrono::steady_clock::now() - connectedAt >= std::chrono::seconds(at)) {
+                    *done = true;
+                    rx.SetPrivacy(on);
+                    std::printf("asked for privacy mode %s\n", on ? "on" : "off");
+                    std::fflush(stdout);
+                }
             }
             if (a.sendAt && !filesSent && connected && rx.CanTransferFiles() &&
                 std::chrono::steady_clock::now() - connectedAt >= std::chrono::seconds(a.sendAt)) {

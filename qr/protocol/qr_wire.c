@@ -278,6 +278,11 @@ static int decode_body(uint64_t type, qr_reader *r, qr_msg *m) {
     case QR_MSG_AUDIO_STATE:
         TRY(rd_enum(r, &m->u.audio_state.state, QR_AUDIO_OFF, QR_AUDIO_REFUSED));
         return rd_str(r, &m->u.audio_state.message);
+    case QR_MSG_PRIVACY:
+        return rd_flag(r, &m->u.privacy.on);
+    case QR_MSG_PRIVACY_STATE:
+        TRY(rd_enum(r, &m->u.privacy_state.state, QR_PRIVACY_OFF, QR_PRIVACY_REFUSED));
+        return rd_str(r, &m->u.privacy_state.message);
     case QR_MSG_CURSOR:
         TRY(rd_text(r, &m->u.cursor.shape, 32));
         return rd_flag(r, &m->u.cursor.visible);
@@ -445,6 +450,13 @@ static void encode_body(qr_writer *w, const qr_msg *m) {
     case QR_MSG_AUDIO_STATE:
         qr_write_varint(w, m->u.audio_state.state);
         wr_blob(w, m->u.audio_state.message, QR_MAX_STRING);
+        break;
+    case QR_MSG_PRIVACY:
+        qr_write_varint(w, m->u.privacy.on);
+        break;
+    case QR_MSG_PRIVACY_STATE:
+        qr_write_varint(w, m->u.privacy_state.state);
+        wr_blob(w, m->u.privacy_state.message, QR_MAX_STRING);
         break;
     case QR_MSG_CURSOR:
         wr_blob(w, m->u.cursor.shape, 32);

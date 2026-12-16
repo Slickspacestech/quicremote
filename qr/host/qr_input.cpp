@@ -1,6 +1,7 @@
 // Input from the technician, put into the PC. SPDX-License-Identifier: AGPL-3.0-or-later
 #include "qr_input.h"
 
+#include "qr_privacy.h"
 #include "qr_service.h"
 
 #include "media/DesktopSync.h"
@@ -230,6 +231,10 @@ void InputInjector::handle(Event &e) {
 
 bool InputInjector::sendInputs(UINT n, INPUT *in) {
     if (!n) return true;
+    for (UINT i = 0; i < n; i++) { // ours: privacy mode's hooks let it through
+        if (in[i].type == INPUT_MOUSE) in[i].mi.dwExtraInfo = kInjectedTag;
+        else if (in[i].type == INPUT_KEYBOARD) in[i].ki.dwExtraInfo = kInjectedTag;
+    }
     const uint64_t now = NowMs();
     if (now - lastSyncMs_ >= 500) { // follow the input desktop (sign-in screen, UAC)
         FollowInputDesktop();

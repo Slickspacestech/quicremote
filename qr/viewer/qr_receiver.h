@@ -49,6 +49,8 @@ struct ViewerOptions {
     bool shareClipboard = true;    // copy and paste both ways, when the host allows it
     bool sound = false;            // ask for the PC's sound at WELCOME (a reconnect keeps the choice)
     bool soundToSpeaker = true;    // false: decode and count, play nothing (headless tests)
+    bool privacy = false;          // ask for privacy mode at WELCOME (a reconnect keeps the choice)
+    bool luma = false;             // headless: print each display's picture brightness about once a second (tests)
 };
 
 // One of the PC's displays, as WELCOME described it (the PC's pixels, virtual-desktop position).
@@ -63,6 +65,7 @@ constexpr UINT kMsgCursor = WM_APP + 2;      // the PC's pointer shape changed
 constexpr UINT kMsgPermissions = WM_APP + 3; // WELCOME arrived: what this viewer may do, the displays
 constexpr UINT kMsgDisplays = WM_APP + 4;    // the PC's displays changed (plugged in, removed, resized)
 constexpr UINT kMsgSound = WM_APP + 5;       // the PC's sound went on or off (AUDIO_STATE)
+constexpr UINT kMsgPrivacy = WM_APP + 6;     // privacy mode went on or off (PRIVACY_STATE)
 
 // A decoded picture of one display, with what its delay is measured from.
 struct Picture {
@@ -144,6 +147,12 @@ public:
     bool SoundOn() const { return soundOn_; }
     void SetSound(bool on);
 
+    // Privacy mode: off unless asked for. CanUsePrivacy: the host offers it and allows it here.
+    // PrivacyOn: the host said it is on (PRIVACY_STATE).
+    bool CanUsePrivacy() const { return (perms_ & QR_PERM_PRIVACY) && (features_ & QR_FEATURE_PRIVACY); }
+    bool PrivacyOn() const { return privacyOn_; }
+    void SetPrivacy(bool on);
+
 private:
     struct Pending; // a frame waiting for its turn to be decoded
     struct Stream;  // one display: its thread, queue and decode state
@@ -154,6 +163,7 @@ private:
     void decodeLoop(Stream &st, H264Decoder &decoder);
     void handle(Stream &st, H264Decoder &decoder, Pending &f);
     void readStamp(Stream &st, ID3D11Texture2D *tex, UINT slice, int w, int h, uint64_t offsetHostUs, bool count);
+    void readLuma(Stream &st, ID3D11Texture2D *tex, UINT slice, int w, int h);
     void csvLine(const Picture &p, int64_t captureOurClockUs, uint64_t shownUs);
     void requestKeyframe(Stream &st);
     void note(const std::string &s, uint64_t forUs); // a status line for the title
@@ -201,6 +211,7 @@ private:
     std::unique_ptr<FileReceiver> filesIn_;
     std::unique_ptr<AudioPlayer> player_; // while the sound is on
     std::atomic<bool> soundOn_{false};
+    std::atomic<bool> privacyOn_{false};
     AudioPlayStats soundTotals_; // the last player's, for Report
     bool soundUsed_ = false;
     // For the title: the last second.

@@ -1,0 +1,234 @@
+// Privacy mode for the QuicRemote host. SPDX-License-Identifier: AGPL-3.0-or-later
+#include "qr_privacy.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <future>
+#include <mutex>
+#include <string>
+#include <thread>
+
+#ifndef WDA_EXCLUDEFROMCAPTURE
+#define WDA_EXCLUDEFROMCAPTURE 0x00000011
+#endif
+
+namespace qr {
+namespace {
+
+constexpr wchar_t kClass[] = L"QuicRemotePrivacy";
+constexpr UINT_PTR kTimer = 1;
+
+std::mutex g_mu;
+int g_holds = 0;
+std::thread g_thread;
+DWORD g_threadId = 0;
+std::atomic<bool> g_on{false};
+std::atomic<uint64_t> g_blockedKeys{0}, g_blockedMouse{0};
+
+bool OurInput(DWORD flags, DWORD injectedFlag, ULONG_PTR extra) { return (flags & injectedFlag) && extra == kInjectedTag; }
+
+LRESULT CALLBACK KeyboardHook(int code, WPARAM w, LPARAM l) {
+    if (code == HC_ACTION) {
+        const auto *k = reinterpret_cast<const KBDLLHOOKSTRUCT *>(l);
+        if (!OurInput(k->flags, LLKHF_INJECTED, k->dwExtraInfo)) {
+            g_blockedKeys++;
+            return 1;
+        }
+    }
+    return CallNextHookEx(nullptr, code, w, l);
+}
+
+LRESULT CALLBACK MouseHook(int code, WPARAM w, LPARAM l) {
+    if (code == HC_ACTION) {
+        const auto *m = reinterpret_cast<const MSLLHOOKSTRUCT *>(l);
+        if (!OurInput(m->flags, LLMHF_INJECTED, m->dwExtraInfo)) {
+            g_blockedMouse++;
+            return 1;
+        }
+    }
+    return CallNextHookEx(nullptr, code, w, l);
+}
+
+// Windows' own build number (GetVersionEx lies to programs without a manifest entry).
+DWORD WindowsBuild() {
+    using RtlGetVersionFn = LONG(WINAPI *)(OSVERSIONINFOW *);
+    auto fn = reinterpret_cast<RtlGetVersionFn>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion"));
+    OSVERSIONINFOW v{sizeof v};
+    return fn && fn(&v) == 0 ? v.dwBuildNumber : 0;
+}
+
+RECT VirtualScreen() {
+    const int x = GetSystemMetrics(SM_XVIRTUALSCREEN), y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    return RECT{x, y, x + GetSystemMetrics(SM_CXVIRTUALSCREEN), y + GetSystemMetrics(SM_CYVIRTUALSCREEN)};
+}
+
+// Over every display, above other top-most windows (re-asserted: a program that makes itself
+// top-most afterwards would otherwise show above the notice).
+void Place(HWND hwnd) {
+    const RECT r = VirtualScreen();
+    SetWindowPos(hwnd, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+
+struct PaintCtx {
+    HDC dc;
+    POINT origin; // the window's top-left in screen coordinates
+};
+
+BOOL CALLBACK PaintMonitor(HMONITOR, HDC, LPRECT screen, LPARAM p) {
+    const auto *c = reinterpret_cast<const PaintCtx *>(p);
+    RECT r = *screen;
+    OffsetRect(&r, -c->origin.x, -c->origin.y);
+    const int h = r.bottom - r.top;
+    HFONT big = CreateFontW(-std::max(18, h / 24), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                            CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    HFONT small = CreateFontW(-std::max(14, h / 48), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                              CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    static const wchar_t title[] = L"Your technician is working on this PC";
+    static const wchar_t body[] = L"The screen, keyboard and mouse come back when they finish.";
+    SetBkMode(c->dc, TRANSPARENT);
+    RECT top = r, bottom = r;
+    top.bottom = r.top + h / 2;
+    bottom.top = r.top + h / 2 + h / 60;
+    HGDIOBJ old = SelectObject(c->dc, big);
+    SetTextColor(c->dc, RGB(220, 220, 220));
+    RECT measure = top;
+    DrawTextW(c->dc, title, -1, &measure, DT_CALCRECT | DT_SINGLELINE);
+    top.top = top.bottom - (measure.bottom - measure.top);
+    DrawTextW(c->dc, title, -1, &top, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(c->dc, small);
+    SetTextColor(c->dc, RGB(150, 150, 150));
+    DrawTextW(c->dc, body, -1, &bottom, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(c->dc, old);
+    DeleteObject(big);
+    DeleteObject(small);
+    return TRUE;
+}
+
+LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
+    switch (msg) {
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        RECT client;
+        GetClientRect(hwnd, &client);
+        FillRect(dc, &client, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+        RECT wr;
+        GetWindowRect(hwnd, &wr);
+        PaintCtx c{dc, {wr.left, wr.top}};
+        EnumDisplayMonitors(nullptr, nullptr, PaintMonitor, reinterpret_cast<LPARAM>(&c));
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_ERASEBKGND: return 1;
+    case WM_TIMER:
+        Place(hwnd);
+        return 0;
+    case WM_DISPLAYCHANGE:
+        Place(hwnd);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    case WM_NCHITTEST: return HTTRANSPARENT;
+    case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+    case WM_CLOSE: return 0; // only privacy mode ending closes it
+    }
+    return DefWindowProcW(hwnd, msg, w, l);
+}
+
+// The privacy thread: the window and the hooks live here, and its message loop runs the hooks
+// (a hook whose thread doesn't answer within LowLevelHooksTimeout is dropped by Windows).
+void Run(std::promise<std::string> *ready) {
+    const DWORD build = WindowsBuild();
+    if (build && build < 19041) {
+        ready->set_value("this PC's Windows is too old for privacy mode (needs Windows 10 2004 or later)");
+        return;
+    }
+    HINSTANCE inst = GetModuleHandleW(nullptr);
+    WNDCLASSEXW wc{sizeof wc};
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = inst;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.lpszClassName = kClass;
+    RegisterClassExW(&wc); // fails harmlessly when a previous privacy thread registered it
+    const RECT r = VirtualScreen();
+    HWND hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT, kClass,
+                                L"QuicRemote privacy", WS_POPUP, r.left, r.top, r.right - r.left, r.bottom - r.top, nullptr, nullptr,
+                                inst, nullptr);
+    if (!hwnd) {
+        ready->set_value("cannot make the privacy window (error " + std::to_string(GetLastError()) + ")");
+        return;
+    }
+    SetLayeredWindowAttributes(hwnd, 0, 254, LWA_ALPHA);
+    if (!SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)) {
+        const DWORD e = GetLastError();
+        DestroyWindow(hwnd);
+        ready->set_value("Windows refused to leave the privacy window out of the picture (error " + std::to_string(e) + ")");
+        return;
+    }
+    HHOOK kb = SetWindowsHookExW(WH_KEYBOARD_LL, KeyboardHook, inst, 0);
+    HHOOK mouse = SetWindowsHookExW(WH_MOUSE_LL, MouseHook, inst, 0);
+    if (!kb || !mouse) {
+        const DWORD e = GetLastError();
+        if (kb) UnhookWindowsHookEx(kb);
+        if (mouse) UnhookWindowsHookEx(mouse);
+        DestroyWindow(hwnd);
+        ready->set_value("cannot block the PC's keyboard and mouse (error " + std::to_string(e) + ")");
+        return;
+    }
+    Place(hwnd);
+    SetTimer(hwnd, kTimer, 250, nullptr);
+    g_on = true;
+    ready->set_value(std::string());
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    g_on = false;
+    KillTimer(hwnd, kTimer);
+    UnhookWindowsHookEx(kb);
+    UnhookWindowsHookEx(mouse);
+    DestroyWindow(hwnd);
+}
+
+void Release() {
+    std::thread t;
+    {
+        std::lock_guard lock(g_mu);
+        if (--g_holds > 0) return;
+        PostThreadMessageW(g_threadId, WM_QUIT, 0, 0);
+        t = std::move(g_thread);
+    }
+    if (t.joinable()) t.join();
+    std::printf("privacy: off (%llu of the PC's own key events and %llu mouse events blocked)\n",
+                (unsigned long long)g_blockedKeys.exchange(0), (unsigned long long)g_blockedMouse.exchange(0));
+    std::fflush(stdout);
+}
+
+} // namespace
+
+std::shared_ptr<void> HoldPrivacy(std::string &why) {
+    std::lock_guard lock(g_mu);
+    if (g_holds == 0) {
+        std::promise<std::string> ready;
+        auto result = ready.get_future();
+        g_thread = std::thread(Run, &ready);
+        why = result.get();
+        if (!why.empty()) {
+            g_thread.join();
+            std::printf("privacy: refused (%s)\n", why.c_str());
+            std::fflush(stdout);
+            return nullptr;
+        }
+        g_threadId = GetThreadId(g_thread.native_handle());
+        std::printf("privacy: on (the PC's screens show a notice; its keyboard and mouse are blocked)\n");
+        std::fflush(stdout);
+    }
+    g_holds++;
+    static int token;
+    return std::shared_ptr<void>(&token, [](void *) { Release(); });
+}
+
+bool PrivacyOn() { return g_on; }
+
+} // namespace qr

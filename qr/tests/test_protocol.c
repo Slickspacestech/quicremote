@@ -521,6 +521,29 @@ static void test_displays_message(void) {
     CHECK(qr_msg_encode(&w, &m) == QR_E_TOO_BIG);
 }
 
+static void test_privacy(void) {
+    uint8_t buf[2048];
+    qr_msg m, d;
+    memset(&m, 0, sizeof m);
+    m.type = QR_MSG_PRIVACY;
+    m.u.privacy.on = 1;
+    size_t n = encode(&m, buf, sizeof buf);
+    CHECK(qr_msg_decode(buf, n, &d) == QR_OK && d.type == QR_MSG_PRIVACY && d.u.privacy.on == 1);
+    buf[n - 1] = 2; /* on is a flag */
+    CHECK(qr_msg_decode(buf, n, &d) == QR_E_INVALID);
+
+    memset(&m, 0, sizeof m);
+    m.type = QR_MSG_PRIVACY_STATE;
+    m.u.privacy_state.state = QR_PRIVACY_REFUSED;
+    m.u.privacy_state.message = S("view only");
+    n = encode(&m, buf, sizeof buf);
+    CHECK(qr_msg_decode(buf, n, &d) == QR_OK && d.type == QR_MSG_PRIVACY_STATE && d.u.privacy_state.state == QR_PRIVACY_REFUSED &&
+          d.u.privacy_state.message.n == 9);
+    m.u.privacy_state.state = 7; /* a state this build doesn't know: skipped, not fatal */
+    n = encode(&m, buf, sizeof buf);
+    CHECK(qr_msg_decode(buf, n, &d) == QR_E_UNKNOWN);
+}
+
 static void test_audio(void) {
     uint8_t buf[2048];
     qr_msg m, d;
@@ -576,6 +599,7 @@ int main(void) {
     test_file_messages();
     test_displays_message();
     test_audio();
+    test_privacy();
     test_stream_of_messages();
     test_forward_compat_and_errors();
     test_relay_framing();

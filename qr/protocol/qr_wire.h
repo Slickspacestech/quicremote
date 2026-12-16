@@ -78,6 +78,8 @@ typedef enum {
     QR_MSG_DISPLAYS = 0x1D,     /* host -> viewer: the PC's displays changed (plugged in, removed, resized) */
     QR_MSG_AUDIO = 0x1E,        /* viewer -> host: start or stop the PC's sound */
     QR_MSG_AUDIO_STATE = 0x1F,  /* host -> viewer: sound is on, off, failed or refused */
+    QR_MSG_PRIVACY = 0x20,      /* viewer -> host: blank the PC's own screens and block its keyboard and mouse, or stop */
+    QR_MSG_PRIVACY_STATE = 0x21, /* host -> viewer: privacy mode is on, off, failed or refused */
     QR_MSG_FRAME = 0x40, /* first message of every video stream */
     QR_MSG_BULK = 0x41   /* first message of a bulk stream (clipboard, file pieces), either way */
 } qr_msg_type;
@@ -89,7 +91,8 @@ enum {
     QR_PERM_CLIPBOARD = 1u << 2,
     QR_PERM_FILES = 1u << 3,
     QR_PERM_KEYPASTE = 1u << 4, /* paste clipboard as keystrokes */
-    QR_PERM_AUDIO = 1u << 5     /* hear the PC's sound (still off until the viewer asks) */
+    QR_PERM_AUDIO = 1u << 5,    /* hear the PC's sound (still off until the viewer asks) */
+    QR_PERM_PRIVACY = 1u << 6   /* privacy mode (still off until the viewer asks) */
 };
 
 /* Host features, in WELCOME. */
@@ -97,7 +100,8 @@ enum {
     QR_FEATURE_DISPLAYS = 1u << 0, /* several displays at once (SUBSCRIBE ADD / REMOVE) */
     /* A display's id stays its own while it is plugged in (it is never reused for another in the
        session), and DISPLAYS says when the list changes. */
-    QR_FEATURE_AUDIO = 1u << 1 /* the PC's sound on request (AUDIO, AUDIO_STATE, audio datagrams) */
+    QR_FEATURE_AUDIO = 1u << 1, /* the PC's sound on request (AUDIO, AUDIO_STATE, audio datagrams) */
+    QR_FEATURE_PRIVACY = 1u << 2 /* privacy mode on request (PRIVACY, PRIVACY_STATE) */
 };
 
 enum { QR_CODEC_H264 = 1, QR_CODEC_HEVC = 2, QR_CODEC_AV1 = 3 };
@@ -249,6 +253,19 @@ typedef struct {
     qr_bytes message; /* why, for FAILED and REFUSED (may be empty) */
 } qr_audio_state;
 
+/* Privacy mode: the PC's own screens show a notice instead of the desktop (the technician still
+   sees the desktop) and its own keyboard and mouse do nothing. Off at the start of every session;
+   it ends at PRIVACY off or when the viewer leaves. */
+typedef struct {
+    uint64_t on; /* 1 = start, 0 = stop */
+} qr_privacy;
+
+enum { QR_PRIVACY_OFF = 0, QR_PRIVACY_ON = 1, QR_PRIVACY_FAILED = 2, QR_PRIVACY_REFUSED = 3 };
+typedef struct {
+    uint64_t state;   /* QR_PRIVACY_x */
+    qr_bytes message; /* why, for FAILED and REFUSED (may be empty) */
+} qr_privacy_state;
+
 typedef struct {
     qr_bytes shape;   /* a CSS cursor name: "default", "text", "pointer", "ew-resize", ... */
     uint64_t visible; /* 0 = the PC shows no cursor */
@@ -305,6 +322,8 @@ typedef struct {
         qr_cursor cursor;
         qr_audio audio;
         qr_audio_state audio_state;
+        qr_privacy privacy;
+        qr_privacy_state privacy_state;
         qr_file_offer file_offer;
         qr_file_result file_result;
         qr_file_cancel file_cancel;

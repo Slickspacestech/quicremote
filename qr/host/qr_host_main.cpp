@@ -51,6 +51,7 @@
 // Prints the certificate fingerprint (the viewer's --pin), then stats every 2 s: frames,
 // bitrate, encode and acknowledgement delay, and this process's CPU use.
 #include "qr_audio_sender.h"
+#include "qr_privacy.h"
 #include "qr_clipboard.h"
 #include "qr_files.h"
 #include "qr_input.h"
@@ -284,6 +285,7 @@ struct Host : SessionHandler {
         std::shared_ptr<FileReceiver> filesIn;
         std::shared_ptr<void> user;           // the files' identity, as the service (a token)
         std::shared_ptr<AudioSender> audio;   // when perms has AUDIO
+        std::shared_ptr<void> privacy;        // a hold on privacy mode while this viewer has it on
     };
     std::vector<Entry> sessions; // each held (Retain) until main drops it
     std::atomic<int> connections{0}, closedCount{0};
@@ -493,6 +495,7 @@ struct Host : SessionHandler {
             else if (!a.filesTo.empty() && !folder.empty() && SameSecret(secret, m.u.hello.grant))
                 perms |= QR_PERM_FILES; // a benchmark: files beside the synthetic picture
             if (SameSecret(secret, m.u.hello.grant) && (a.source == "desktop" || a.audioTone)) perms |= QR_PERM_AUDIO;
+            if (perms & QR_PERM_CONTROL) perms |= QR_PERM_PRIVACY; // whoever may drive the PC may blank it
             std::printf("HELLO from %.*s: %s\n", (int)m.u.hello.viewer_name.n, (const char *)m.u.hello.viewer_name.p,
                         (perms & QR_PERM_CONTROL) ? "view and control" : "view only");
             std::fflush(stdout);
@@ -538,7 +541,7 @@ struct Host : SessionHandler {
             }
             r.type = QR_MSG_WELCOME;
             r.u.welcome.permissions = perms;
-            r.u.welcome.features = QR_FEATURE_DISPLAYS | QR_FEATURE_AUDIO;
+            r.u.welcome.features = QR_FEATURE_DISPLAYS | QR_FEATURE_AUDIO | QR_FEATURE_PRIVACY;
             {
                 std::lock_guard lock(mu);
                 r.u.welcome.display_count = fillDisplays(r.u.welcome.displays);
@@ -709,6 +712,57 @@ struct Host : SessionHandler {
             }
             break;
         }
+        case QR_MSG_PRIVACY: {
+            auto state = [&](uint64_t st, const std::string &why) {
+                qr_msg x{};
+                x.type = QR_MSG_PRIVACY_STATE;
+                x.u.privacy_state.state = st;
+                x.u.privacy_state.message = {(const uint8_t *)why.data(), why.size()};
+                s.SendControl(x);
+            };
+            uint64_t perms = 0;
+            std::shared_ptr<void> hold;
+            {
+                std::lock_guard lock(mu);
+                for (auto &e : sessions)
+                    if (e.s == &s) {
+                        perms = e.perms;
+                        if (!m.u.privacy.on) hold.swap(e.privacy);
+                        else hold = e.privacy;
+                    }
+            }
+            if (!m.u.privacy.on) {
+                hold.reset(); // the last hold ends it (joins the privacy thread: never under mu)
+                state(QR_PRIVACY_OFF, PrivacyOn() ? "another technician still has privacy mode on" : "");
+                break;
+            }
+            if (!(perms & QR_PERM_PRIVACY)) {
+                state(QR_PRIVACY_REFUSED, "this session may not use privacy mode");
+                break;
+            }
+            if (hold) { // on already
+                state(QR_PRIVACY_ON, "");
+                break;
+            }
+            std::string why;
+            hold = HoldPrivacy(why);
+            if (!hold) {
+                state(QR_PRIVACY_FAILED, why);
+                break;
+            }
+            bool kept = false;
+            {
+                std::lock_guard lock(mu);
+                for (auto &e : sessions)
+                    if (e.s == &s && !s.closed()) {
+                        e.privacy = hold;
+                        kept = true;
+                    }
+            }
+            if (kept) state(QR_PRIVACY_ON, "");
+            hold.reset(); // gone meanwhile: this releases it again
+            break;
+        }
         case QR_MSG_FILE_REQUEST: {
             std::shared_ptr<FileSender> out;
             std::shared_ptr<FileReceiver> in;
@@ -764,6 +818,7 @@ struct Host : SessionHandler {
             e.filesOut.reset();
             e.filesIn.reset(); // and deletes unfinished parts
             e.audio.reset();   // stops capture, joins its thread
+            e.privacy.reset(); // the last hold ends privacy mode
             e.senders.clear(); // joins their threads
             e.s->Release();
         }

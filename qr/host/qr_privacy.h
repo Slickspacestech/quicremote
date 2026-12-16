@@ -1,0 +1,39 @@
+// Privacy mode for the QuicRemote host. SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// While it is on, the PC's own screens show a notice instead of the desktop and the PC's own
+// keyboard and mouse do nothing. The technician still sees and drives the desktop.
+//
+// - The notice is a top-most window over every display that capture leaves out
+//   (WDA_EXCLUDEFROMCAPTURE). Before Windows 10 2004 that flag acts as WDA_MONITOR (the
+//   technician would see the notice's black too), so older Windows is refused, never half on.
+// - The window lets clicks through (layered + transparent), so the technician's clicks reach
+//   the windows under it. It is 254/255 opaque, not 255: Chromium programs (Chrome, Edge, Teams,
+//   VS Code) stop drawing when a fully opaque window covers them, and the technician would see
+//   them frozen.
+// - The PC's own input: low-level keyboard and mouse hooks drop every event that is not our own
+//   injected input (kInjectedTag in dwExtraInfo, set by InputInjector). Ctrl+Alt+Del can't be
+//   blocked and still reaches the PC's user.
+// - It covers the process's own desktop (winsta0\default). The secure desktop (the credential
+//   prompt, UAC) shows on the PC as usual, and shell surfaces in higher bands (Start,
+//   notifications) can show above the notice.
+// - Each session that turns it on holds it, and it ends when the last hold goes (PRIVACY off,
+//   the viewer leaving, the host stopping).
+#pragma once
+#include <windows.h>
+
+#include <memory>
+#include <string>
+
+namespace qr {
+
+// dwExtraInfo of every input QuicRemote injects ("QRIN").
+constexpr ULONG_PTR kInjectedTag = 0x5152494Eu;
+
+// Turns privacy mode on, or keeps it on, until the returned hold is released. nullptr and why
+// when it can't be turned on.
+std::shared_ptr<void> HoldPrivacy(std::string &why);
+
+// Is privacy mode on now (for the stats line)?
+bool PrivacyOn();
+
+} // namespace qr

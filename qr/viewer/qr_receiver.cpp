@@ -44,7 +44,8 @@ struct Receiver::Stream {
     };
     Meta meta[64]; // recent frames' headers by seq
     Renderer offscreen;
-    ComPtr<ID3D11Texture2D> offTarget, stampStage;
+    ComPtr<ID3D11Texture2D> offTarget, stampStage, lumaStage;
+    uint64_t lastLumaUs = 0;
     qr_stamp_loc stampLoc{0, 0, 0, 0};
 };
 
@@ -450,6 +451,7 @@ void Receiver::OnControl(Session &s, const qr_msg &m) {
         for (const auto &x : msgs) s.SendControl(x);
         SetShowRemoteCursor(showRemoteCursor_);
         if (o_.sound && CanHearSound()) SetSound(true);
+        if (o_.privacy && CanUsePrivacy()) SetPrivacy(true);
         if (o_.notify) PostMessageW(o_.notify, kMsgPermissions, 0, 0);
         break;
     }
@@ -464,6 +466,20 @@ void Receiver::OnControl(Session &s, const qr_msg &m) {
             note(why.empty() ? std::string("sound off") : "no sound: " + why, 8000000);
         }
         if (o_.notify) PostMessageW(o_.notify, kMsgSound, 0, 0);
+        break;
+    }
+    case QR_MSG_PRIVACY_STATE: {
+        const qr_privacy_state &p = m.u.privacy_state;
+        std::string why((const char *)p.message.p, p.message.n);
+        const bool was = privacyOn_.exchange(p.state == QR_PRIVACY_ON);
+        if (p.state == QR_PRIVACY_ON) {
+            if (!was) note("privacy mode on: the PC's screens show a notice and its keyboard and mouse are blocked", 5000000);
+        } else if (p.state == QR_PRIVACY_OFF) {
+            if (was || !why.empty()) note(why.empty() ? std::string("privacy mode off") : "privacy mode off for you; " + why, 5000000);
+        } else {
+            note("no privacy mode: " + (why.empty() ? std::string("the PC refused") : why), 8000000);
+        }
+        if (o_.notify) PostMessageW(o_.notify, kMsgPrivacy, 0, 0);
         break;
     }
     case QR_MSG_CURSOR: {
@@ -593,6 +609,15 @@ void Receiver::SetSound(bool on) {
         m.u.audio.on = on ? 1 : 0;
         sp->SendControl(m);
     }
+}
+
+void Receiver::SetPrivacy(bool on) {
+    Session *sp = session_;
+    if (!sp || (on && !CanUsePrivacy())) return;
+    qr_msg m{};
+    m.type = QR_MSG_PRIVACY;
+    m.u.privacy.on = on ? 1 : 0;
+    sp->SendControl(m);
 }
 
 void Receiver::OnDatagram(Session &, const uint8_t *data, size_t len) {
@@ -781,6 +806,10 @@ void Receiver::handle(Stream &st, H264Decoder &decoder, Pending &f) {
                 st.offscreen.DrawTo(st.offTarget.Get(), d.tex.Get(), d.slice, w, h, err);
                 ctx_->Flush();
             }
+            if (o_.luma && p.known && NowUs() - st.lastLumaUs >= 1000000) {
+                st.lastLumaUs = NowUs();
+                readLuma(st, d.tex.Get(), d.slice, w, h);
+            }
             RecordShown(p, NowUs());
         }
         if ((uint64_t)d.ts != f.h.seq) {
@@ -838,6 +867,45 @@ void Receiver::csvLine(const Picture &p, int64_t cap, uint64_t shownUs) {
     fprintf(csv_, "%llu,%.1f,%llu,%d,%.2f,%.2f,%.2f,%llu\n", (unsigned long long)p.seq, (double)(cap - csvStartUs_) / 1000.0,
             (unsigned long long)p.bytes, (p.flags & QR_FRAME_KEY) ? 1 : 0, (double)((int64_t)p.arrivalUs - cap) / 1000.0,
             (double)((int64_t)p.decodedUs - cap) / 1000.0, (double)((int64_t)shownUs - cap) / 1000.0, (unsigned long long)p.displayId);
+}
+
+// For tests with nobody watching: how bright the picture is (the mean of a 1-in-16 sample of
+// its luma) and how much of it is near black, so a run can tell a desktop from a blank screen.
+void Receiver::readLuma(Stream &st, ID3D11Texture2D *tex, UINT slice, int w, int h) {
+    const UINT cw = (UINT)w & ~1u, ch = (UINT)h & ~1u;
+    D3D11_TEXTURE2D_DESC have{};
+    if (st.lumaStage) st.lumaStage->GetDesc(&have);
+    if (!st.lumaStage || have.Width != cw || have.Height != ch) {
+        st.lumaStage.Reset();
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = cw;
+        td.Height = ch;
+        td.MipLevels = td.ArraySize = td.SampleDesc.Count = 1;
+        td.Format = DXGI_FORMAT_NV12;
+        td.Usage = D3D11_USAGE_STAGING;
+        td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (FAILED(dev_->CreateTexture2D(&td, nullptr, &st.lumaStage))) return;
+    }
+    D3D11_TEXTURE2D_DESC sd{};
+    tex->GetDesc(&sd);
+    D3D11_BOX box{0, 0, 0, cw, ch, 1};
+    ctx_->CopySubresourceRegion(st.lumaStage.Get(), 0, 0, 0, 0, tex, D3D11CalcSubresource(0, slice, sd.MipLevels), &box);
+    D3D11_MAPPED_SUBRESOURCE m{};
+    if (FAILED(ctx_->Map(st.lumaStage.Get(), 0, D3D11_MAP_READ, 0, &m))) return;
+    uint64_t sum = 0, n = 0, dark = 0;
+    for (UINT y = 0; y < ch; y += 4) {
+        const uint8_t *row = (const uint8_t *)m.pData + (size_t)y * m.RowPitch;
+        for (UINT x = 0; x < cw; x += 4) {
+            sum += row[x];
+            dark += row[x] <= 24; // studio range: black is 16
+            n++;
+        }
+    }
+    ctx_->Unmap(st.lumaStage.Get(), 0);
+    if (!n) return;
+    std::printf("luma: display %llu at %.1f s: mean %.0f, %.0f%% near black\n", (unsigned long long)st.id,
+                firstUs_ ? (double)(NowUs() - firstUs_) / 1e6 : 0.0, (double)sum / (double)n, 100.0 * (double)dark / (double)n);
+    std::fflush(stdout);
 }
 
 // Reads the timestamp barcode from the bottom-left of the decoded picture (where the synthetic

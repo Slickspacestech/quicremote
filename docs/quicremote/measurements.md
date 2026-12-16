@@ -338,6 +338,23 @@ the hardware encoder. Headless viewer on the other laptop, 45 s, the lock screen
 The first picture after a switch to GDI takes about 1.8 s while the host measures its encoders;
 the choice is cached per adapter and size, so the next switch is quick.
 
+## Privacy mode (build 14)
+
+The SYSTEM service on an unlocked laptop (htlt01, 2560x1440, Intel UHD) with `qr_stampwin`
+redrawing on its screen; headless viewer on the other laptop with `--luma --privacy-at 12
+--privacy-off-at 27`, 40 s. The luma is the mean of a 1-in-16 sample of the decoded picture:
+
+| Time | Privacy | Mean luma | Near black |
+|---|---|---|---|
+| 1.6–9.4 s | off | 44 | 1% |
+| 11.0–24.9 s | on | 43–44 | 1% |
+| 25.9–38.6 s | off | 44 | 1% |
+
+527 new pictures (13.9/s) throughout, so capture kept running while the notice was up and
+left it out (were it captured, the picture would read about 16 and 100% near black). That the
+notice shows on the PC's own screens and that its keyboard and mouse are blocked needs a person
+at the PC.
+
 ## Open items
 
 - **Thin links.** The frame rate now steps down (item 11). Dropping to 720p is still open, and
