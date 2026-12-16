@@ -12,10 +12,11 @@
 //                                                     the host token, then asks the host to listen)
 //   op=session_end session=HEX                     -> ok                  (ends it: Elixir revoked it)
 //   op=sessions                                    -> ok, host (1 = the host is running), active,
-//                                                     ended (build 21: the agent polls it while a
-//                                                     platform session is open, to say when it ends)
+//                                                     connected, ended (build 21: the agent polls it
+//                                                     while a platform session is open)
 //
-// active is the platform sessions the host still has ("HEX,HEX"); ended is the ones that ended in
+// active is the platform sessions the host still has ("HEX,HEX"); connected is those of them whose
+// viewer the host let in (build 22; the rest wait for a viewer, or for Ask first); ended is the ones that ended in
 // the last hour, newest last ("HEX:reason,HEX:reason"). A reason is one of kEndReasons. With
 // host=0 the host isn't running, so it has no sessions: they ended with it.
 //

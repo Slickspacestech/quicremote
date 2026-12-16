@@ -691,15 +691,27 @@ struct Host : SessionHandler {
         }
         if (op == "sessions") {
             // A listener is listed until reap closes it, then it is in ended: never in neither.
+            // connected: the ones whose viewer the host let in (its HELLO was granted).
             std::lock_guard lock(mu);
-            std::string active;
+            std::string active, connected;
             size_t n = 0;
             for (const auto &l : listeners) {
                 if (n++ == 200) break; // stays well inside kCtlMaxBytes
+                const std::string hex = HexOf(l->session.data(), 16);
                 if (!active.empty()) active += ',';
-                active += HexOf(l->session.data(), 16);
+                active += hex;
+                for (const auto &e : sessions)
+                    if (e.via == l && e.perms && !e.refused) {
+                        if (!connected.empty()) connected += ',';
+                        connected += hex;
+                        break;
+                    }
             }
-            return {{"ok", "1"}, {"host", "1"}, {"active", active}, {"ended", ended.List(std::chrono::steady_clock::now())}};
+            return {{"ok", "1"},
+                    {"host", "1"},
+                    {"active", active},
+                    {"connected", connected},
+                    {"ended", ended.List(std::chrono::steady_clock::now())}};
         }
         if (op == "listen") {
             if (!grants.HasKeys()) return CtlError("this host has no platform key, so it takes no platform sessions");

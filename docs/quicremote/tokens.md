@@ -161,7 +161,8 @@ agent ──pipe──▶ service (SYSTEM) ──inherited pipe──▶ qr_host
   gets an ERROR `QR_ERR_ENDED` ("the session was ended from the platform") 2 s before the close,
   says so, doesn't reconnect, and exits with code 0.
 - **`op=sessions`** (build 21) says which platform sessions are still open and which ended in
-  the last hour, and why: `active=HEX,HEX`, `ended=HEX:reason,HEX:reason`, `host=1` (`host=0`:
+  the last hour, and why: `active=HEX,HEX`, `connected=HEX` (build 22: the viewer is in, past
+  Ask first), `ended=HEX:reason,HEX:reason`, `host=1` (`host=0`:
   no host is running, so it has no sessions). The reasons are `viewer_gone`, `no_viewer`,
   `ended_at_pc`, `ended_by_platform`, `denied` (Ask first said no, or nobody could be asked) and
   `refused` (the viewer's token); a listener is in one list or the other, never neither. The
