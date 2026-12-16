@@ -344,21 +344,35 @@ bool Encoder::open(ID3D11Device* device, const std::string& backend, int w, int 
 
 void Encoder::applyBitrate(int bitrate) {
     if (!codecApi_ || bitrate <= 0) return;
+    // An async encoder reads these on its own thread, so it can see them between two calls.
+    // Raise the ceiling before the mean and lower it after, so the mean is never above the
+    // maximum: Intel's Quick Sync encoder failed the next frame after a raise, now and then.
+    const bool raising = bitrate > appliedBitrate_;
     appliedBitrate_ = bitrate;
-    setU32(codecApi_.Get(), CODECAPI_AVEncCommonMeanBitRate, static_cast<UINT32>(bitrate));
-    if (!vbrRateControl_) {
-        setU32(codecApi_.Get(), CODECAPI_AVEncCommonMaxBitRate, static_cast<UINT32>(bitrate));
-    }
-    if (vbvFrames_ > 0) {
-        setU32(codecApi_.Get(), CODECAPI_AVEncCommonBufferSize,
-               static_cast<UINT32>(std::max<int64_t>(1, static_cast<int64_t>(bitrate) * vbvFrames_ / std::max(1, fps_))));
+    auto mean = [&] { setU32(codecApi_.Get(), CODECAPI_AVEncCommonMeanBitRate, static_cast<UINT32>(bitrate)); };
+    auto ceiling = [&] {
+        if (!vbrRateControl_) {
+            setU32(codecApi_.Get(), CODECAPI_AVEncCommonMaxBitRate, static_cast<UINT32>(bitrate));
+        }
+        if (vbvFrames_ > 0) {
+            setU32(codecApi_.Get(), CODECAPI_AVEncCommonBufferSize,
+                   static_cast<UINT32>(std::max<int64_t>(1, static_cast<int64_t>(bitrate) * vbvFrames_ / std::max(1, fps_))));
+        }
+    };
+    if (raising) {
+        ceiling();
+        mean();
+    } else {
+        mean();
+        ceiling();
     }
 }
 
 void Encoder::setBitrate(int bitrate) {
+    // Applied with the next frame, once the encoder asks for it (submitSample), never while an
+    // async encoder may be in the middle of one.
     if (bitrate <= 0) return;
     targetBitrate_ = bitrate;
-    applyBitrate(bitrate);
 }
 
 bool Encoder::drainOutput(const Packet& callback, std::string* err) {
@@ -519,14 +533,14 @@ bool Encoder::submitSample(IMFSample* sample, int64_t pts, bool key, const Packe
     lastPts_ = pts;
     lastMfTime_ = mfTime;
     hasLastPts_ = true;
+    int effectiveBitrate = 0;
     if (targetBitrate_ > 0) {
-        int effectiveBitrate = targetBitrate_;
+        effectiveBitrate = targetBitrate_;
         if (!vbrRateControl_ && isStaticSettle && sampleDur > frameDur) {
             const int64_t scaled = (static_cast<int64_t>(targetBitrate_) * sampleDur) / frameDur;
             const int64_t cap = std::min<int64_t>(static_cast<int64_t>(targetBitrate_) * 8LL, 100000000LL);
             effectiveBitrate = static_cast<int>(std::clamp<int64_t>(scaled, targetBitrate_, cap));
         }
-        if (effectiveBitrate != appliedBitrate_) applyBitrate(effectiveBitrate);
     }
     ptsRing_[ptsWrite_++ & 63u] = {mfTime, pts, true};
     if (!requireHr(sample->SetSampleTime(mfTime), "SetSampleTime", err)) return false;
@@ -549,6 +563,7 @@ bool Encoder::submitSample(IMFSample* sample, int64_t pts, bool key, const Packe
             }
         }
         pendingNeedInput_ = false;
+        if (effectiveBitrate && effectiveBitrate != appliedBitrate_) applyBitrate(effectiveBitrate);
         if (key) setU32(codecApi_.Get(), CODECAPI_AVEncVideoForceKeyFrame, 1);
         HRESULT inHr = mft_->ProcessInput(inStreamId_, sample, 0);
         if (inHr == MF_E_NOTACCEPTING) {
@@ -600,6 +615,7 @@ bool Encoder::submitSample(IMFSample* sample, int64_t pts, bool key, const Packe
             }
         }
     } else {
+        if (effectiveBitrate && effectiveBitrate != appliedBitrate_) applyBitrate(effectiveBitrate);
         if (key) setU32(codecApi_.Get(), CODECAPI_AVEncVideoForceKeyFrame, 1);
         if (!requireHr(mft_->ProcessInput(inStreamId_, sample, 0), "ProcessInput (sync)", err)) return false;
         for (;;) {

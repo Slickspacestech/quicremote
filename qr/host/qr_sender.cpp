@@ -228,6 +228,10 @@ void VideoSender::adapt(uint64_t now, void *encoderPtr) {
         goodUs_ = now;
     }
     int next = bitrate_, nextFps = fps_;
+    // Thin mode is for links of a few Mbit/s, where even the encoder's smallest picture is
+    // too big. Above that a cut that leaves the encoder over target is a burst (a scroll
+    // starting) that it meets by lowering quality. On a LAN, cutting to 30 there never came back.
+    const int thinBps = std::max(cfg_.minBitrate * 4, cfg_.maxBitrate / 4);
     const char *why = nullptr;
     if (congested && !holding) {
         if (restoredUs_ && now - restoredUs_ < 1000000) {
@@ -245,7 +249,7 @@ void VideoSender::adapt(uint64_t now, void *encoderPtr) {
             if (usedBps > 0) target = std::min(target, usedBps * 0.85);
             next = std::max(cfg_.minBitrate, (int)std::max(target, bitrate_ * 0.7));
             why = queueing ? "queueing" : heavyLoss ? "heavy loss" : longStall ? "stalled" : "skipped captures";
-            if (perFrameBits > 0 && producedBps > 1.25 * next && now >= noFpsCutUntilUs_) {
+            if (perFrameBits > 0 && producedBps > 1.25 * next && next < thinBps && now >= noFpsCutUntilUs_) {
                 nextFps = kMinFps;
                 for (int step : kFpsSteps)
                     if (step <= fps_ && perFrameBits * step <= next) {
@@ -280,7 +284,7 @@ void VideoSender::adapt(uint64_t now, void *encoderPtr) {
             int up = cfg_.fps;
             for (int step : kFpsSteps)
                 if (step > fps_ && step < up) up = step;
-            if (pictureBits_ * up <= 0.8 * next) nextFps = up;
+            if (next >= thinBps || pictureBits_ * up <= 0.8 * next) nextFps = up;
         }
     }
     if (cfg_.logAdapt && why && next != bitrate_)
