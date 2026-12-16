@@ -40,6 +40,9 @@ public:
     // The PC's pointer as of the last Next: a CSS cursor name, or null when not known.
     virtual const char *CursorShape() const { return nullptr; }
     virtual bool CursorVisible() const { return true; }
+    // The pointer was on this source's display at the last Next. With several displays streaming,
+    // only that one reports the shape (another display's capture may still hold an older one).
+    virtual bool CursorHere() const { return true; }
 };
 
 struct DisplayInfo {

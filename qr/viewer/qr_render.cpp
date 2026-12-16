@@ -24,6 +24,26 @@ static bool fail(std::string &err, const char *what, HRESULT hr) {
     return false;
 }
 
+struct Renderer::Proc {
+    UINT in[2] = {0, 0}, out[2] = {0, 0};
+    ComPtr<ID3D11VideoProcessorEnumerator> venum;
+    ComPtr<ID3D11VideoProcessor> vp;
+    struct InView {
+        ID3D11Texture2D *tex;
+        UINT slice;
+        ComPtr<ID3D11VideoProcessorInputView> view;
+    };
+    std::vector<InView> inViews;
+    struct OutView {
+        ID3D11Texture2D *tex;
+        ComPtr<ID3D11VideoProcessorOutputView> view;
+    };
+    std::vector<OutView> outViews; // the swap chain's buffers rotate: one view each
+};
+
+Renderer::Renderer() = default;
+Renderer::~Renderer() = default;
+
 bool Renderer::Init(ID3D11Device *dev, std::string &err) {
     dev_ = dev;
     dev_->GetImmediateContext(&ctx_);
@@ -61,19 +81,19 @@ bool Renderer::AttachWindow(HWND hwnd, std::string &err) {
 
 bool Renderer::Resize(std::string &err) {
     if (!swap_) return true;
-    outView_.Reset();
-    outTex_ = nullptr;
+    back_.Reset();
+    rtvs_.clear();
+    for (auto &p : procs_) p->outViews.clear();
     HRESULT hr = swap_->ResizeBuffers(0, 0, 0, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
     return SUCCEEDED(hr) || fail(err, "ResizeBuffers", hr);
 }
 
-bool Renderer::ensureProcessor(UINT inW, UINT inH, UINT outW, UINT outH, std::string &err) {
-    if (vp_ && vpIn_[0] == inW && vpIn_[1] == inH && vpOut_[0] == outW && vpOut_[1] == outH) return true;
-    vp_.Reset();
-    venum_.Reset();
-    inViews_.clear();
-    outView_.Reset();
-    outTex_ = nullptr;
+Renderer::Proc *Renderer::procFor(UINT inW, UINT inH, UINT outW, UINT outH, std::string &err) {
+    for (auto &p : procs_)
+        if (p->in[0] == inW && p->in[1] == inH && p->out[0] == outW && p->out[1] == outH) return p.get();
+    // Sizes change on a resize or a display switch; a handful of live ones is plenty.
+    if (procs_.size() >= 6) procs_.erase(procs_.begin());
+    auto p = std::make_unique<Proc>();
     D3D11_VIDEO_PROCESSOR_CONTENT_DESC cd{};
     cd.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
     cd.InputWidth = inW;
@@ -83,90 +103,137 @@ bool Renderer::ensureProcessor(UINT inW, UINT inH, UINT outW, UINT outH, std::st
     cd.InputFrameRate = cd.OutputFrameRate = {60, 1};
     cd.Usage = D3D11_VIDEO_USAGE_OPTIMAL_SPEED;
     HRESULT hr;
-    if (FAILED(hr = vdev_->CreateVideoProcessorEnumerator(&cd, &venum_))) return fail(err, "CreateVideoProcessorEnumerator", hr);
-    if (FAILED(hr = vdev_->CreateVideoProcessor(venum_.Get(), 0, &vp_))) return fail(err, "CreateVideoProcessor", hr);
+    if (FAILED(hr = vdev_->CreateVideoProcessorEnumerator(&cd, &p->venum))) {
+        fail(err, "CreateVideoProcessorEnumerator", hr);
+        return nullptr;
+    }
+    if (FAILED(hr = vdev_->CreateVideoProcessor(p->venum.Get(), 0, &p->vp))) {
+        fail(err, "CreateVideoProcessor", hr);
+        return nullptr;
+    }
     ComPtr<ID3D11VideoContext1> vctx1;
     if (SUCCEEDED(vctx_.As(&vctx1))) {
-        vctx1->VideoProcessorSetStreamColorSpace1(vp_.Get(), 0, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
-        vctx1->VideoProcessorSetOutputColorSpace1(vp_.Get(), DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+        vctx1->VideoProcessorSetStreamColorSpace1(p->vp.Get(), 0, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+        vctx1->VideoProcessorSetOutputColorSpace1(p->vp.Get(), DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
     } else {
         D3D11_VIDEO_PROCESSOR_COLOR_SPACE yuv{}, rgb{};
         yuv.YCbCr_Matrix = 1;
         yuv.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
         rgb.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
-        vctx_->VideoProcessorSetStreamColorSpace(vp_.Get(), 0, &yuv);
-        vctx_->VideoProcessorSetOutputColorSpace(vp_.Get(), &rgb);
+        vctx_->VideoProcessorSetStreamColorSpace(p->vp.Get(), 0, &yuv);
+        vctx_->VideoProcessorSetOutputColorSpace(p->vp.Get(), &rgb);
     }
-    vctx_->VideoProcessorSetStreamAutoProcessingMode(vp_.Get(), 0, FALSE);
+    vctx_->VideoProcessorSetStreamAutoProcessingMode(p->vp.Get(), 0, FALSE);
     D3D11_VIDEO_COLOR black{};
     black.RGBA.A = 1.f;
-    vctx_->VideoProcessorSetOutputBackgroundColor(vp_.Get(), FALSE, &black);
-    vpIn_[0] = inW;
-    vpIn_[1] = inH;
-    vpOut_[0] = outW;
-    vpOut_[1] = outH;
-    return true;
+    vctx_->VideoProcessorSetOutputBackgroundColor(p->vp.Get(), FALSE, &black);
+    p->in[0] = inW;
+    p->in[1] = inH;
+    p->out[0] = outW;
+    p->out[1] = outH;
+    procs_.push_back(std::move(p));
+    return procs_.back().get();
 }
 
-bool Renderer::blit(ID3D11Texture2D *target, ID3D11Texture2D *nv12, UINT slice, int srcW, int srcH, std::string &err) {
+bool Renderer::blit(ID3D11Texture2D *target, ID3D11Texture2D *nv12, UINT slice, const RECT &srcIn, const RECT &dst, bool fillRest,
+                    std::string &err) {
     D3D11_TEXTURE2D_DESC in{}, out{};
     nv12->GetDesc(&in);
     target->GetDesc(&out);
-    if (!ensureProcessor(in.Width, in.Height, out.Width, out.Height, err)) return false;
+    Proc *p = procFor(in.Width, in.Height, out.Width, out.Height, err);
+    if (!p) return false;
     HRESULT hr;
-    if (outTex_ != target || !outView_) {
-        outView_.Reset();
-        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ov{};
-        ov.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
-        if (FAILED(hr = vdev_->CreateVideoProcessorOutputView(target, venum_.Get(), &ov, &outView_)))
+    ID3D11VideoProcessorOutputView *ov = nullptr;
+    for (auto &v : p->outViews)
+        if (v.tex == target) ov = v.view.Get();
+    if (!ov) {
+        if (p->outViews.size() >= 4) p->outViews.clear();
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC od{};
+        od.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+        Proc::OutView v{target, nullptr};
+        if (FAILED(hr = vdev_->CreateVideoProcessorOutputView(target, p->venum.Get(), &od, &v.view)))
             return fail(err, "CreateVideoProcessorOutputView", hr);
-        outTex_ = target;
+        ov = v.view.Get();
+        p->outViews.push_back(std::move(v));
     }
     ID3D11VideoProcessorInputView *view = nullptr;
-    for (auto &v : inViews_)
+    for (auto &v : p->inViews)
         if (v.tex == nv12 && v.slice == slice) view = v.view.Get();
     if (!view) {
-        if (inViews_.size() > 64) inViews_.clear(); // decoders keep a fixed pool; this only trims leftovers
+        if (p->inViews.size() > 64) p->inViews.clear(); // decoders keep a fixed pool; this only trims leftovers
         D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC iv{};
         iv.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
         iv.Texture2D.ArraySlice = slice;
-        InView v{nv12, slice, nullptr};
-        if (FAILED(hr = vdev_->CreateVideoProcessorInputView(nv12, venum_.Get(), &iv, &v.view)))
+        Proc::InView v{nv12, slice, nullptr};
+        if (FAILED(hr = vdev_->CreateVideoProcessorInputView(nv12, p->venum.Get(), &iv, &v.view)))
             return fail(err, "CreateVideoProcessorInputView", hr);
         view = v.view.Get();
-        inViews_.push_back(std::move(v));
+        p->inViews.push_back(std::move(v));
     }
-    srcW = std::clamp(srcW, 2, (int)in.Width);
-    srcH = std::clamp(srcH, 2, (int)in.Height);
-    RECT src{0, 0, srcW, srcH};
-    // Fit inside the target, keeping the aspect ratio; the rest is the background colour.
-    RECT dst = FitRect((int)out.Width, (int)out.Height, srcW, srcH);
+    RECT src = srcIn;
+    src.left = std::clamp<LONG>(src.left, 0, (LONG)in.Width - 2);
+    src.top = std::clamp<LONG>(src.top, 0, (LONG)in.Height - 2);
+    src.right = std::clamp<LONG>(src.right, src.left + 2, (LONG)in.Width);
+    src.bottom = std::clamp<LONG>(src.bottom, src.top + 2, (LONG)in.Height);
+    // The target rectangle is what this blit may touch: the whole target when the rest should be
+    // black (one picture letterboxed), else only the picture's own rectangle (the others stay).
     RECT full{0, 0, (LONG)out.Width, (LONG)out.Height};
-    vctx_->VideoProcessorSetStreamSourceRect(vp_.Get(), 0, TRUE, &src);
-    vctx_->VideoProcessorSetStreamDestRect(vp_.Get(), 0, TRUE, &dst);
-    vctx_->VideoProcessorSetOutputTargetRect(vp_.Get(), TRUE, &full);
+    vctx_->VideoProcessorSetStreamSourceRect(p->vp.Get(), 0, TRUE, &src);
+    vctx_->VideoProcessorSetStreamDestRect(p->vp.Get(), 0, TRUE, &dst);
+    vctx_->VideoProcessorSetOutputTargetRect(p->vp.Get(), TRUE, fillRest ? &full : &dst);
     D3D11_VIDEO_PROCESSOR_STREAM stream{};
     stream.Enable = TRUE;
     stream.pInputSurface = view;
-    if (FAILED(hr = vctx_->VideoProcessorBlt(vp_.Get(), outView_.Get(), 0, 1, &stream))) return fail(err, "VideoProcessorBlt", hr);
+    if (FAILED(hr = vctx_->VideoProcessorBlt(p->vp.Get(), ov, 0, 1, &stream))) return fail(err, "VideoProcessorBlt", hr);
     return true;
 }
 
-bool Renderer::Draw(ID3D11Texture2D *nv12, UINT slice, int srcW, int srcH, std::string &err) {
-    if (!swap_) return (err = "no window"), false;
+void Renderer::WaitReady() {
     if (waitable_) WaitForSingleObjectEx(waitable_, 100, TRUE);
-    ComPtr<ID3D11Texture2D> back;
-    HRESULT hr = swap_->GetBuffer(0, IID_PPV_ARGS(&back));
-    if (FAILED(hr)) return fail(err, "GetBuffer", hr);
-    // Flip-model buffers rotate, so the output view follows the current one.
-    if (outTex_ != back.Get()) outView_.Reset();
-    return blit(back.Get(), nv12, slice, srcW, srcH, err);
 }
 
-bool Renderer::Present() { return swap_ && SUCCEEDED(swap_->Present(0, 0)); }
+bool Renderer::BeginFrame(int &width, int &height, std::string &err) {
+    if (!swap_) return (err = "no window"), false;
+    back_.Reset();
+    HRESULT hr = swap_->GetBuffer(0, IID_PPV_ARGS(&back_));
+    if (FAILED(hr)) return fail(err, "GetBuffer", hr);
+    D3D11_TEXTURE2D_DESC d{};
+    back_->GetDesc(&d);
+    width = (int)d.Width;
+    height = (int)d.Height;
+    ID3D11RenderTargetView *rtv = nullptr;
+    for (auto &r : rtvs_)
+        if (r.tex == back_.Get()) rtv = r.view.Get();
+    if (!rtv) {
+        if (rtvs_.size() >= 4) rtvs_.clear();
+        Rtv r{back_.Get(), nullptr};
+        if (FAILED(hr = dev_->CreateRenderTargetView(back_.Get(), nullptr, &r.view))) return fail(err, "CreateRenderTargetView", hr);
+        rtv = r.view.Get();
+        rtvs_.push_back(std::move(r));
+    }
+    const float black[4] = {0, 0, 0, 1};
+    ctx_->ClearRenderTargetView(rtv, black);
+    return true;
+}
+
+bool Renderer::DrawPicture(ID3D11Texture2D *nv12, UINT slice, const RECT &src, const RECT &dst, std::string &err) {
+    if (!back_) return (err = "no frame begun"), false;
+    if (dst.right <= dst.left || dst.bottom <= dst.top) return true;
+    return blit(back_.Get(), nv12, slice, src, dst, false, err);
+}
+
+bool Renderer::Present() {
+    if (!swap_) return false;
+    back_.Reset(); // the buffers rotate: the next frame asks for the new back buffer
+    return SUCCEEDED(swap_->Present(0, 0));
+}
 
 bool Renderer::DrawTo(ID3D11Texture2D *bgra, ID3D11Texture2D *nv12, UINT slice, int srcW, int srcH, std::string &err) {
-    return blit(bgra, nv12, slice, srcW, srcH, err);
+    D3D11_TEXTURE2D_DESC out{};
+    bgra->GetDesc(&out);
+    RECT src{0, 0, srcW, srcH};
+    RECT dst = FitRect((int)out.Width, (int)out.Height, srcW, srcH);
+    return blit(bgra, nv12, slice, src, dst, true, err);
 }
 
 } // namespace qr

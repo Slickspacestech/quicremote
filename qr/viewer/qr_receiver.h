@@ -1,12 +1,17 @@
 // The QuicRemote viewer's session: frames in, decoded and drawn, delay measured.
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
-// Frames arrive on their own QUIC streams, so a later one can finish first; the decode thread
-// puts them back in order. Delay is measured against the frame's capture time on the host:
-// directly when both run on one PC (sameClock), otherwise through the clock offset estimated
-// from PING/PONG (the least-delayed exchange wins, so the error is about half the asymmetry
-// of the path). readStamp also reads the timestamp barcode out of each decoded picture, which
-// checks the header's capture time against the picture itself.
+// Frames arrive on their own QUIC streams, so a later one can finish first; each display's
+// decode thread puts them back in order. Several displays can stream at once (the host's
+// QR_FEATURE_DISPLAYS), each with its own decoder and thread. Delay is measured against the
+// frame's capture time on the host: directly when both run on one PC (sameClock), otherwise
+// through the clock offset estimated from PING/PONG (the least-delayed exchange wins, so the
+// error is about half the asymmetry of the path). readStamp also reads the timestamp barcode
+// out of each decoded picture, which checks the header's capture time against the picture.
+//
+// Windowed, decoded pictures go to a PictureSink (the viewer's windows), which draws them and
+// reports when each reached the screen (RecordShown). Headless, each display's picture is drawn
+// into an offscreen texture on its decode thread.
 #pragma once
 #include "qr_clipboard.h"
 #include "qr_decoder.h"
@@ -29,11 +34,13 @@ namespace qr {
 
 struct ViewerOptions {
     std::string name = "QuicRemote viewer";
-    uint64_t displayId = 0; // 0 = the host's primary display
+    // The displays to show first: their ids, or empty for the host's primary. allDisplays: every
+    // display (when the host can stream several), whatever displays says.
+    std::vector<uint64_t> displays;
+    bool allDisplays = false;
     bool softwareDecode = false;
     bool sameClock = false;
     bool readStamp = false;
-    bool headless = false; // draw into an offscreen texture instead of a window
     std::string csvPath;   // one line per picture: when it arrived, decoded and was drawn
     std::vector<uint8_t> grant;    // sent in HELLO; for now the host's control secret
     bool showRemoteCursor = false; // ask the host to draw its pointer into the picture
@@ -50,15 +57,33 @@ struct RemoteDisplay {
 
 // Posted to ViewerOptions::notify.
 constexpr UINT kMsgCursor = WM_APP + 2;      // the PC's pointer shape changed
-constexpr UINT kMsgPermissions = WM_APP + 3; // the host said what this viewer may do
+constexpr UINT kMsgPermissions = WM_APP + 3; // WELCOME arrived: what this viewer may do, the displays
+
+// A decoded picture of one display, with what its delay is measured from.
+struct Picture {
+    uint64_t displayId = 0;
+    DecodedFrame frame; // holds the decoder's surface while held: keep only the latest
+    int width = 0, height = 0;
+    uint64_t seq = 0, captureUs = 0, arrivalUs = 0, decodedUs = 0, flags = 0, bytes = 0;
+    bool known = false; // the header was found (captureUs etc. are valid)
+};
+
+class PictureSink {
+public:
+    virtual ~PictureSink() = default;
+    // A display's newest picture, from its decode thread. Return quickly.
+    virtual void OnPicture(const Picture &p) = 0;
+    // The display is no longer streamed: drop its picture.
+    virtual void Forget(uint64_t displayId) = 0;
+};
 
 class Receiver : public SessionHandler {
 public:
-    // dev: multithread protected, VIDEO_SUPPORT. renderer: window renderer, or null when headless.
-    Receiver(const ViewerOptions &o, ID3D11Device *dev, Renderer *renderer);
+    // dev: multithread protected, VIDEO_SUPPORT. sink: the windows, or null for headless.
+    Receiver(const ViewerOptions &o, ID3D11Device *dev, PictureSink *sink);
     ~Receiver() override;
-    bool Start(std::string &err); // opens the decoder, starts the decode thread
-    void Stop();
+    bool Start(std::string &err); // checks a decoder opens
+    void Stop();                  // stops every display's thread; the sink has forgotten them all after
 
     void OnConnected(Session &s) override;
     void OnControl(Session &s, const qr_msg &m) override;
@@ -66,25 +91,31 @@ public:
     void OnBulk(Session &s, const qr_bulk &h, const uint8_t *payload, size_t len) override;
     void OnClosed(Session &s, QUIC_STATUS transportStatus, uint64_t appError) override;
 
-    void SendPing();           // every ~250 ms from the owner's thread
-    void RequestRedraw();      // after a window resize
+    void SendPing(); // every ~250 ms from the owner's thread
     bool Finished() const { return finished_; }
     bool Connected() const { return connected_; }
     QUIC_STATUS CloseStatus() const { return closeStatus_; }
-    std::string Title();       // one-line status for the window title
-    std::string Report();      // the run's totals and percentiles
+    std::string Title();  // one-line status for the window title
+    std::string Report(); // the run's totals and percentiles
+    // From the sink, after the picture reached the screen (not for pictures replaced before).
+    void RecordShown(const Picture &p, uint64_t shownUs);
+    void RecordReplaced(); // a picture the sink never drew: a newer one came first
 
     // Input, from the window's thread. The host ignores what it didn't grant; the viewer
     // doesn't send it in the first place.
     uint64_t Permissions() const { return perms_; }
     void Send(const qr_msg &m);
-    // What the pointer maps through: the picture's size, and the display it shows (WELCOME's
-    // size, in the PC's pixels). False until the first picture.
-    bool Geometry(int &pictureW, int &pictureH, uint64_t &displayId, int &displayW, int &displayH);
+    // The first display shown that has a picture: its id and size (WELCOME's, the PC's pixels).
+    bool Geometry(uint64_t &displayId, int &displayW, int &displayH);
     void SetShowRemoteCursor(bool show);
     std::vector<RemoteDisplay> Displays(); // the PC's displays, in WELCOME's order
-    uint64_t CurrentDisplay() { return subscribed_; }
-    bool SwitchDisplay(uint64_t id); // false: already showing it, or there is no such display
+    bool MultiDisplay() const { return (features_ & QR_FEATURE_DISPLAYS) != 0; }
+    std::vector<uint64_t> Shown();          // the displays streaming now, the first one first
+    uint64_t CurrentDisplay();              // the first of them, 0 before WELCOME
+    // Stream these displays (the first is the main one). Only the first, if the host can't
+    // stream several. False: nothing changed (already showing them, or no such display).
+    bool Show(std::vector<uint64_t> ids);
+    bool SwitchDisplay(uint64_t id) { return Show({id}); }
     std::string CursorShape(); // a CSS cursor name
     bool TypeText(uint64_t mode, uint64_t intervalMs, const std::string &utf8); // false: not allowed, or busy
     void AbortTyping();
@@ -101,46 +132,35 @@ public:
     std::vector<std::string> Notes(); // every status line so far (the last 200), for tests
 
 private:
-    struct Pending {
-        qr_frame_header h;
-        std::vector<uint8_t> data;
-        uint64_t arrivalUs;
-    };
-    void decodeLoop();
-    void handle(Pending &f);
-    void readStamp(ID3D11Texture2D *tex, UINT slice, int w, int h, uint64_t offsetHostUs, bool count);
-    struct Meta;
-    void csvLine(const Meta &m, int64_t captureOurClockUs, uint64_t decodedUs, uint64_t shownUs);
-    void requestKeyframe();
+    struct Pending; // a frame waiting for its turn to be decoded
+    struct Stream;  // one display: its thread, queue and decode state
+    std::shared_ptr<Stream> streamFor(uint64_t displayId);
+    bool showLocked(std::vector<uint64_t> ids, std::vector<qr_msg> &msgs, std::vector<std::shared_ptr<Stream>> &dropped);
+    void stopStreams(std::vector<std::shared_ptr<Stream>> &dropped);
+    void streamThread(std::shared_ptr<Stream> st);
+    void decodeLoop(Stream &st, H264Decoder &decoder);
+    void handle(Stream &st, H264Decoder &decoder, Pending &f);
+    void readStamp(Stream &st, ID3D11Texture2D *tex, UINT slice, int w, int h, uint64_t offsetHostUs, bool count);
+    void csvLine(const Picture &p, int64_t captureOurClockUs, uint64_t shownUs);
+    void requestKeyframe(Stream &st);
     void note(const std::string &s, uint64_t forUs); // a status line for the title
-    int64_t offsetUs(); // host clock minus ours
+    int64_t offsetUs();                              // host clock minus ours
 
     ViewerOptions o_;
     ComPtr<ID3D11Device> dev_;
     ComPtr<ID3D11DeviceContext> ctx_;
-    Renderer *renderer_;
-    Renderer offscreen_;
-    ComPtr<ID3D11Texture2D> offTarget_, stampStage_;
-    H264Decoder decoder_;
-    std::thread thread_;
-    std::atomic<bool> stop_{false}, finished_{false}, connected_{false}, redraw_{false};
+    PictureSink *sink_;
+    std::atomic<bool> stop_{false}, finished_{false}, connected_{false};
     std::atomic<QUIC_STATUS> closeStatus_{0};
     Session *session_ = nullptr;
-    std::atomic<uint64_t> subscribed_{0};
-    std::vector<RemoteDisplay> displays_; // under smu_
+    std::atomic<uint64_t> features_{0};
 
-    std::mutex qmu_;
-    std::condition_variable qcv_;
-    std::map<uint64_t, Pending> queue_; // by seq
-    int64_t expected_ = -1;              // next seq to decode; -1 = waiting for a keyframe
-    uint64_t lastKeyReqUs_ = 0, gapSinceUs_ = 0;
-    struct Meta {
-        uint64_t seq = 0, arrivalUs = 0, captureUs = 0, flags = 0, bytes = 0;
-        bool valid = false;
-    };
-    Meta meta_[64]; // recent frames' headers by seq, decode thread only
-    DecodedFrame last_;
-    int lastW_ = 0, lastH_ = 0;
+    // The displays streaming, in the order Show gave (under stmu_). A stream's thread is joined
+    // outside the lock: OnFrame holds a reference while it queues.
+    std::mutex stmu_;
+    std::vector<std::shared_ptr<Stream>> streams_;
+    std::atomic<int> streamCount_{0};
+    std::vector<RemoteDisplay> displays_; // under smu_
 
     std::mutex smu_;
     int64_t offset_ = 0;
@@ -148,11 +168,12 @@ private:
     std::vector<uint64_t> rtts_;
     std::vector<int64_t> arrive_, decoded_, shown_, stamp_; // microseconds
     uint64_t held_ = 0, lagged_ = 0, frames_ = 0, repeats_ = 0, keys_ = 0, bytes_ = 0, decodeErrors_ = 0, gaps_ = 0, stampMisses_ = 0;
+    uint64_t replaced_ = 0;
+    std::map<uint64_t, uint64_t> framesBy_; // per display
     uint64_t firstUs_ = 0, lastUs_ = 0;
     int64_t firstPictureUs_ = 0;
     std::string decoderName_, lastError_;
-    int width_ = 0, height_ = 0;
-    int displayW_ = 0, displayH_ = 0;   // the subscribed display, from WELCOME
+    int width_ = 0, height_ = 0; // the last picture's size (any display), for the title
     std::string cursorShape_ = "default";
     std::string status_;
     std::vector<std::string> notes_;
@@ -168,9 +189,8 @@ private:
     uint64_t winStartUs_ = 0, winFrames_ = 0, winBytes_ = 0;
     std::vector<int64_t> winShown_;
     std::string title_;
-    qr_stamp_loc stampLoc_{0, 0, 0, 0};
-    std::vector<uint8_t> stampBuf_;
-    FILE *csv_ = nullptr; // decode thread only
+    std::mutex csvmu_;
+    FILE *csv_ = nullptr;
     int64_t csvStartUs_ = -1;
 };
 

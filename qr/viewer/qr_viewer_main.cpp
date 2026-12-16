@@ -1,9 +1,10 @@
-// QuicRemoteViewer: the technicians' viewer. Phase 3: one monitor at a time, mouse and keyboard,
-// clipboard and files.
+// QuicRemoteViewer: the technicians' viewer. Phase 3: the PC's displays one at a time, all in one
+// window or a window each; mouse and keyboard, clipboard and files.
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
 //   QuicRemoteViewer (--connect H:P | --relay H:P --token HEX) --pin HEX
-//                    [--display N] [--headless --seconds N] [--same-clock] [--stamp]
+//                    [--display N] [--layout one|all|windows] [--scale fit|actual]
+//                    [--headless --seconds N] [--same-clock] [--stamp]
 //                    [--software-decode] [--bbr] [--name TEXT] [--csv FILE]
 //                    [--secret HEX] [--remote-cursor] [--input-test] [--no-clipboard]
 //                    [--send PATH]... [--get FOLDER] [--clip-picture]
@@ -23,8 +24,15 @@
 // in File Explorer there. Text and pictures copied on either side, once connected, can be pasted
 // on the other (Options > Share the clipboard).
 //
+// View: Fit to window, or Actual size (one picture pixel per screen pixel; when that is bigger
+// than the window the view follows the pointer, so its place across the window is its place
+// across the PC's screen). One display at a time, all displays in one window (placed as they are
+// on the PC), or a window per display (on this PC's other monitors when it has them; closing one
+// stops that display). --layout and --scale start in those modes; --display N with the N-th.
+//
 // Shortcuts (Options > Viewer shortcuts turns them off, so the PC gets these keys too):
-// Ctrl+Shift+V types the clipboard, Ctrl+Shift+1..9 show the PC's first to ninth display.
+// Ctrl+Shift+V types the clipboard, Ctrl+Shift+1..9 show the PC's first to ninth display (in a
+// window per display: bring its window to the front), Ctrl+Shift+0 all displays in one window.
 //
 // While the window is in front, every key goes to the PC, the Windows key and Alt+Tab too
 // (Options turns the Windows key off). Ctrl+Alt+Del can't be caught: Actions sends it.
@@ -36,6 +44,7 @@
 // (the host's synthetic source draws it). --csv: a line per picture, for plotting.
 #include "qr_receiver.h"
 #include "qr_relay_bind.h"
+#include "qr_view.h"
 
 #include <d3d10.h>
 #include <shellapi.h>
@@ -47,6 +56,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <map>
 #include <cstdio>
 #include <cstdlib>
 #include <set>
@@ -71,11 +81,14 @@ void KeepFineTimers() {
 struct Args {
     std::string connect, relay, token, pin, name = "QuicRemote viewer", csv, secret;
     uint64_t display = 0;
+    std::string layout = "one", scale = "fit";
     int seconds = 0;
     bool headless = false, sameClock = false, stamp = false, softwareDecode = false, bbr = false;
     bool remoteCursor = false, inputTest = false, noClipboard = false, clipPicture = false;
     int testIntervalMs = 20;
     int sasAt = 0;                 // --sas-at S: send Ctrl+Alt+Del S seconds after connecting (tests)
+    // --show-at "S:ID+ID,S:ID": S seconds after connecting, show those displays (tests).
+    std::vector<std::pair<int, std::vector<uint64_t>>> showAt;
     std::vector<std::string> send; // --send, for the input test
     std::string get;               // --get
 };
@@ -104,6 +117,22 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--get") a.get = v;
         else if (k == "--test-interval") a.testIntervalMs = atoi(v.c_str());
         else if (k == "--sas-at") a.sasAt = atoi(v.c_str());
+        else if (k == "--show-at") {
+            size_t i0 = 0;
+            while (i0 < v.size()) {
+                size_t comma = v.find(',', i0), colon = v.find(':', i0);
+                if (comma == std::string::npos) comma = v.size();
+                if (colon == std::string::npos || colon > comma) return false;
+                std::pair<int, std::vector<uint64_t>> step{atoi(v.substr(i0, colon - i0).c_str()), {}};
+                for (size_t j = colon + 1; j < comma;) {
+                    size_t plus = std::min(v.find('+', j), comma);
+                    step.second.push_back(strtoull(v.substr(j, plus - j).c_str(), nullptr, 10));
+                    j = plus + 1;
+                }
+                a.showAt.push_back(step);
+                i0 = comma + 1;
+            }
+        }
         else if (k == "--connect") a.connect = v;
         else if (k == "--relay") a.relay = v;
         else if (k == "--token") a.token = v;
@@ -111,10 +140,13 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--name") a.name = v;
         else if (k == "--csv") a.csv = v;
         else if (k == "--display") a.display = strtoull(v.c_str(), nullptr, 10);
+        else if (k == "--layout") a.layout = v;
+        else if (k == "--scale") a.scale = v;
         else if (k == "--seconds") a.seconds = atoi(v.c_str());
         else return false;
     }
-    return (!a.connect.empty() || !a.relay.empty()) && !a.pin.empty() && (!a.headless || a.seconds > 0);
+    return (!a.connect.empty() || !a.relay.empty()) && !a.pin.empty() && (!a.headless || a.seconds > 0) &&
+           (a.layout == "one" || a.layout == "all" || a.layout == "windows") && (a.scale == "fit" || a.scale == "actual");
 }
 
 bool split(const std::string &hp, std::string &host, uint16_t &port) {
@@ -145,8 +177,18 @@ enum : UINT {
     kCmdSendFiles,
     kCmdGetFiles,
     kCmdCancelFiles,
+    kCmdFit,
+    kCmdActual,
+    kCmdArrangeOne,
+    kCmdArrangeAll,
+    kCmdArrangeWindows,
+    kCmdToggleAll,
     kCmdDisplayFirst = 200, // + index in the PC's display list, up to QR_MAX_DISPLAYS
 };
+
+constexpr UINT kMsgLayout = WM_APP + 10; // apply the layout again (a display's window was closed)
+
+enum class Arrange { One, All, Windows };
 
 struct Ui {
     HWND hwnd = nullptr;
@@ -161,33 +203,40 @@ struct Ui {
     std::set<uint32_t> keysDown; // scan codes (0x1000 | vk for Pause) the PC has as held
     uint32_t buttons = 0;        // QR_BUTTON_x bits the PC has as held
     qr_mouse lastMove{};
+    // The windows. The main one has the menu; in a window per display, extras shows the others.
+    View view;
+    ID3D11Device *dev = nullptr;
+    std::unique_ptr<ViewWindow> mainWin;
+    std::map<uint64_t, std::unique_ptr<ViewWindow>> extras;
+    HMENU viewMenu = nullptr;
+    Arrange arrange = Arrange::One;
+    ViewScale scale = ViewScale::Fit;
+    uint64_t oneDisplay = 0;   // the display shown alone, and first in the main window
+    std::set<uint64_t> closed; // displays whose own window was closed (a window per display)
 } g_ui;
 
 bool CanControl() { return g_receiver && (g_receiver->Permissions() & QR_PERM_CONTROL); }
 
-// A point in the window's client area -> the PC's display, through the rectangle the picture is
-// drawn in. Outside the picture: false, unless clamp (a drag that left the picture).
-bool ToDisplay(int cx, int cy, bool clamp, qr_mouse &m) {
-    int pw, ph, dw, dh;
-    uint64_t id;
-    if (!g_receiver || !g_receiver->Geometry(pw, ph, id, dw, dh)) return false;
-    RECT cr;
-    GetClientRect(g_ui.hwnd, &cr);
-    const RECT d = FitRect(cr.right, cr.bottom, pw, ph);
-    const int w = d.right - d.left, h = d.bottom - d.top;
-    if (w <= 0 || h <= 0) return false;
-    if (!clamp && (cx < d.left || cy < d.top || cx >= d.right || cy >= d.bottom)) return false;
-    const double fx = std::clamp((cx - d.left + 0.5) / w, 0.0, 1.0), fy = std::clamp((cy - d.top + 0.5) / h, 0.0, 1.0);
-    m.display_id = id;
-    m.x = (uint64_t)std::clamp((int)(fx * dw), 0, dw - 1);
-    m.y = (uint64_t)std::clamp((int)(fy * dh), 0, dh - 1);
-    return true;
+ViewWindow *WindowOf(HWND h) {
+    if (!h) return nullptr;
+    if (g_ui.mainWin && g_ui.mainWin->Hwnd() == h) return g_ui.mainWin.get();
+    for (auto &[id, w] : g_ui.extras)
+        if (w && w->Hwnd() == h) return w.get();
+    return nullptr;
+}
+bool IsOurs(HWND h) { return WindowOf(h) != nullptr; }
+
+// A point in a window's client area -> one of the PC's displays, through where the window draws
+// it. Outside every display: false, unless clamp (a drag that left its display).
+bool ToDisplay(HWND hwnd, int cx, int cy, bool clamp, qr_mouse &m) {
+    ViewWindow *w = WindowOf(hwnd);
+    return w && w->Map(cx, cy, clamp, g_ui.lastMove.display_id, m);
 }
 
-void SendMouse(uint64_t action, int cx, int cy, uint64_t button = 0, int64_t delta = 0) {
+void SendMouse(HWND hwnd, uint64_t action, int cx, int cy, uint64_t button = 0, int64_t delta = 0) {
     if (!CanControl()) return;
     qr_mouse m{};
-    if (!ToDisplay(cx, cy, g_ui.buttons != 0 || action == QR_MOUSE_UP, m)) return;
+    if (!ToDisplay(hwnd, cx, cy, g_ui.buttons != 0 || action == QR_MOUSE_UP, m)) return;
     m.action = action;
     m.button = button;
     m.delta = delta;
@@ -233,7 +282,7 @@ void ReleaseAll() {
 }
 
 LRESULT CALLBACK KeyboardHook(int code, WPARAM wp, LPARAM lp) {
-    if (code == HC_ACTION && g_ui.hwnd && GetForegroundWindow() == g_ui.hwnd && CanControl()) {
+    if (code == HC_ACTION && g_ui.hwnd && IsOurs(GetForegroundWindow()) && CanControl()) {
         const auto *k = reinterpret_cast<const KBDLLHOOKSTRUCT *>(lp);
         const bool up = (k->flags & LLKHF_UP) != 0;
         // Injected keys stay here: with the host on this PC, the host's own would loop back.
@@ -251,6 +300,7 @@ LRESULT CALLBACK KeyboardHook(int code, WPARAM wp, LPARAM lp) {
                     UINT cmd = 0;
                     if (k->vkCode == 'V') cmd = kCmdTypeUnicode;
                     else if (k->vkCode >= '1' && k->vkCode <= '9') cmd = kCmdDisplayFirst + (k->vkCode - '1');
+                    else if (k->vkCode == '0') cmd = kCmdToggleAll;
                     if (cmd) {
                         g_ui.swallowed.insert(k->vkCode);
                         PostMessageW(g_ui.hwnd, WM_COMMAND, cmd, 0); // never a dialog inside the hook
@@ -380,12 +430,12 @@ std::wstring PickFolder(HWND owner) {
     return out;
 }
 
-// The Display menu: one item per display of the PC, the one shown checked.
+// The Display menu: one item per display of the PC, the ones shown checked.
 void UpdateDisplayMenu() {
     if (!g_ui.displayMenu) return;
     while (GetMenuItemCount(g_ui.displayMenu) > 0) DeleteMenu(g_ui.displayMenu, 0, MF_BYPOSITION);
     const auto displays = g_receiver ? g_receiver->Displays() : std::vector<RemoteDisplay>{};
-    const uint64_t current = g_receiver ? g_receiver->CurrentDisplay() : 0;
+    const auto shown = g_receiver ? g_receiver->Shown() : std::vector<uint64_t>{};
     if (displays.empty()) {
         AppendMenuW(g_ui.displayMenu, MF_STRING | MF_GRAYED, 0, L"(connecting)");
         return;
@@ -396,16 +446,153 @@ void UpdateDisplayMenu() {
                    i < 9 ? L"\tCtrl+Shift+" : L"");
         std::wstring text = label;
         if (i < 9) text += (wchar_t)(L'1' + i);
-        AppendMenuW(g_ui.displayMenu, MF_STRING | (displays[i].id == current ? MF_CHECKED : 0), kCmdDisplayFirst + i, text.c_str());
+        const bool on = std::find(shown.begin(), shown.end(), displays[i].id) != shown.end();
+        AppendMenuW(g_ui.displayMenu, MF_STRING | (on ? MF_CHECKED : 0), kCmdDisplayFirst + i, text.c_str());
     }
+}
+
+const RemoteDisplay *FindDisplay(const std::vector<RemoteDisplay> &displays, uint64_t id) {
+    for (const auto &d : displays)
+        if (d.id == id) return &d;
+    return nullptr;
+}
+
+std::wstring DisplayTitle(const std::vector<RemoteDisplay> &displays, uint64_t id) {
+    for (size_t i = 0; i < displays.size(); i++)
+        if (displays[i].id == id) {
+            wchar_t t[96];
+            swprintf_s(t, L"QuicRemote  Display %zu (%d x %d)", i + 1, displays[i].width, displays[i].height);
+            return t;
+        }
+    return L"QuicRemote";
+}
+
+// A window of its own for a display (a window per display): on another of this PC's monitors
+// when there is one, else stepped down from the main window.
+std::unique_ptr<ViewWindow> MakeDisplayWindow(size_t index, const std::wstring &title) {
+    std::vector<HMONITOR> others;
+    const HMONITOR mainMon = MonitorFromWindow(g_ui.hwnd, MONITOR_DEFAULTTONEAREST);
+    EnumDisplayMonitors(
+        nullptr, nullptr,
+        [](HMONITOR m, HDC, LPRECT, LPARAM lp) -> BOOL {
+            reinterpret_cast<std::vector<HMONITOR> *>(lp)->push_back(m);
+            return TRUE;
+        },
+        (LPARAM)&others);
+    others.erase(std::remove(others.begin(), others.end(), mainMon), others.end());
+    RECT r{};
+    if (index >= 1 && index - 1 < others.size()) {
+        MONITORINFO mi{sizeof mi};
+        GetMonitorInfoW(others[index - 1], &mi);
+        r = mi.rcWork;
+        const LONG dx = (r.right - r.left) / 20, dy = (r.bottom - r.top) / 20;
+        InflateRect(&r, -dx, -dy);
+    } else {
+        GetWindowRect(g_ui.hwnd, &r);
+        OffsetRect(&r, 40 * (LONG)index, 40 * (LONG)index);
+    }
+    HWND h = CreateWindowExW(0, L"QuicRemoteViewerDisplay", title.c_str(), WS_OVERLAPPEDWINDOW, r.left, r.top, r.right - r.left,
+                             r.bottom - r.top, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!h) return nullptr;
+    auto w = std::make_unique<ViewWindow>(h, g_ui.view);
+    std::string err;
+    if (!w->Start(g_ui.dev, err)) {
+        std::fprintf(stderr, "display window: %s\n", err.c_str());
+        w.reset();
+        DestroyWindow(h);
+        return nullptr;
+    }
+    DragAcceptFiles(h, g_receiver && g_receiver->CanTransferFiles());
+    ShowWindow(h, SW_SHOWNA); // the main window keeps the keyboard
+    return w;
+}
+
+void DropWindow(std::unique_ptr<ViewWindow> &w) {
+    if (!w) return;
+    HWND h = w->Hwnd();
+    w.reset(); // its render thread stops first
+    DestroyWindow(h);
+}
+
+void UpdateMenu();
+void ReleaseAll();
+
+// Streams the displays the layout needs and puts each in its window.
+void ApplyLayout() {
+    if (!g_receiver || !g_ui.mainWin) return;
+    const auto displays = g_receiver->Displays();
+    if (displays.empty()) return;
+    const bool multi = g_receiver->MultiDisplay() && displays.size() > 1;
+    const Arrange arr = multi ? g_ui.arrange : Arrange::One;
+    uint64_t one = g_ui.oneDisplay;
+    if (!FindDisplay(displays, one)) one = g_receiver->CurrentDisplay();
+    if (!FindDisplay(displays, one)) {
+        one = displays.front().id;
+        for (const auto &d : displays)
+            if (d.primary) one = d.id;
+    }
+    std::vector<uint64_t> ids{one};
+    if (arr != Arrange::One)
+        for (const auto &d : displays)
+            if (d.id != one && !(arr == Arrange::Windows && g_ui.closed.count(d.id))) ids.push_back(d.id);
+    if (g_receiver->Show(ids)) ReleaseAll(); // buttons held on one display don't carry over
+    const auto shown = g_receiver->Shown();
+    if (!shown.empty()) ids = shown;
+    g_ui.oneDisplay = ids.front();
+    std::vector<RemoteDisplay> inMain;
+    for (size_t i = 0; i < ids.size(); i++)
+        if (const RemoteDisplay *d = FindDisplay(displays, ids[i]); d && (i == 0 || arr != Arrange::Windows)) inMain.push_back(*d);
+    g_ui.mainWin->SetDisplays(inMain);
+    g_ui.mainWin->SetScale(g_ui.scale);
+    std::vector<uint64_t> own; // displays with a window of their own
+    if (arr == Arrange::Windows) own.assign(ids.begin() + 1, ids.end());
+    for (auto it = g_ui.extras.begin(); it != g_ui.extras.end();) {
+        if (std::find(own.begin(), own.end(), it->first) == own.end()) {
+            DropWindow(it->second);
+            it = g_ui.extras.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (size_t i = 0; i < own.size(); i++) {
+        const RemoteDisplay *d = FindDisplay(displays, own[i]);
+        if (!d) continue;
+        // Into the map only once made: creating it sends messages that look windows up there.
+        if (!g_ui.extras.count(own[i]))
+            if (auto made = MakeDisplayWindow(i + 1, DisplayTitle(displays, own[i]))) g_ui.extras[own[i]] = std::move(made);
+        auto it = g_ui.extras.find(own[i]);
+        if (it == g_ui.extras.end()) continue;
+        it->second->SetDisplays({*d});
+        it->second->SetScale(g_ui.scale);
+    }
+    std::string list, desc = arr == Arrange::One ? "one display" : arr == Arrange::All ? "all displays in one window" : "a window per display";
+    for (uint64_t id : ids) list += (list.empty() ? "" : ",") + std::to_string(id);
+    const std::string line = desc + " (" + list + "), " + (g_ui.scale == ViewScale::Fit ? "fit" : "actual size") + ", " +
+                             std::to_string(1 + g_ui.extras.size()) + " window(s)";
+    static std::string lastLine;
+    if (line != lastLine) {
+        lastLine = line;
+        std::printf("view: %s\n", line.c_str());
+        std::fflush(stdout);
+    }
+    UpdateMenu();
 }
 
 void ShowDisplay(size_t index) {
     if (!g_receiver) return;
     const auto displays = g_receiver->Displays();
     if (index >= displays.size()) return;
-    ReleaseAll(); // buttons held on one display don't carry over to another
-    if (g_receiver->SwitchDisplay(displays[index].id)) UpdateDisplayMenu();
+    const uint64_t id = displays[index].id;
+    if (g_ui.arrange == Arrange::Windows && g_receiver->MultiDisplay() && displays.size() > 1) {
+        // Each display has its window: bring that one forward (open it again if it was closed).
+        if (g_ui.closed.erase(id)) ApplyLayout();
+        auto it = g_ui.extras.find(id);
+        SetForegroundWindow(it != g_ui.extras.end() ? it->second->Hwnd() : g_ui.hwnd);
+        return;
+    }
+    g_ui.arrange = Arrange::One;
+    g_ui.oneDisplay = id;
+    ApplyLayout();
 }
 
 void UpdateMenu() {
@@ -427,6 +614,13 @@ void UpdateMenu() {
     CheckMenuItem(g_ui.menu, kCmdShortcuts, g_ui.shortcuts ? MF_CHECKED : MF_UNCHECKED);
     for (UINT id : {kCmdSendFiles, kCmdGetFiles, kCmdCancelFiles}) EnableMenuItem(g_ui.menu, id, files ? MF_ENABLED : MF_GRAYED);
     if (g_ui.hwnd) DragAcceptFiles(g_ui.hwnd, files);
+    for (auto &[id, w] : g_ui.extras) DragAcceptFiles(w->Hwnd(), files);
+    const bool multi = g_receiver && g_receiver->MultiDisplay() && g_receiver->Displays().size() > 1;
+    for (UINT id : {kCmdArrangeAll, kCmdArrangeWindows}) EnableMenuItem(g_ui.menu, id, multi ? MF_ENABLED : MF_GRAYED);
+    CheckMenuRadioItem(g_ui.menu, kCmdFit, kCmdActual, g_ui.scale == ViewScale::Fit ? kCmdFit : kCmdActual, MF_BYCOMMAND);
+    const Arrange arr = multi ? g_ui.arrange : Arrange::One;
+    CheckMenuRadioItem(g_ui.menu, kCmdArrangeOne, kCmdArrangeWindows,
+                       arr == Arrange::One ? kCmdArrangeOne : arr == Arrange::All ? kCmdArrangeAll : kCmdArrangeWindows, MF_BYCOMMAND);
     UpdateDisplayMenu();
     const UINT speed = g_ui.typeIntervalMs <= 5 ? kCmdSpeedFast : g_ui.typeIntervalMs >= 60 ? kCmdSpeedSlow : kCmdSpeedNormal;
     CheckMenuRadioItem(g_ui.menu, kCmdSpeedFast, kCmdSpeedSlow, speed, MF_BYCOMMAND);
@@ -436,6 +630,13 @@ void UpdateMenu() {
 HMENU BuildMenu() {
     HMENU bar = CreateMenu(), actions = CreatePopupMenu(), speed = CreatePopupMenu(), options = CreatePopupMenu();
     g_ui.displayMenu = CreatePopupMenu();
+    g_ui.viewMenu = CreatePopupMenu();
+    AppendMenuW(g_ui.viewMenu, MF_STRING, kCmdFit, L"Fit to window");
+    AppendMenuW(g_ui.viewMenu, MF_STRING, kCmdActual, L"Actual size (the view follows the pointer)");
+    AppendMenuW(g_ui.viewMenu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(g_ui.viewMenu, MF_STRING, kCmdArrangeOne, L"One display at a time");
+    AppendMenuW(g_ui.viewMenu, MF_STRING, kCmdArrangeAll, L"All displays in one window\tCtrl+Shift+0");
+    AppendMenuW(g_ui.viewMenu, MF_STRING, kCmdArrangeWindows, L"A window per display");
     AppendMenuW(actions, MF_STRING, kCmdSas, L"Send Ctrl+Alt+Del");
     AppendMenuW(actions, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(actions, MF_STRING, kCmdTypeUnicode, L"Type the clipboard\tCtrl+Shift+V");
@@ -455,6 +656,7 @@ HMENU BuildMenu() {
     AppendMenuW(options, MF_STRING, kCmdShortcuts, L"Viewer shortcuts (Ctrl+Shift+V, Ctrl+Shift+1-9)");
     AppendMenuW(bar, MF_POPUP, (UINT_PTR)actions, L"Actions");
     AppendMenuW(bar, MF_POPUP, (UINT_PTR)g_ui.displayMenu, L"Display");
+    AppendMenuW(bar, MF_POPUP, (UINT_PTR)g_ui.viewMenu, L"View");
     AppendMenuW(bar, MF_POPUP, (UINT_PTR)options, L"Options");
     return bar;
 }
@@ -501,6 +703,23 @@ void OnCommand(UINT id) {
     case kCmdCancelFiles:
         if (g_receiver) g_receiver->CancelFiles();
         break;
+    case kCmdFit:
+    case kCmdActual:
+        g_ui.scale = id == kCmdFit ? ViewScale::Fit : ViewScale::Actual;
+        ApplyLayout();
+        break;
+    case kCmdArrangeOne:
+    case kCmdArrangeAll:
+    case kCmdArrangeWindows:
+        g_ui.arrange = id == kCmdArrangeOne ? Arrange::One : id == kCmdArrangeAll ? Arrange::All : Arrange::Windows;
+        g_ui.closed.clear();
+        ApplyLayout();
+        break;
+    case kCmdToggleAll:
+        g_ui.arrange = g_ui.arrange == Arrange::All ? Arrange::One : Arrange::All;
+        g_ui.closed.clear();
+        ApplyLayout();
+        break;
     default:
         if (id >= kCmdDisplayFirst && id < kCmdDisplayFirst + QR_MAX_DISPLAYS) ShowDisplay(id - kCmdDisplayFirst);
         else return;
@@ -511,12 +730,13 @@ void OnCommand(UINT id) {
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_SIZE:
-        if (g_receiver) g_receiver->RequestRedraw();
+        if (ViewWindow *w = WindowOf(hwnd)) w->Resized();
         return 0;
     case WM_ERASEBKGND:
         return 1;
     case WM_MOUSEMOVE:
-        SendMouse(QR_MOUSE_MOVE, GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+        if (ViewWindow *w = WindowOf(hwnd)) w->PointerAt(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+        SendMouse(hwnd, QR_MOUSE_MOVE, GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
         return 0;
     case WM_LBUTTONDOWN:
     case WM_MBUTTONDOWN:
@@ -534,13 +754,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         const uint32_t bit = 1u << b;
         if (down) {
             qr_mouse probe{};
-            if (CanControl() && ToDisplay(GET_X_LPARAM(lp), GET_Y_LPARAM(lp), false, probe)) {
-                SendMouse(QR_MOUSE_DOWN, GET_X_LPARAM(lp), GET_Y_LPARAM(lp), b);
+            if (CanControl() && ToDisplay(hwnd, GET_X_LPARAM(lp), GET_Y_LPARAM(lp), false, probe)) {
+                SendMouse(hwnd, QR_MOUSE_DOWN, GET_X_LPARAM(lp), GET_Y_LPARAM(lp), b);
                 g_ui.buttons |= bit;
                 SetCapture(hwnd); // a drag keeps going outside the window
             }
         } else if (g_ui.buttons & bit) {
-            SendMouse(QR_MOUSE_UP, GET_X_LPARAM(lp), GET_Y_LPARAM(lp), b);
+            SendMouse(hwnd, QR_MOUSE_UP, GET_X_LPARAM(lp), GET_Y_LPARAM(lp), b);
             g_ui.buttons &= ~bit;
             if (!g_ui.buttons) ReleaseCapture();
         }
@@ -550,14 +770,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MOUSEHWHEEL: {
         POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}; // screen coordinates for wheel messages
         ScreenToClient(hwnd, &p);
-        SendMouse(msg == WM_MOUSEWHEEL ? QR_MOUSE_WHEEL : QR_MOUSE_HWHEEL, p.x, p.y, 0, GET_WHEEL_DELTA_WPARAM(wp));
+        SendMouse(hwnd, msg == WM_MOUSEWHEEL ? QR_MOUSE_WHEEL : QR_MOUSE_HWHEEL, p.x, p.y, 0, GET_WHEEL_DELTA_WPARAM(wp));
         return 0;
     }
     case WM_CAPTURECHANGED:
         if (g_ui.buttons && (HWND)lp != hwnd) ReleaseAll();
         return 0;
     case WM_ACTIVATE:
-        if (LOWORD(wp) == WA_INACTIVE) ReleaseAll();
+        // Moving to another of the viewer's windows keeps what is held (Shift while clicking there).
+        if (LOWORD(wp) == WA_INACTIVE && !IsOurs((HWND)lp)) ReleaseAll();
         return DefWindowProcW(hwnd, msg, wp, lp);
     case WM_SETCURSOR:
         if (LOWORD(lp) == HTCLIENT) {
@@ -569,15 +790,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         POINT p;
         RECT cr;
         GetCursorPos(&p);
-        if (WindowFromPoint(p) == hwnd) {
-            ScreenToClient(hwnd, &p);
-            GetClientRect(hwnd, &cr);
+        if (HWND under = WindowFromPoint(p); IsOurs(under)) {
+            ScreenToClient(under, &p);
+            GetClientRect(under, &cr);
             if (PtInRect(&cr, p)) ApplyCursor();
         }
         return 0;
     }
-    case kMsgPermissions:
+    case kMsgPermissions: // WELCOME: the displays are known, and what this session may do
+        ApplyLayout();
         UpdateMenu();
+        return 0;
+    case kMsgLayout:
+        ApplyLayout();
         return 0;
     case WM_DROPFILES: {
         HDROP drop = (HDROP)wp;
@@ -595,16 +820,26 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_KEYDOWN:
         // Watching only: the hook isn't taking keys, so the display shortcuts arrive here.
-        if (g_ui.shortcuts && !CanControl() && wp >= '1' && wp <= '9' && (GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_SHIFT) & 0x8000)) {
-            ShowDisplay((size_t)(wp - '1'));
+        if (g_ui.shortcuts && !CanControl() && wp >= '0' && wp <= '9' && (GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_SHIFT) & 0x8000)) {
+            if (wp == '0') PostMessageW(g_ui.hwnd, WM_COMMAND, kCmdToggleAll, 0);
+            else ShowDisplay((size_t)(wp - '1'));
             return 0;
         }
         return DefWindowProcW(hwnd, msg, wp, lp);
     case WM_COMMAND:
         if (HIWORD(wp) == 0) OnCommand(LOWORD(wp));
         return 0;
+    case WM_CLOSE:
+        if (hwnd != g_ui.hwnd) {
+            // A display's own window: stop showing that display (Ctrl+Shift+N opens it again).
+            for (auto &[id, w] : g_ui.extras)
+                if (w->Hwnd() == hwnd) g_ui.closed.insert(id);
+            PostMessageW(g_ui.hwnd, kMsgLayout, 0, 0);
+            return 0;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
     case WM_DESTROY:
-        PostQuitMessage(0);
+        if (hwnd == g_ui.hwnd) PostQuitMessage(0);
         return 0;
     default:
         return DefWindowProcW(hwnd, msg, wp, lp);
@@ -668,9 +903,9 @@ struct InputTest {
             finished = failed = true;
             return;
         }
-        int pw, ph, dw, dh;
+        int dw, dh;
         uint64_t id;
-        if (!g_receiver->Geometry(pw, ph, id, dw, dh) || !(g_receiver->Permissions() & QR_PERM_CONTROL)) return;
+        if (!g_receiver->Geometry(id, dw, dh) || !(g_receiver->Permissions() & QR_PERM_CONTROL)) return;
         if (now < atUs) return;
         auto next = [&](uint64_t waitMs) {
             step++;
@@ -680,7 +915,7 @@ struct InputTest {
         static const char keyText[] = "keycodes: P@ss_w0rd! {[]} ~`'\"<>|\\ end\n";
         switch (step) {
         case 0:
-            std::printf("input test: display %llu is %dx%d, picture %dx%d\n", (unsigned long long)id, dw, dh, pw, ph);
+            std::printf("input test: display %llu is %dx%d\n", (unsigned long long)id, dw, dh);
             next(1000);
             break;
         case 1: mouse(QR_MOUSE_MOVE, id, 10, 10); std::printf("input test: pointer to 10,10\n"); next(400); break;
@@ -794,6 +1029,7 @@ int main(int argc, char **argv) {
     Args a;
     if (!parse(argc, argv, a)) {
         std::fprintf(stderr, "usage: QuicRemoteViewer (--connect H:P | --relay H:P --token HEX) --pin HEX [--display N]\n"
+                             "       [--layout one|all|windows] [--scale fit|actual]\n"
                              "       [--headless --seconds N] [--same-clock] [--stamp] [--software-decode] [--bbr] [--name TEXT]\n"
                              "       [--csv FILE] [--secret HEX] [--remote-cursor] [--no-clipboard]\n"
                              "       [--input-test [--test-interval MS] [--send PATH]... [--get FOLDER] [--clip-picture]]\n");
@@ -838,7 +1074,9 @@ int main(int argc, char **argv) {
     if (SUCCEEDED(dev.As(&mt))) mt->SetMultithreadProtected(TRUE);
 
     HWND hwnd = nullptr;
-    Renderer windowRenderer;
+    g_ui.dev = dev.Get();
+    g_ui.arrange = a.layout == "all" ? Arrange::All : a.layout == "windows" ? Arrange::Windows : Arrange::One;
+    g_ui.scale = a.scale == "actual" ? ViewScale::Actual : ViewScale::Fit;
     if (!a.headless) {
         WNDCLASSEXW wc{sizeof wc};
         wc.lpfnWndProc = WndProc;
@@ -846,13 +1084,19 @@ int main(int argc, char **argv) {
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         wc.lpszClassName = L"QuicRemoteViewer";
         RegisterClassExW(&wc);
+        wc.lpszClassName = L"QuicRemoteViewerDisplay"; // a display's own window: no menu
+        RegisterClassExW(&wc);
         g_ui.menu = BuildMenu();
-        hwnd = CreateWindowExW(0, wc.lpszClassName, L"QuicRemote", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1280, 760, nullptr,
+        hwnd = CreateWindowExW(0, L"QuicRemoteViewer", L"QuicRemote", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1280, 760, nullptr,
                                g_ui.menu, wc.hInstance, nullptr);
         g_ui.hwnd = hwnd;
         g_ui.remoteCursor = a.remoteCursor;
         g_ui.shareClipboard = !a.noClipboard;
-        if (!hwnd || !windowRenderer.Init(dev.Get(), err) || !windowRenderer.AttachWindow(hwnd, err)) {
+        if (hwnd) {
+            g_ui.mainWin = std::make_unique<ViewWindow>(hwnd, g_ui.view);
+            if (!g_ui.mainWin->Start(dev.Get(), err)) g_ui.mainWin.reset();
+        }
+        if (!g_ui.mainWin) {
             std::fprintf(stderr, "window: %s\n", err.c_str());
             return 1;
         }
@@ -861,11 +1105,11 @@ int main(int argc, char **argv) {
 
     ViewerOptions vo;
     vo.name = a.name;
-    vo.displayId = a.display;
+    if (a.display) vo.displays = {a.display};
+    vo.allDisplays = g_ui.arrange != Arrange::One;
     vo.softwareDecode = a.softwareDecode;
     vo.sameClock = a.sameClock;
     vo.readStamp = a.stamp;
-    vo.headless = a.headless;
     vo.csvPath = a.csv;
     vo.grant = secret;
     vo.showRemoteCursor = a.remoteCursor;
@@ -914,11 +1158,13 @@ int main(int argc, char **argv) {
             vo.showRemoteCursor = g_ui.remoteCursor;
             vo.shareClipboard = g_ui.shareClipboard;
         }
-        Receiver rx(vo, dev.Get(), a.headless ? nullptr : &windowRenderer);
+        Receiver rx(vo, dev.Get(), a.headless ? nullptr : &g_ui.view);
         g_receiver = &rx;
+        g_ui.view.Attach(&rx);
         if (hwnd) UpdateMenu();
         if (!rx.Start(err)) {
             std::fprintf(stderr, "decoder: %s\n", err.c_str());
+            g_ui.view.Detach();
             g_receiver = nullptr;
             rc = 1;
             break;
@@ -931,6 +1177,7 @@ int main(int argc, char **argv) {
             if (!ParseHex(a.token, token) || !ResolveEndpoint(a.relay, ep, err) || !RelayBind(ep, token.data(), token.size(), 0, r, err)) {
                 std::fprintf(stderr, "relay bind failed: %s\n", err.empty() ? "bad --token" : err.c_str());
                 rx.Stop();
+                g_ui.view.Detach();
                 g_receiver = nullptr;
                 rc = 1;
                 break;
@@ -943,6 +1190,7 @@ int main(int argc, char **argv) {
         if (!client.Connect(host, port, localPort, pin.data(), &rx, ts, err)) {
             std::fprintf(stderr, "connect: %s\n", err.c_str());
             rx.Stop();
+            g_ui.view.Detach();
             g_receiver = nullptr;
             if (attempt == 0) {
                 rc = 1;
@@ -954,6 +1202,7 @@ int main(int argc, char **argv) {
         auto lastPing = std::chrono::steady_clock::now();
         std::string lastTitle;
         bool connected = false, sasSent = false;
+        size_t showStep = 0;
         auto connectedAt = std::chrono::steady_clock::time_point{};
         for (;;) {
             if (hwnd) {
@@ -978,9 +1227,24 @@ int main(int argc, char **argv) {
                 rx.Send(m);
                 std::printf("sent Ctrl+Alt+Del\n");
             }
+            if (showStep < a.showAt.size() && connected && rx.Permissions() &&
+                std::chrono::steady_clock::now() - connectedAt >= std::chrono::seconds(a.showAt[showStep].first)) {
+                const auto &ids = a.showAt[showStep++].second;
+                if (hwnd) {
+                    g_ui.arrange = ids.size() > 1 ? Arrange::All : Arrange::One;
+                    g_ui.oneDisplay = ids.front();
+                    ApplyLayout();
+                } else {
+                    rx.Show(ids);
+                }
+                std::string list;
+                for (uint64_t id : rx.Shown()) list += (list.empty() ? "" : ",") + std::to_string(id);
+                std::printf("showing display(s) %s\n", list.c_str());
+                std::fflush(stdout);
+            }
             // In front no more without a deactivation (the secure desktop after Ctrl+Alt+Del,
             // Win+L): the key releases go to the other desktop, so let go of everything now.
-            if (hwnd && GetForegroundWindow() != hwnd && !g_ui.keysDown.empty()) ReleaseAll();
+            if (hwnd && !IsOurs(GetForegroundWindow()) && !g_ui.keysDown.empty()) ReleaseAll();
             if (a.inputTest && rx.Connected()) {
                 test.tick();
                 if (test.finished) {
@@ -1009,9 +1273,12 @@ int main(int argc, char **argv) {
             }
         }
         ReleaseAll();
-        if (rx.CurrentDisplay()) vo.displayId = rx.CurrentDisplay(); // reconnect to the same monitor
-        rx.Stop(); // the decode thread uses the session (keyframe requests): stop it first
+        // Reconnect to the same displays (all of them, if that was the layout, plugged in since or not).
+        if (!rx.Shown().empty()) vo.displays = rx.Shown();
+        vo.allDisplays = g_ui.arrange == Arrange::All;
+        rx.Stop(); // the decode threads use the session (keyframe requests): stop them first
         client.Close();
+        g_ui.view.Detach();
         g_receiver = nullptr;
         if (hwnd) UpdateMenu();
         std::printf("%s", rx.Report().c_str());
@@ -1023,6 +1290,9 @@ int main(int argc, char **argv) {
         }
     }
     if (g_ui.hook) UnhookWindowsHookEx(g_ui.hook);
+    for (auto &[id, w] : g_ui.extras) DropWindow(w);
+    g_ui.extras.clear();
+    g_ui.mainWin.reset();
     if (hwnd) DestroyWindow(hwnd);
     if (!everConnected && rc == 0) std::fprintf(stderr, "never connected (transport status 0x%08lx)\n", (unsigned long)closeStatus);
     QuicShutdown();

@@ -38,8 +38,10 @@ struct SessionHandler {
     virtual void OnBulk(Session &, const qr_bulk &, const uint8_t * /*payload*/, size_t /*len*/) {}
     // Host side: an outbound frame's stream is done. delivered = the viewer acknowledged every
     // byte (and the FIN); false = it was reset or the connection ended first. sentUs is when
-    // SendFrame queued it (NowUs clock). Runs on an msquic worker: keep it short.
-    virtual void OnFrameAcked(Session &, uint64_t /*seq*/, uint64_t /*sentUs*/, size_t /*bytes*/, bool /*delivered*/) {}
+    // SendFrame queued it (NowUs clock); displayId and seq are the frame header's (each display
+    // numbers its own frames). Runs on an msquic worker: keep it short.
+    virtual void OnFrameAcked(Session &, uint64_t /*displayId*/, uint64_t /*seq*/, uint64_t /*sentUs*/, size_t /*bytes*/,
+                              bool /*delivered*/) {}
     // Connection is gone. transportStatus is nonzero when the transport ended it
     // (handshake failure, pin mismatch, idle timeout); appError is the peer's or ours.
     // A server frees the Session soon after this returns unless it is held (Session::Retain).
@@ -100,8 +102,8 @@ public:
     size_t PendingBulkBytes();
     // Starts a graceful shutdown; OnClosed follows. Safe from any thread or callback.
     void Close(uint64_t appError = 0);
-    // Backpressure: what the host has sent that is not acknowledged yet. Thread-safe.
-    Outbound Pending();
+    // Backpressure: what the host has sent of one display that is not acknowledged yet. Thread-safe.
+    Outbound Pending(uint64_t displayId);
     // msquic's view of the path. Thread-safe; false once the connection is gone.
     bool Stats(LinkStats &out);
 

@@ -91,6 +91,12 @@ Media facts from phase 2 (numbers in `docs/quicremote/measurements.md`):
 - **CUBIC, not BBR, by default.** msquic's BBR is v1: ProbeRTT every 10 s on a stable path (its minimum RTT refreshes only on a strictly lower sample) caps the window at 4 packets for 200 ms+, a visible stall. BBR only wins under heavy random loss. `--bbr` on both tools.
 - **Measure per picture.** The decoder can hand a picture back a call late, so the viewer keys each picture's header by its sample time (= seq). `--csv` writes a line per picture.
 
+Several displays at once (build 9):
+
+- **A viewer may stream several displays** when WELCOME's `features` has `QR_FEATURE_DISPLAYS`: SUBSCRIBE's appended `mode` is ONLY (the old meaning), ADD or REMOVE, and the host keeps one `VideoSender` per display (own capture, encoder, rate control). **Never re-subscribe a display that is streaming**: the host makes a new sender and its sequence numbers start over (`Receiver::showLocked` sends only ADD/REMOVE when the sets overlap). Frame acks and `Session::Pending` are per display: sequence numbers collide across displays.
+- **Viewer:** one decode thread + decoder per display (`Receiver::Stream`; the decoder lives on that thread). Windowed, pictures go to `View` (a `PictureSink`); each `ViewWindow` has a render thread that waits for the swap chain, takes the newest picture of each of its displays, draws and presents, then calls `RecordShown`, so "on screen" is measured at present and pictures replaced before a draw are counted. Several pictures share one back buffer by clearing it, then a `VideoProcessorBlt` per picture with the output target rectangle set to that picture's own rectangle.
+- **Never put a window into a lookup table before it exists**: `CreateWindowExW` sends WM_SIZE and friends to the window procedure at once, and a null entry there crashed "a window per display" on its first run.
+
 Service facts from build 8 (`qr/host/qr_service.cpp`):
 
 - **The sign-in screen, the lock screen and UAC need a SYSTEM process in the console session**, on the input desktop. The service (LocalSystem, session 0) duplicates its token, sets `TokenSessionId` and `CreateProcessAsUser`s `qr_host` on `winsta0\default`. Capture and input threads move with `syncThreadInputDesktopDetailed`; `SetThreadDesktop` fails with ERROR_BUSY on a thread that owns a window or hook, so neither the sender nor the injector thread may create one. On the test laptop the lock screen itself is the Default desktop (LockApp); Winlogon is the credential prompt and UAC.

@@ -43,7 +43,8 @@ public:
     std::unique_ptr<tv::Desktop> desk;
     UINT vendor = 0;
     SourceFrame last;
-    bool showCursor = true, cursorVisible = true;
+    bool showCursor = true, cursorVisible = true, cursorHere = true;
+    RECT bounds{};
 
     ID3D11Device *Device() const override { return desk->device(); }
     UINT Vendor() const override { return vendor; }
@@ -53,10 +54,13 @@ public:
     void SetShowCursor(bool show) override { showCursor = show; }
     const char *CursorShape() const override { return desk->cursorShape(); }
     bool CursorVisible() const override { return cursorVisible; }
+    bool CursorHere() const override { return cursorHere; }
 
     SourceResult Next(unsigned timeoutMs, SourceFrame &out, std::string &err) override {
         CURSORINFO ci{sizeof ci};
-        cursorVisible = GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING);
+        const bool got = GetCursorInfo(&ci) != FALSE;
+        cursorVisible = got && (ci.flags & CURSOR_SHOWING);
+        cursorHere = !got || PtInRect(&bounds, ci.ptScreenPos);
         switch (desk->captureFrame(timeoutMs, showCursor, &err)) {
         case tv::CaptureResult::Frame:
             last.nv12 = desk->texture();
@@ -83,6 +87,7 @@ std::unique_ptr<FrameSource> OpenDesktopSource(const tv::Display &display, std::
     s->desk = tv::Desktop::create(display, &err);
     if (!s->desk) return nullptr;
     s->vendor = display.vendor;
+    s->bounds = display.bounds;
     return s;
 }
 

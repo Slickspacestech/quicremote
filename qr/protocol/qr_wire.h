@@ -88,6 +88,11 @@ enum {
     QR_PERM_KEYPASTE = 1u << 4 /* paste clipboard as keystrokes */
 };
 
+/* Host features, in WELCOME. */
+enum {
+    QR_FEATURE_DISPLAYS = 1u << 0 /* several displays at once (SUBSCRIBE ADD / REMOVE) */
+};
+
 enum { QR_CODEC_H264 = 1, QR_CODEC_HEVC = 2, QR_CODEC_AV1 = 3 };
 enum {
     QR_FRAME_KEY = 1u << 0,
@@ -130,6 +135,7 @@ typedef struct {
     uint64_t permissions;
     uint32_t display_count;
     qr_display displays[QR_MAX_DISPLAYS];
+    uint64_t features; /* QR_FEATURE_x the host supports; appended, absent = 0 */
 } qr_welcome;
 
 typedef struct {
@@ -142,7 +148,15 @@ typedef struct {
     uint64_t max_width, max_height; /* 0 = native */
     uint64_t max_fps;               /* 0 = host default */
     uint64_t codecs;                /* bit (1 << QR_CODEC_x) per codec the viewer decodes */
+    uint64_t mode;                  /* QR_SUBSCRIBE_x; appended, absent = ONLY */
 } qr_subscribe;
+
+/* SUBSCRIBE modes. A host without QR_FEATURE_DISPLAYS in WELCOME treats every SUBSCRIBE as ONLY. */
+enum {
+    QR_SUBSCRIBE_ONLY = 0,  /* stream this display and stop every other */
+    QR_SUBSCRIBE_ADD = 1,   /* stream this display as well */
+    QR_SUBSCRIBE_REMOVE = 2 /* stop streaming this display */
+};
 
 typedef struct {
     uint64_t display_id;

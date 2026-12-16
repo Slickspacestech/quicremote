@@ -129,6 +129,7 @@ static void test_welcome_roundtrip(void) {
         d->primary = i == 0;
         d->name = S(names[i]);
     }
+    m.u.welcome.features = QR_FEATURE_DISPLAYS;
     size_t n = encode(&m, buf, sizeof buf);
     check_prefixes(buf, n);
     qr_msg d;
@@ -139,6 +140,7 @@ static void test_welcome_roundtrip(void) {
     CHECK(d.u.welcome.displays[1].x == -2560 && d.u.welcome.displays[2].y == -1440);
     CHECK(d.u.welcome.displays[2].dpi == 192 && d.u.welcome.displays[0].primary == 1);
     CHECK(bytes_eq(d.u.welcome.displays[2].name, names[2]));
+    CHECK(d.u.welcome.features == QR_FEATURE_DISPLAYS);
 }
 
 static void test_small_messages(void) {
@@ -155,6 +157,7 @@ static void test_small_messages(void) {
             m.u.subscribe.max_height = 1080;
             m.u.subscribe.max_fps = 60;
             m.u.subscribe.codecs = (1u << QR_CODEC_H264) | (1u << QR_CODEC_HEVC);
+            m.u.subscribe.mode = QR_SUBSCRIBE_ADD;
             break;
         case QR_MSG_KEYFRAME_REQUEST: m.u.keyframe_request.display_id = 9; break;
         case QR_MSG_BYE: m.u.bye.reason = 3; break;

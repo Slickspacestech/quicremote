@@ -214,7 +214,7 @@ static int decode_body(uint64_t type, qr_reader *r, qr_msg *m) {
             TRY(rd_u_max(r, &d->primary, 1));
             TRY(rd_str(r, &d->name));
         }
-        return QR_OK;
+        return rd_u_opt(r, &w->features);
     }
     case QR_MSG_ERROR:
         TRY(rd_u(r, &m->u.error.code));
@@ -225,7 +225,8 @@ static int decode_body(uint64_t type, qr_reader *r, qr_msg *m) {
         TRY(rd_u_max(r, &s->max_width, QR_MAX_DIMENSION));
         TRY(rd_u_max(r, &s->max_height, QR_MAX_DIMENSION));
         TRY(rd_u_max(r, &s->max_fps, 1000));
-        return rd_u(r, &s->codecs);
+        TRY(rd_u(r, &s->codecs));
+        return rd_u_opt(r, &s->mode);
     }
     case QR_MSG_KEYFRAME_REQUEST:
         return rd_u(r, &m->u.keyframe_request.display_id);
@@ -356,6 +357,7 @@ static void encode_body(qr_writer *w, const qr_msg *m) {
             qr_write_varint(w, d->primary);
             wr_blob(w, d->name, QR_MAX_STRING);
         }
+        qr_write_varint(w, wl->features);
         break;
     }
     case QR_MSG_ERROR:
@@ -368,6 +370,7 @@ static void encode_body(qr_writer *w, const qr_msg *m) {
         qr_write_varint(w, m->u.subscribe.max_height);
         qr_write_varint(w, m->u.subscribe.max_fps);
         qr_write_varint(w, m->u.subscribe.codecs);
+        qr_write_varint(w, m->u.subscribe.mode);
         break;
     case QR_MSG_KEYFRAME_REQUEST:
         qr_write_varint(w, m->u.keyframe_request.display_id);

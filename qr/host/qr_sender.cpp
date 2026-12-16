@@ -210,7 +210,7 @@ void VideoSender::adapt(uint64_t now, void *encoderPtr) {
     // Nor is one with a big frame still crossing: a frame counts as delivered only when all of
     // it is, and a keyframe takes ~0.4 s over 2 Mbit/s. A stall holds only the few frames the
     // send pipe allows, ~0.1 s of bitrate.
-    const Outbound pending = s_.Pending();
+    const Outbound pending = s_.Pending(displayId_);
     const bool bigFrameCrossing = (double)pending.bytes * 8 > 0.2 * bitrate_;
     const bool stalled = blocked && usedBps < 0.3 * bitrate_ && !lossy && !bigFrameCrossing;
     if (stalled) lastStallUs_ = now;
@@ -397,7 +397,8 @@ void VideoSender::run() {
         src->SetShowCursor(showCursor_);
         SourceResult r = src->Next(waitMs, f, err);
         // The pointer's shape, for the viewer's own pointer (a text beam over text, a hand on a link).
-        if (const char *shape = src->CursorShape()) {
+        const char *shape = src->CursorHere() ? src->CursorShape() : nullptr;
+        if (shape) {
             const int visible = src->CursorVisible() ? 1 : 0;
             if (cursorShape != shape || cursorVisible != visible) {
                 cursorShape = shape;
@@ -443,7 +444,7 @@ void VideoSender::run() {
         // it drains. Full = more frames in flight than a round trip's worth plus a few. Stalled =
         // the oldest unacknowledged frame has waited two round trips and more: a lost packet is
         // repaired well within that, so it means the link itself has stopped.
-        Outbound out = s_.Pending();
+        Outbound out = s_.Pending(displayId_);
         LinkStats ls;
         uint64_t rtt = s_.Stats(ls) && ls.rttUs ? ls.rttUs : 50000;
         uint64_t maxFrames = 4 + rtt / std::max<uint64_t>(1, frameUs);

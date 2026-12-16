@@ -160,7 +160,7 @@ if(QR_TRANSPORT AND WIN32)
   qr_with_msquic(qr_host)
 
   # ---- viewer: decoder, renderer, session, QuicRemoteViewer ----
-  add_library(qr_viewer_core STATIC viewer/qr_decoder.cpp viewer/qr_render.cpp viewer/qr_receiver.cpp)
+  add_library(qr_viewer_core STATIC viewer/qr_decoder.cpp viewer/qr_render.cpp viewer/qr_receiver.cpp viewer/qr_view.cpp)
   target_include_directories(qr_viewer_core PUBLIC viewer)
   target_link_libraries(qr_viewer_core PUBLIC qr_transport qr_common qr_bench d3d11 dxgi mfplat mfuuid wmcodecdspuuid ole32)
   qr_strict(qr_viewer_core)

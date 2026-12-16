@@ -120,7 +120,7 @@ struct Session::StreamState {
     bool outFrame = false;
     bool outBulk = false; // outbound bulk stream: counted in PendingBulkBytes until it ends
     bool reported = false;
-    uint64_t seq = 0, sentUs = 0;
+    uint64_t displayId = 0, seq = 0, sentUs = 0;
     size_t bytes = 0;
 };
 
@@ -243,6 +243,7 @@ bool Session::SendFrame(const qr_frame_header &h, const uint8_t *data, size_t le
 
     auto *st = new StreamState{this, nullptr, false, false};
     st->outFrame = true;
+    st->displayId = h.display_id;
     st->seq = h.seq;
     st->sentUs = NowUs();
     st->bytes = bytes.size();
@@ -309,11 +310,11 @@ size_t Session::PendingBulkBytes() {
     return n;
 }
 
-Outbound Session::Pending() {
+Outbound Session::Pending(uint64_t displayId) {
     Outbound o;
     std::lock_guard lock(mu_);
     for (auto *st : streams_) {
-        if (!st->outFrame || st->reported) continue;
+        if (!st->outFrame || st->reported || st->displayId != displayId) continue;
         o.frames++;
         o.bytes += st->bytes;
         if (!o.oldestSentUs || st->sentUs < o.oldestSentUs) o.oldestSentUs = st->sentUs;
@@ -392,18 +393,19 @@ QUIC_STATUS Session::OnStreamEvent(HQUIC stream, QUIC_STREAM_EVENT *ev) {
     case QUIC_STREAM_EVENT_SEND_SHUTDOWN_COMPLETE: {
         // Graceful = the FIN, and so every byte before it, was acknowledged.
         bool report = false;
-        uint64_t seq = 0, sentUs = 0;
+        uint64_t displayId = 0, seq = 0, sentUs = 0;
         size_t bytes = 0;
         {
             std::lock_guard lock(mu_);
             if (st && st->outFrame && !st->reported) {
                 st->reported = report = true;
+                displayId = st->displayId;
                 seq = st->seq;
                 sentUs = st->sentUs;
                 bytes = st->bytes;
             }
         }
-        if (report) handler_->OnFrameAcked(*this, seq, sentUs, bytes, ev->SEND_SHUTDOWN_COMPLETE.Graceful != 0);
+        if (report) handler_->OnFrameAcked(*this, displayId, seq, sentUs, bytes, ev->SEND_SHUTDOWN_COMPLETE.Graceful != 0);
         break;
     }
     case QUIC_STREAM_EVENT_RECEIVE:
@@ -437,7 +439,7 @@ QUIC_STATUS Session::OnStreamEvent(HQUIC stream, QUIC_STREAM_EVENT *ev) {
     case QUIC_STREAM_EVENT_SHUTDOWN_COMPLETE: {
         bool closeHere = !ev->SHUTDOWN_COMPLETE.AppCloseInProgress;
         bool report = false;
-        uint64_t seq = 0, sentUs = 0;
+        uint64_t displayId = 0, seq = 0, sentUs = 0;
         size_t bytes = 0;
         {
             std::lock_guard lock(mu_);
@@ -446,6 +448,7 @@ QUIC_STATUS Session::OnStreamEvent(HQUIC stream, QUIC_STREAM_EVENT *ev) {
                     if (streams_[i]->closedByOwner) closeHere = false;
                     if (streams_[i]->outFrame && !streams_[i]->reported && !streams_[i]->closedByOwner) {
                         report = true; // ended without SEND_SHUTDOWN_COMPLETE: not delivered
+                        displayId = streams_[i]->displayId;
                         seq = streams_[i]->seq;
                         sentUs = streams_[i]->sentUs;
                         bytes = streams_[i]->bytes;
@@ -457,7 +460,7 @@ QUIC_STATUS Session::OnStreamEvent(HQUIC stream, QUIC_STREAM_EVENT *ev) {
             }
             if (control_ == stream) control_ = nullptr;
         }
-        if (report) handler_->OnFrameAcked(*this, seq, sentUs, bytes, false);
+        if (report) handler_->OnFrameAcked(*this, displayId, seq, sentUs, bytes, false);
         if (closeHere) g_api->StreamClose(stream);
         break;
     }

@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
 //   qr_host [--source desktop|synthetic] [--port N | --relay H:P --token HEX]
-//           [--fps 60] [--bitrate 6000000] [--fixed-bitrate] [--size 1920x1080] [--no-stamp]
+//           [--fps 60] [--bitrate 6000000] [--fixed-bitrate] [--size 1920x1080] [--no-stamp] [--displays N]
 //           [--max-bitrate 20000000] [--vbv-frames 1] [--capture-min-ms MS] [--source-fps N]
 //           [--once] [--seconds N] [--bbr] [--log-adapt] [--gpu-priority normal|high|realtime]
 //           [--control | --secret HEX] [--log-input] [--copy-files PATH;PATH] [--log PATH]
@@ -28,7 +28,11 @@
 // Default: half a frame interval, so a 100 or 144 Hz screen is not held to Windows' own
 // 16.7 ms minimum (which gives 50 or 48 pictures a second). 0 keeps Windows' default.
 // --source-fps: how often the synthetic scene is redrawn (default --fps), to stand in for a
-// screen that refreshes faster than the host sends.
+// screen that refreshes faster than the host sends. --displays N: the synthetic source offers N
+// displays side by side (default 1), for testing a viewer that shows several at once.
+//
+// A viewer may stream several displays at once (WELCOME's QR_FEATURE_DISPLAYS, SUBSCRIBE ADD):
+// each gets its own capture, encoder and rate control.
 //
 // Prints the certificate fingerprint (the viewer's --pin), then stats every 2 s: frames,
 // bitrate, encode and acknowledgement delay, and this process's CPU use.
@@ -103,6 +107,7 @@ struct Args {
     std::string source = "desktop", relay, token;
     int port = 0, fps = 60, bitrate = 6000000, maxBitrate = 20000000, vbvFrames = 1, seconds = 0, width = 1920, height = 1080;
     int sourceFps = 0;
+    int syntheticDisplays = 1;
     double captureMinMs = -1; // -1: half a frame interval
     std::string gpuPriority = "normal";
     std::string secret; // hex; empty = view only
@@ -146,6 +151,7 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--vbv-frames") a.vbvFrames = atoi(v.c_str());
         else if (k == "--seconds") a.seconds = atoi(v.c_str());
         else if (k == "--source-fps") a.sourceFps = atoi(v.c_str());
+        else if (k == "--displays") a.syntheticDisplays = atoi(v.c_str());
         else if (k == "--capture-min-ms") a.captureMinMs = atof(v.c_str());
         else if (k == "--gpu-priority") a.gpuPriority = v;
         else if (k == "--size") {
@@ -153,6 +159,7 @@ bool parse(int argc, char **argv, Args &a) {
         } else return false;
     }
     return (a.source == "desktop" || a.source == "synthetic") && a.fps > 0 && a.fps <= 240 && a.sourceFps >= 0 && a.sourceFps <= 1000 &&
+           a.syntheticDisplays >= 1 && a.syntheticDisplays <= (int)QR_MAX_DISPLAYS &&
            (a.gpuPriority == "normal" || a.gpuPriority == "high" || a.gpuPriority == "realtime");
 }
 
@@ -239,7 +246,7 @@ struct Host : SessionHandler {
     std::mutex mu;
     struct Entry {
         Session *s;
-        std::shared_ptr<VideoSender> sender;
+        std::map<uint64_t, std::shared_ptr<VideoSender>> senders; // by display id
         uint64_t perms = 0;                  // QR_PERM_x granted at HELLO
         std::shared_ptr<InputInjector> input; // when perms has CONTROL
         bool showCursor = true;              // the viewer's choice (CURSOR_MODE)
@@ -251,10 +258,13 @@ struct Host : SessionHandler {
     std::vector<Entry> sessions; // each held (Retain) until main drops it
     std::atomic<int> connections{0}, closedCount{0};
 
-    std::shared_ptr<VideoSender> senderFor(Session &s) {
+    std::shared_ptr<VideoSender> senderFor(Session &s, uint64_t displayId) {
         std::lock_guard lock(mu);
         for (auto &e : sessions)
-            if (e.s == &s) return e.sender;
+            if (e.s == &s) {
+                auto it = e.senders.find(displayId);
+                return it == e.senders.end() ? nullptr : it->second;
+            }
         return nullptr;
     }
 
@@ -306,7 +316,7 @@ struct Host : SessionHandler {
         connections++;
         s.Retain(); // main releases it once the session is closed and its sender stopped
         std::lock_guard lock(mu);
-        sessions.push_back({&s, nullptr});
+        sessions.push_back({&s, {}});
         std::printf("viewer connected\n");
         std::fflush(stdout);
     }
@@ -367,14 +377,17 @@ struct Host : SessionHandler {
             }
             r.type = QR_MSG_WELCOME;
             r.u.welcome.permissions = perms;
+            r.u.welcome.features = QR_FEATURE_DISPLAYS;
             if (a.source == "synthetic") {
-                r.u.welcome.display_count = 1;
-                auto &d = r.u.welcome.displays[0];
-                d.id = 1;
-                d.width = (uint64_t)a.width;
-                d.height = (uint64_t)a.height;
-                d.dpi = 96;
-                d.primary = 1;
+                for (int i = 0; i < a.syntheticDisplays; i++) {
+                    auto &d = r.u.welcome.displays[r.u.welcome.display_count++];
+                    d.id = (uint64_t)i + 1;
+                    d.x = (int64_t)i * a.width;
+                    d.width = (uint64_t)a.width;
+                    d.height = (uint64_t)a.height;
+                    d.dpi = 96;
+                    d.primary = i == 0 ? 1 : 0;
+                }
             } else {
                 for (const auto &di : displays) {
                     if (r.u.welcome.display_count >= QR_MAX_DISPLAYS) break;
@@ -392,9 +405,31 @@ struct Host : SessionHandler {
             break;
         }
         case QR_MSG_SUBSCRIBE: {
-            uint64_t id = m.u.subscribe.display_id;
+            const uint64_t id = m.u.subscribe.display_id, mode = m.u.subscribe.mode;
+            if (mode == QR_SUBSCRIBE_REMOVE) {
+                // Stopped by main, never here (a sender's thread can't be joined in a callback).
+                std::lock_guard lock(mu);
+                for (auto &e : sessions)
+                    if (e.s == &s) {
+                        auto it = e.senders.find(id);
+                        if (it != e.senders.end()) {
+                            retired.push_back(it->second);
+                            e.senders.erase(it);
+                        }
+                    }
+                break;
+            }
+            if (mode != QR_SUBSCRIBE_ONLY && mode != QR_SUBSCRIBE_ADD) break; // a mode from a newer viewer
             VideoSender::OpenSource open;
             if (a.source == "synthetic") {
+                if (id < 1 || id > (uint64_t)a.syntheticDisplays) {
+                    r.type = QR_MSG_ERROR;
+                    r.u.error.code = QR_ERR_PROTOCOL;
+                    static const char msg[] = "no such display";
+                    r.u.error.message = {(const uint8_t *)msg, sizeof msg - 1};
+                    s.SendControl(r);
+                    break;
+                }
                 SyntheticOptions so;
                 so.width = a.width;
                 so.height = a.height;
@@ -429,31 +464,32 @@ struct Host : SessionHandler {
                 for (auto &e : sessions)
                     if (e.s == &s) cfg.showCursor = e.showCursor;
             }
-            // Phase 2: one display per viewer. A second SUBSCRIBE replaces the first; the old
-            // sender is stopped by main, never here (its thread can't be joined in a callback).
+            // ONLY replaces every display the viewer had; ADD keeps them. A display already streaming
+            // gets a new sender too (a fresh keyframe). Old senders are stopped by main, never here.
             auto sender = std::make_shared<VideoSender>(s, id, open, cfg);
             std::lock_guard lock(mu);
             for (auto &e : sessions)
                 if (e.s == &s) {
-                    if (e.sender) retired.push_back(e.sender);
-                    e.sender = sender;
+                    if (mode == QR_SUBSCRIBE_ONLY) {
+                        for (auto &kv : e.senders) retired.push_back(kv.second);
+                        e.senders.clear();
+                    } else if (auto it = e.senders.find(id); it != e.senders.end()) {
+                        retired.push_back(it->second);
+                    }
+                    e.senders[id] = sender;
                 }
             break;
         }
         case QR_MSG_KEYFRAME_REQUEST:
-            if (auto snd = senderFor(s)) snd->RequestKeyframe();
+            if (auto snd = senderFor(s, m.u.keyframe_request.display_id)) snd->RequestKeyframe();
             break;
         case QR_MSG_CURSOR_MODE: {
-            std::shared_ptr<VideoSender> snd;
-            {
-                std::lock_guard lock(mu);
-                for (auto &e : sessions)
-                    if (e.s == &s) {
-                        e.showCursor = m.u.cursor_mode.show != 0;
-                        snd = e.sender;
-                    }
-            }
-            if (snd) snd->SetShowCursor(m.u.cursor_mode.show != 0);
+            std::lock_guard lock(mu);
+            for (auto &e : sessions)
+                if (e.s == &s) {
+                    e.showCursor = m.u.cursor_mode.show != 0;
+                    for (auto &kv : e.senders) kv.second->SetShowCursor(e.showCursor);
+                }
             if (a.logInput) std::printf("input: remote cursor %s\n", m.u.cursor_mode.show ? "drawn" : "not drawn");
             break;
         }
@@ -526,8 +562,8 @@ struct Host : SessionHandler {
         }
     }
 
-    void OnFrameAcked(Session &s, uint64_t seq, uint64_t sentUs, size_t bytes, bool delivered) override {
-        if (auto snd = senderFor(s)) snd->OnAcked(seq, sentUs, bytes, delivered);
+    void OnFrameAcked(Session &s, uint64_t displayId, uint64_t seq, uint64_t sentUs, size_t bytes, bool delivered) override {
+        if (auto snd = senderFor(s, displayId)) snd->OnAcked(seq, sentUs, bytes, delivered);
     }
 
     void OnClosed(Session &, QUIC_STATUS st, uint64_t app) override {
@@ -560,7 +596,7 @@ struct Host : SessionHandler {
             e.clip.reset();   // these three join their threads too
             e.filesOut.reset();
             e.filesIn.reset(); // and deletes unfinished parts
-            e.sender.reset(); // joins its thread
+            e.senders.clear(); // joins their threads
             e.s->Release();
         }
     }
@@ -568,20 +604,20 @@ struct Host : SessionHandler {
     void printStats(CpuMeter &cpu) {
         double total, core;
         cpu.sample(total, core);
-        std::shared_ptr<VideoSender> snd;
+        std::map<uint64_t, std::shared_ptr<VideoSender>> snds;
         {
             std::lock_guard lock(mu);
-            if (!sessions.empty()) snd = sessions.front().sender;
+            if (!sessions.empty()) snds = sessions.front().senders;
         }
-        if (!snd) {
-            std::printf("cpu %.1f%% (%.0f%% of a core), waiting for a viewer\n", total, core);
-        } else {
+        if (snds.empty()) std::printf("cpu %.1f%% (%.0f%% of a core), waiting for a viewer\n", total, core);
+        for (const auto &[id, snd] : snds) {
             SenderStats st = snd->Stats();
-            char cap[32] = "";
+            char cap[32] = "", which[32] = "";
             if (st.fpsCap && st.fpsCap < a.fps) std::snprintf(cap, sizeof cap, " (max %d)", st.fpsCap);
-            std::printf("%s %dx%d via %s | %.0f fps%s %.2f Mbit/s (target %.1f) | encode p50 %.1f p95 %.1f ms | ack p50 %.1f p95 %.1f ms | "
+            if (snds.size() > 1) std::snprintf(which, sizeof which, "display %llu: ", (unsigned long long)id);
+            std::printf("%s%s %dx%d via %s | %.0f fps%s %.2f Mbit/s (target %.1f) | encode p50 %.1f p95 %.1f ms | ack p50 %.1f p95 %.1f ms | "
                         "skipped %llu | cpu %.1f%% (%.0f%% of a core)%s%s\n",
-                        st.source.c_str(), st.width, st.height, st.encoder.empty() ? "-" : st.encoder.c_str(), st.fps, cap, st.mbps,
+                        which, st.source.c_str(), st.width, st.height, st.encoder.empty() ? "-" : st.encoder.c_str(), st.fps, cap, st.mbps,
                         st.bitrate / 1e6, st.encodeMsP50, st.encodeMsP95, st.ackMsP50, st.ackMsP95, (unsigned long long)st.skipped,
                         total, core, st.error.empty() ? "" : " | ", st.error.c_str());
         }
@@ -765,7 +801,7 @@ int main(int argc, char **argv) {
             e.clip.reset();
             e.filesOut.reset();
             e.filesIn.reset();
-            e.sender.reset();
+            e.senders.clear();
             e.s->Release();
         }
     }

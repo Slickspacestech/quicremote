@@ -19,8 +19,37 @@ template <class T> T pct(std::vector<T> v, double p) {
 double ms(int64_t us) { return (double)us / 1000.0; }
 } // namespace
 
-Receiver::Receiver(const ViewerOptions &o, ID3D11Device *dev, Renderer *renderer)
-    : o_(o), dev_(dev), renderer_(renderer), showRemoteCursor_(o.showRemoteCursor), shareClipboard_(o.shareClipboard) {
+struct Receiver::Pending {
+    qr_frame_header h;
+    std::vector<uint8_t> data;
+    uint64_t arrivalUs;
+};
+
+struct Receiver::Stream {
+    uint64_t id = 0;
+    int displayW = 0, displayH = 0; // WELCOME's size
+    std::thread thread;
+    std::atomic<bool> stop{false}, hasPicture{false};
+
+    std::mutex qmu;
+    std::condition_variable qcv;
+    std::map<uint64_t, Pending> queue; // by seq
+    int64_t expected = -1;              // next seq to decode; -1 = waiting for a keyframe
+
+    // The decode thread's own.
+    uint64_t lastKeyReqUs = 0, gapSinceUs = 0;
+    struct Meta {
+        uint64_t seq = 0, arrivalUs = 0, captureUs = 0, flags = 0, bytes = 0;
+        bool valid = false;
+    };
+    Meta meta[64]; // recent frames' headers by seq
+    Renderer offscreen;
+    ComPtr<ID3D11Texture2D> offTarget, stampStage;
+    qr_stamp_loc stampLoc{0, 0, 0, 0};
+};
+
+Receiver::Receiver(const ViewerOptions &o, ID3D11Device *dev, PictureSink *sink)
+    : o_(o), dev_(dev), sink_(sink), showRemoteCursor_(o.showRemoteCursor), shareClipboard_(o.shareClipboard) {
     dev_->GetImmediateContext(&ctx_);
 }
 
@@ -30,36 +59,24 @@ Receiver::~Receiver() {
 }
 
 bool Receiver::Start(std::string &err) {
-    if (!offscreen_.Init(dev_.Get(), err)) return false;
-    std::string decErr;
-    // Opened on the decode thread (COM is per thread); wait for the answer here.
-    std::mutex m;
-    std::condition_variable cv;
-    int state = 0; // 1 ok, 2 failed
-    thread_ = std::thread([&, this] {
+    // Each display opens its own decoder on its own thread once it streams; check now that one
+    // opens at all (and which kind), on a thread of its own (COM is per thread).
+    std::string decErr, name;
+    bool ok = false;
+    std::thread([&] {
         HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        bool ok = decoder_.Open(dev_.Get(), o_.softwareDecode, decErr);
         {
-            // Notify under the lock: Start's locals (m, cv) end as soon as it sees the state.
-            std::lock_guard lock(m);
-            state = ok ? 1 : 2;
-            cv.notify_all();
-        }
-        if (ok) {
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
-            decodeLoop();
+            H264Decoder probe;
+            ok = probe.Open(dev_.Get(), o_.softwareDecode, decErr);
+            name = probe.Hardware() ? "DXVA" : "software";
         }
         if (SUCCEEDED(co)) CoUninitialize();
-    });
-    std::unique_lock lock(m);
-    cv.wait(lock, [&] { return state != 0; });
-    if (state == 2) {
-        lock.unlock();
-        thread_.join();
+    }).join();
+    if (!ok) {
         err = decErr;
         return false;
     }
-    decoderName_ = decoder_.Hardware() ? "DXVA" : "software";
+    decoderName_ = name;
     return true;
 }
 
@@ -77,8 +94,25 @@ void Receiver::Stop() {
         }
     }
     stop_ = true;
-    qcv_.notify_all();
-    if (thread_.joinable()) thread_.join();
+    std::vector<std::shared_ptr<Stream>> all;
+    {
+        std::lock_guard lock(stmu_);
+        all.swap(streams_);
+        streamCount_ = 0;
+    }
+    stopStreams(all);
+}
+
+void Receiver::stopStreams(std::vector<std::shared_ptr<Stream>> &dropped) {
+    for (auto &st : dropped) {
+        st->stop = true;
+        st->qcv.notify_all();
+    }
+    for (auto &st : dropped) {
+        if (st->thread.joinable()) st->thread.join();
+        if (sink_) sink_->Forget(st->id);
+    }
+    dropped.clear();
 }
 
 void Receiver::OnConnected(Session &s) {
@@ -98,15 +132,114 @@ void Receiver::Send(const qr_msg &m) {
     if (connected_ && session_) session_->SendControl(m);
 }
 
-bool Receiver::Geometry(int &pictureW, int &pictureH, uint64_t &displayId, int &displayW, int &displayH) {
-    std::lock_guard lock(smu_);
-    if (width_ <= 0 || height_ <= 0) return false;
-    pictureW = width_;
-    pictureH = height_;
-    displayId = subscribed_;
-    displayW = displayW_ > 0 ? displayW_ : width_;
-    displayH = displayH_ > 0 ? displayH_ : height_;
+std::shared_ptr<Receiver::Stream> Receiver::streamFor(uint64_t displayId) {
+    std::lock_guard lock(stmu_);
+    for (auto &st : streams_)
+        if (st->id == displayId) return st;
+    return nullptr;
+}
+
+bool Receiver::Geometry(uint64_t &displayId, int &displayW, int &displayH) {
+    std::lock_guard lock(stmu_);
+    for (auto &st : streams_) {
+        if (!st->hasPicture) continue;
+        displayId = st->id;
+        displayW = st->displayW;
+        displayH = st->displayH;
+        return true;
+    }
+    return false;
+}
+
+std::vector<uint64_t> Receiver::Shown() {
+    std::lock_guard lock(stmu_);
+    std::vector<uint64_t> ids;
+    for (auto &st : streams_) ids.push_back(st->id);
+    return ids;
+}
+
+uint64_t Receiver::CurrentDisplay() {
+    std::lock_guard lock(stmu_);
+    return streams_.empty() ? 0 : streams_.front()->id;
+}
+
+// Under stmu_. Works out the SUBSCRIBE messages that turn what streams now into ids, makes the
+// new displays' streams (so their first frames have somewhere to go), and hands back the ones
+// no longer wanted (their threads are joined outside the lock, after the messages are sent).
+bool Receiver::showLocked(std::vector<uint64_t> ids, std::vector<qr_msg> &msgs, std::vector<std::shared_ptr<Stream>> &dropped) {
+    std::vector<RemoteDisplay> known;
+    {
+        std::lock_guard lock(smu_);
+        known = displays_;
+    }
+    std::vector<uint64_t> want;
+    for (uint64_t id : ids) {
+        const bool exists = std::any_of(known.begin(), known.end(), [&](const RemoteDisplay &d) { return d.id == id; });
+        if (exists && std::find(want.begin(), want.end(), id) == want.end()) want.push_back(id);
+    }
+    if (!MultiDisplay() && want.size() > 1) want.resize(1);
+    if (want.empty()) return false;
+    std::vector<uint64_t> have;
+    for (auto &st : streams_) have.push_back(st->id);
+    if (have == want) return false;
+    auto in = [](const std::vector<uint64_t> &v, uint64_t id) { return std::find(v.begin(), v.end(), id) != v.end(); };
+    const bool overlap = std::any_of(want.begin(), want.end(), [&](uint64_t id) { return in(have, id); });
+    auto sub = [&](uint64_t id, uint64_t mode) {
+        qr_msg m{};
+        m.type = QR_MSG_SUBSCRIBE;
+        m.u.subscribe.display_id = id;
+        m.u.subscribe.codecs = 1u << QR_CODEC_H264;
+        m.u.subscribe.mode = mode;
+        msgs.push_back(m);
+    };
+    // A display that keeps streaming is never subscribed again: the host would start its
+    // numbering over with a new sender.
+    if (!overlap) {
+        sub(want[0], QR_SUBSCRIBE_ONLY);
+        for (size_t i = 1; i < want.size(); i++) sub(want[i], QR_SUBSCRIBE_ADD);
+    } else {
+        for (uint64_t id : want)
+            if (!in(have, id)) sub(id, QR_SUBSCRIBE_ADD);
+        for (uint64_t id : have)
+            if (!in(want, id)) sub(id, QR_SUBSCRIBE_REMOVE);
+    }
+    std::vector<std::shared_ptr<Stream>> next;
+    for (uint64_t id : want) {
+        std::shared_ptr<Stream> st;
+        for (auto &x : streams_)
+            if (x->id == id) st = x;
+        if (!st) {
+            st = std::make_shared<Stream>();
+            st->id = id;
+            for (const auto &d : known)
+                if (d.id == id) {
+                    st->displayW = d.width;
+                    st->displayH = d.height;
+                }
+            st->lastKeyReqUs = NowUs(); // its stream starts with a keyframe anyway
+            st->thread = std::thread(&Receiver::streamThread, this, st);
+        }
+        next.push_back(st);
+    }
+    for (auto &x : streams_)
+        if (!in(want, x->id)) dropped.push_back(x);
+    streams_.swap(next);
+    streamCount_ = (int)streams_.size();
     return true;
+}
+
+bool Receiver::Show(std::vector<uint64_t> ids) {
+    std::vector<qr_msg> msgs;
+    std::vector<std::shared_ptr<Stream>> dropped;
+    bool changed;
+    {
+        std::lock_guard lock(stmu_);
+        if (stop_) return false;
+        changed = showLocked(std::move(ids), msgs, dropped);
+    }
+    for (const auto &m : msgs) Send(m);
+    stopStreams(dropped);
+    return changed;
 }
 
 void Receiver::SetShowRemoteCursor(bool show) {
@@ -121,35 +254,6 @@ void Receiver::SetShowRemoteCursor(bool show) {
 std::vector<RemoteDisplay> Receiver::Displays() {
     std::lock_guard lock(smu_);
     return displays_;
-}
-
-bool Receiver::SwitchDisplay(uint64_t id) {
-    {
-        std::lock_guard lock(smu_);
-        if (id == subscribed_) return false;
-        const RemoteDisplay *d = nullptr;
-        for (const auto &x : displays_)
-            if (x.id == id) d = &x;
-        if (!d) return false;
-        subscribed_ = id;
-        displayW_ = d->width;
-        displayH_ = d->height;
-        width_ = height_ = 0; // no pointer mapping until the new display's first picture
-    }
-    {
-        // What is queued is the old display's: start again at the new one's first keyframe.
-        std::lock_guard lock(qmu_);
-        queue_.clear();
-        expected_ = -1;
-        gapSinceUs_ = 0;
-        lastKeyReqUs_ = NowUs(); // the new stream starts with a keyframe anyway
-    }
-    qr_msg m{};
-    m.type = QR_MSG_SUBSCRIBE;
-    m.u.subscribe.display_id = id;
-    m.u.subscribe.codecs = 1u << QR_CODEC_H264;
-    Send(m);
-    return true;
 }
 
 std::string Receiver::CursorShape() {
@@ -251,24 +355,15 @@ void Receiver::OnControl(Session &s, const qr_msg &m) {
     switch (m.type) {
     case QR_MSG_WELCOME: {
         const qr_welcome &w = m.u.welcome;
-        uint64_t pick = 0;
-        for (uint32_t i = 0; i < w.display_count; i++) {
-            if (o_.displayId ? w.displays[i].id == o_.displayId : w.displays[i].primary) pick = w.displays[i].id;
-        }
-        if (!pick && w.display_count) pick = w.displays[0].id;
         {
             std::lock_guard lock(smu_);
-            subscribed_ = pick;
-            displays_.clear();
+            if (!displays_.empty()) break; // a second WELCOME changes nothing
             for (uint32_t i = 0; i < w.display_count; i++) {
                 const auto &d = w.displays[i];
                 displays_.push_back({d.id, (int)d.x, (int)d.y, (int)d.width, (int)d.height, d.primary != 0});
-                if (d.id == pick) {
-                    displayW_ = (int)d.width;
-                    displayH_ = (int)d.height;
-                }
             }
         }
+        features_ = w.features;
         perms_ = w.permissions;
         {
             std::lock_guard lock(xmu_);
@@ -290,10 +385,28 @@ void Receiver::OnControl(Session &s, const qr_msg &m) {
                 filesIn_ = std::make_unique<FileReceiver>(s, say, false); // closed until asked
             }
         }
-        r.type = QR_MSG_SUBSCRIBE;
-        r.u.subscribe.display_id = pick;
-        r.u.subscribe.codecs = 1u << QR_CODEC_H264;
-        s.SendControl(r);
+        // What to show first: the ones asked for, else the primary; then, for every display, the
+        // others in WELCOME's order. The first is the main window's.
+        std::vector<uint64_t> ids = o_.displays;
+        for (uint32_t i = 0; i < w.display_count && ids.empty(); i++)
+            if (w.displays[i].primary) ids.push_back(w.displays[i].id);
+        if (ids.empty() && w.display_count) ids.push_back(w.displays[0].id);
+        if (o_.allDisplays)
+            for (uint32_t i = 0; i < w.display_count; i++)
+                if (std::find(ids.begin(), ids.end(), w.displays[i].id) == ids.end()) ids.push_back(w.displays[i].id);
+        std::vector<qr_msg> msgs;
+        std::vector<std::shared_ptr<Stream>> dropped;
+        {
+            std::lock_guard lock(stmu_);
+            if (!stop_ && !showLocked(ids, msgs, dropped) && w.display_count) {
+                // None of the asked-for displays is there any more (unplugged): the primary.
+                ids.clear();
+                for (uint32_t i = 0; i < w.display_count; i++)
+                    if (w.displays[i].primary || (i + 1 == w.display_count && ids.empty())) ids.push_back(w.displays[i].id);
+                showLocked(ids, msgs, dropped);
+            }
+        }
+        for (const auto &x : msgs) s.SendControl(x);
         SetShowRemoteCursor(showRemoteCursor_);
         if (o_.notify) PostMessageW(o_.notify, kMsgPermissions, 0, 0);
         break;
@@ -379,24 +492,29 @@ void Receiver::OnControl(Session &s, const qr_msg &m) {
 }
 
 void Receiver::OnFrame(Session &, const qr_frame_header &h, const uint8_t *payload, size_t len) {
-    if (h.display_id != subscribed_) return; // the display before a switch, still arriving
+    auto st = streamFor(h.display_id);
+    if (!st) return; // a display no longer shown, its last frames still arriving
     Pending p;
     p.h = h;
     p.data.assign(payload, payload + len);
     p.arrivalUs = NowUs();
     {
-        std::lock_guard lock(qmu_);
-        if (expected_ >= 0 && (int64_t)h.seq < expected_) return; // already skipped past it
-        queue_[h.seq] = std::move(p);
+        std::lock_guard lock(st->qmu);
+        if (st->expected >= 0 && (int64_t)h.seq < st->expected) {
+            // Far behind with a keyframe: the host started this display over (a new sender).
+            if (!(h.flags & QR_FRAME_KEY) || (int64_t)h.seq + 64 >= st->expected) return; // already skipped past it
+            st->queue.clear();
+            st->expected = -1;
+        }
+        st->queue[h.seq] = std::move(p);
     }
-    qcv_.notify_one();
+    st->qcv.notify_one();
 }
 
 void Receiver::OnClosed(Session &, QUIC_STATUS st, uint64_t) {
     closeStatus_ = st;
     connected_ = false;
     finished_ = true;
-    qcv_.notify_all();
 }
 
 void Receiver::SendPing() {
@@ -408,19 +526,14 @@ void Receiver::SendPing() {
     session_->SendControl(m);
 }
 
-void Receiver::RequestRedraw() {
-    redraw_ = true;
-    qcv_.notify_one();
-}
-
-void Receiver::requestKeyframe() {
+void Receiver::requestKeyframe(Stream &st) {
     uint64_t now = NowUs();
-    if (!session_ || now - lastKeyReqUs_ < 300000) return;
-    lastKeyReqUs_ = now;
+    if (!session_ || now - st.lastKeyReqUs < 300000) return;
+    st.lastKeyReqUs = now;
     qr_msg m;
     memset(&m, 0, sizeof m);
     m.type = QR_MSG_KEYFRAME_REQUEST;
-    m.u.keyframe_request.display_id = subscribed_;
+    m.u.keyframe_request.display_id = st.id;
     session_->SendControl(m);
 }
 
@@ -430,62 +543,83 @@ int64_t Receiver::offsetUs() {
     return offset_;
 }
 
+// One display's thread: its decoder lives and dies here (COM is per thread).
+void Receiver::streamThread(std::shared_ptr<Stream> st) {
+    HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    {
+        H264Decoder decoder;
+        std::string err;
+        if (decoder.Open(dev_.Get(), o_.softwareDecode, err)) {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+            decodeLoop(*st, decoder);
+        } else {
+            std::lock_guard lock(smu_);
+            decodeErrors_++;
+            lastError_ = "decoder: " + err;
+        }
+        st->offTarget.Reset();
+        st->stampStage.Reset();
+    }
+    if (SUCCEEDED(co)) CoUninitialize();
+}
+
 // Decode in sequence order. A frame missing for 500 ms means its stream was lost for good
 // (the host reset it, or it never came): skip to the next keyframe, asking for one if needed.
-void Receiver::decodeLoop() {
-    while (!stop_) {
+void Receiver::decodeLoop(Stream &st, H264Decoder &decoder) {
+    if (!sink_) {
+        std::string err;
+        if (!st.offscreen.Init(dev_.Get(), err)) {
+            std::lock_guard lock(smu_);
+            lastError_ = err;
+            return;
+        }
+    }
+    while (!st.stop) {
         Pending f;
         bool have = false;
         {
-            std::unique_lock lock(qmu_);
-            qcv_.wait_for(lock, std::chrono::milliseconds(50), [&] { return stop_ || redraw_ || !queue_.empty(); });
-            if (stop_) break;
+            std::unique_lock lock(st.qmu);
+            st.qcv.wait_for(lock, std::chrono::milliseconds(50), [&] { return st.stop || !st.queue.empty(); });
+            if (st.stop) break;
             uint64_t now = NowUs();
-            if (expected_ < 0) {
+            if (st.expected < 0) {
                 // Start (or restart) at a keyframe; anything before one can't be decoded.
-                for (auto it = queue_.begin(); it != queue_.end();) {
+                for (auto it = st.queue.begin(); it != st.queue.end();) {
                     if (it->second.h.flags & QR_FRAME_KEY) {
-                        expected_ = (int64_t)it->first;
+                        st.expected = (int64_t)it->first;
                         break;
                     }
-                    it = queue_.erase(it);
+                    it = st.queue.erase(it);
                 }
-                if (expected_ < 0 && session_) requestKeyframe();
+                if (st.expected < 0 && session_) requestKeyframe(st);
             }
-            if (expected_ >= 0) {
-                auto it = queue_.find((uint64_t)expected_);
-                if (it != queue_.end()) {
+            if (st.expected >= 0) {
+                auto it = st.queue.find((uint64_t)st.expected);
+                if (it != st.queue.end()) {
                     f = std::move(it->second);
-                    queue_.erase(it);
-                    expected_++;
-                    gapSinceUs_ = 0;
+                    st.queue.erase(it);
+                    st.expected++;
+                    st.gapSinceUs = 0;
                     have = true;
-                } else if (!queue_.empty()) {
-                    if (!gapSinceUs_) gapSinceUs_ = now;
-                    if (now - gapSinceUs_ > 500000) {
+                } else if (!st.queue.empty()) {
+                    if (!st.gapSinceUs) st.gapSinceUs = now;
+                    if (now - st.gapSinceUs > 500000) {
                         std::lock_guard s(smu_);
                         gaps_++;
-                        expected_ = -1; // resync at the next keyframe
-                        gapSinceUs_ = 0;
+                        st.expected = -1; // resync at the next keyframe
+                        st.gapSinceUs = 0;
                     }
                 }
             }
         }
-        if (have) handle(f);
-        if (redraw_.exchange(false) && renderer_ && last_.tex) {
-            std::string err;
-            renderer_->Resize(err);
-            if (renderer_->Draw(last_.tex.Get(), last_.slice, lastW_, lastH_, err)) renderer_->Present();
-        }
+        if (have) handle(st, decoder, f);
     }
-    last_ = DecodedFrame{};
 }
 
-void Receiver::handle(Pending &f) {
-    if (f.h.display_id != subscribed_) return; // taken off the queue just before a switch
+void Receiver::handle(Stream &st, H264Decoder &decoder, Pending &f) {
     // Remember the frame's header: a decoder may hand a picture back later than the frame that
     // carried it, and each picture is measured against its own capture time (its ts is its seq).
-    Meta &mine = meta_[f.h.seq & 63u];
+    Stream::Meta &mine = st.meta[f.h.seq & 63u];
     mine = {f.h.seq, f.arrivalUs, f.h.capture_us, f.h.flags, f.data.size(), true};
     {
         std::lock_guard lock(smu_);
@@ -493,65 +627,65 @@ void Receiver::handle(Pending &f) {
     }
     std::vector<DecodedFrame> out;
     std::string err;
-    if (!decoder_.Decode(f.data.data(), f.data.size(), (int64_t)f.h.seq, out, err)) {
+    if (!decoder.Decode(f.data.data(), f.data.size(), (int64_t)f.h.seq, out, err)) {
         {
             std::lock_guard lock(smu_);
             decodeErrors_++;
             lastError_ = err;
         }
-        std::lock_guard lock(qmu_);
-        expected_ = -1;
+        std::lock_guard lock(st.qmu);
+        st.expected = -1;
         return;
     }
     const uint64_t decodedUs = NowUs();
     const int w = (int)f.h.width, h = (int)f.h.height;
     const int64_t off = offsetUs();
     for (auto &d : out) {
-        if (renderer_) {
-            if (redraw_.exchange(false)) renderer_->Resize(err);
-            if (renderer_->Draw(d.tex.Get(), d.slice, w, h, err)) renderer_->Present();
+        const Stream::Meta &m = st.meta[(uint64_t)d.ts & 63u];
+        Picture p;
+        p.displayId = st.id;
+        p.frame = d;
+        p.width = w;
+        p.height = h;
+        p.decodedUs = decodedUs;
+        p.known = m.valid && m.seq == (uint64_t)d.ts;
+        if (p.known) {
+            p.seq = m.seq;
+            p.captureUs = m.captureUs;
+            p.arrivalUs = m.arrivalUs;
+            p.flags = m.flags;
+            p.bytes = m.bytes;
+        }
+        const bool fresh = p.known && !(p.flags & QR_FRAME_REPEAT);
+        if (o_.readStamp && fresh) readStamp(st, d.tex.Get(), d.slice, w, h, (uint64_t)off, m.arrivalUs >= firstUs_ + 1000000);
+        if (sink_) {
+            sink_->OnPicture(p);
         } else {
-            if (!offTarget_) {
+            if (!st.offTarget) {
                 D3D11_TEXTURE2D_DESC td{};
                 td.Width = (UINT)w;
                 td.Height = (UINT)h;
                 td.MipLevels = td.ArraySize = td.SampleDesc.Count = 1;
                 td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
                 td.BindFlags = D3D11_BIND_RENDER_TARGET;
-                dev_->CreateTexture2D(&td, nullptr, &offTarget_);
+                dev_->CreateTexture2D(&td, nullptr, &st.offTarget);
             }
-            if (offTarget_) {
-                offscreen_.DrawTo(offTarget_.Get(), d.tex.Get(), d.slice, w, h, err);
+            if (st.offTarget) {
+                st.offscreen.DrawTo(st.offTarget.Get(), d.tex.Get(), d.slice, w, h, err);
                 ctx_->Flush();
             }
+            RecordShown(p, NowUs());
         }
-        const uint64_t shownUs = NowUs();
-        const Meta &m = meta_[(uint64_t)d.ts & 63u];
-        const bool known = m.valid && m.seq == (uint64_t)d.ts;
-        const bool fresh = known && !(m.flags & QR_FRAME_REPEAT);
-        if (o_.readStamp && fresh) readStamp(d.tex.Get(), d.slice, w, h, (uint64_t)off, m.arrivalUs >= firstUs_ + 1000000);
-        if (fresh && !o_.csvPath.empty()) csvLine(m, (int64_t)m.captureUs - off, decodedUs, shownUs);
-        std::lock_guard lock(smu_);
-        if ((uint64_t)d.ts != f.h.seq) lagged_++;
-        if (!fresh) continue;
-        const int64_t cap = (int64_t)m.captureUs - off; // the capture time on our clock
-        if (!firstPictureUs_) firstPictureUs_ = (int64_t)shownUs - cap;
-        // The first second is the host choosing its encoder (it test-encodes each candidate):
-        // reported once as the first picture's delay, kept out of the percentiles.
-        if (m.arrivalUs < firstUs_ + 1000000) continue;
-        arrive_.push_back((int64_t)m.arrivalUs - cap);
-        decoded_.push_back((int64_t)decodedUs - cap);
-        shown_.push_back((int64_t)shownUs - cap);
-        winShown_.push_back((int64_t)shownUs - cap);
+        if ((uint64_t)d.ts != f.h.seq) {
+            std::lock_guard lock(smu_);
+            lagged_++;
+        }
     }
-    if (!out.empty()) {
-        last_ = out.back();
-        lastW_ = w;
-        lastH_ = h;
-    }
+    if (!out.empty()) st.hasPicture = true;
     std::lock_guard lock(smu_);
     lastUs_ = f.arrivalUs;
     frames_++;
+    framesBy_[st.id]++;
     bytes_ += f.data.size();
     winFrames_++;
     winBytes_ += f.data.size();
@@ -562,26 +696,48 @@ void Receiver::handle(Pending &f) {
     height_ = h;
 }
 
-void Receiver::csvLine(const Meta &m, int64_t cap, uint64_t decodedUs, uint64_t shownUs) {
+void Receiver::RecordShown(const Picture &p, uint64_t shownUs) {
+    const bool fresh = p.known && !(p.flags & QR_FRAME_REPEAT);
+    if (!fresh) return;
+    const int64_t cap = (int64_t)p.captureUs - offsetUs(); // the capture time on our clock
+    if (!o_.csvPath.empty()) csvLine(p, cap, shownUs);
+    std::lock_guard lock(smu_);
+    if (!firstPictureUs_) firstPictureUs_ = (int64_t)shownUs - cap;
+    // The first second is the host choosing its encoder (it test-encodes each candidate):
+    // reported once as the first picture's delay, kept out of the percentiles.
+    if (p.arrivalUs < firstUs_ + 1000000) return;
+    arrive_.push_back((int64_t)p.arrivalUs - cap);
+    decoded_.push_back((int64_t)p.decodedUs - cap);
+    shown_.push_back((int64_t)shownUs - cap);
+    winShown_.push_back((int64_t)shownUs - cap);
+}
+
+void Receiver::RecordReplaced() {
+    std::lock_guard lock(smu_);
+    replaced_++;
+}
+
+void Receiver::csvLine(const Picture &p, int64_t cap, uint64_t shownUs) {
+    std::lock_guard lock(csvmu_);
     if (!csv_) {
-        if (fopen_s(&csv_, o_.csvPath.c_str(), "w") != 0 || !csv_) {
+        if (o_.csvPath.empty() || fopen_s(&csv_, o_.csvPath.c_str(), "w") != 0 || !csv_) {
             csv_ = nullptr;
             o_.csvPath.clear();
             return;
         }
-        fprintf(csv_, "seq,captured_ms,bytes,key,arrived_ms,decoded_ms,drawn_ms\n");
+        fprintf(csv_, "seq,captured_ms,bytes,key,arrived_ms,decoded_ms,drawn_ms,display\n");
         csvStartUs_ = cap;
     }
-    fprintf(csv_, "%llu,%.1f,%llu,%d,%.2f,%.2f,%.2f\n", (unsigned long long)m.seq, (double)(cap - csvStartUs_) / 1000.0,
-            (unsigned long long)m.bytes, (m.flags & QR_FRAME_KEY) ? 1 : 0, (double)((int64_t)m.arrivalUs - cap) / 1000.0,
-            (double)((int64_t)decodedUs - cap) / 1000.0, (double)((int64_t)shownUs - cap) / 1000.0);
+    fprintf(csv_, "%llu,%.1f,%llu,%d,%.2f,%.2f,%.2f,%llu\n", (unsigned long long)p.seq, (double)(cap - csvStartUs_) / 1000.0,
+            (unsigned long long)p.bytes, (p.flags & QR_FRAME_KEY) ? 1 : 0, (double)((int64_t)p.arrivalUs - cap) / 1000.0,
+            (double)((int64_t)p.decodedUs - cap) / 1000.0, (double)((int64_t)shownUs - cap) / 1000.0, (unsigned long long)p.displayId);
 }
 
 // Reads the timestamp barcode from the bottom-left of the decoded picture (where the synthetic
 // source draws it): copies that corner's luma to the CPU and decodes it.
-void Receiver::readStamp(ID3D11Texture2D *tex, UINT slice, int w, int h, uint64_t offsetHostUs, bool count) {
+void Receiver::readStamp(Stream &st, ID3D11Texture2D *tex, UINT slice, int w, int h, uint64_t offsetHostUs, bool count) {
     const UINT rw = (UINT)std::min(w, 1024) & ~1u, rh = (UINT)std::min(h, 256) & ~1u;
-    if (!stampStage_) {
+    if (!st.stampStage) {
         D3D11_TEXTURE2D_DESC td{};
         td.Width = rw;
         td.Height = rh;
@@ -589,17 +745,17 @@ void Receiver::readStamp(ID3D11Texture2D *tex, UINT slice, int w, int h, uint64_
         td.Format = DXGI_FORMAT_NV12;
         td.Usage = D3D11_USAGE_STAGING;
         td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        if (FAILED(dev_->CreateTexture2D(&td, nullptr, &stampStage_))) return;
+        if (FAILED(dev_->CreateTexture2D(&td, nullptr, &st.stampStage))) return;
     }
     D3D11_TEXTURE2D_DESC sd{};
     tex->GetDesc(&sd);
     D3D11_BOX box{0, (UINT)(h - (int)rh) & ~1u, 0, rw, ((UINT)(h - (int)rh) & ~1u) + rh, 1};
-    ctx_->CopySubresourceRegion(stampStage_.Get(), 0, 0, 0, 0, tex, D3D11CalcSubresource(0, slice, sd.MipLevels), &box);
+    ctx_->CopySubresourceRegion(st.stampStage.Get(), 0, 0, 0, 0, tex, D3D11CalcSubresource(0, slice, sd.MipLevels), &box);
     D3D11_MAPPED_SUBRESOURCE m{};
-    if (FAILED(ctx_->Map(stampStage_.Get(), 0, D3D11_MAP_READ, 0, &m))) return;
+    if (FAILED(ctx_->Map(st.stampStage.Get(), 0, D3D11_MAP_READ, 0, &m))) return;
     uint32_t value = 0;
-    int ok = qr_stamp_read((const uint8_t *)m.pData, (int)rw, (int)rh, (int)m.RowPitch, 1, &stampLoc_, &value);
-    ctx_->Unmap(stampStage_.Get(), 0);
+    int ok = qr_stamp_read((const uint8_t *)m.pData, (int)rw, (int)rh, (int)m.RowPitch, 1, &st.stampLoc, &value);
+    ctx_->Unmap(st.stampStage.Get(), 0);
     uint64_t now = NowUs();
     std::lock_guard lock(smu_);
     if (!ok) {
@@ -612,14 +768,17 @@ void Receiver::readStamp(ID3D11Texture2D *tex, UINT slice, int w, int h, uint64_
 }
 
 std::string Receiver::Title() {
+    const int streams = streamCount_;
     std::lock_guard lock(smu_);
     uint64_t now = NowUs();
     if (!winStartUs_) winStartUs_ = now;
     double secs = (double)(now - winStartUs_) / 1e6;
     if (secs >= 1.0) {
-        char buf[256];
-        snprintf(buf, sizeof buf, "%dx%d  %.0f fps  %.1f Mbit/s  delay %.0f ms (p95 %.0f)  rtt %.0f ms  %s", width_, height_,
-                 (double)winFrames_ / secs, (double)winBytes_ * 8 / secs / 1e6, ms(pct(winShown_, 0.5)), ms(pct(winShown_, 0.95)),
+        char size[32], buf[256];
+        if (streams > 1) snprintf(size, sizeof size, "%d displays", streams);
+        else snprintf(size, sizeof size, "%dx%d", width_, height_);
+        snprintf(buf, sizeof buf, "%s  %.0f fps  %.1f Mbit/s  delay %.0f ms (p95 %.0f)  rtt %.0f ms  %s", size, (double)winFrames_ / secs,
+                 (double)winBytes_ * 8 / secs / 1e6, ms(pct(winShown_, 0.5)), ms(pct(winShown_, 0.95)),
                  ms((int64_t)pct(std::vector<uint64_t>(rtts_.end() - std::min<size_t>(rtts_.size(), 8), rtts_.end()), 0.5)),
                  decoderName_.c_str());
         title_ = buf;
@@ -646,6 +805,14 @@ std::string Receiver::Report() {
     snprintf(buf, sizeof buf, "rate        %.1f new pictures/s, %.2f Mbit/s\n", secs > 0 ? (double)fresh / secs : 0.0,
              secs > 0 ? (double)bytes_ * 8 / secs / 1e6 : 0.0);
     r += buf;
+    if (framesBy_.size() > 1) {
+        r += "displays   ";
+        for (const auto &[id, n] : framesBy_) {
+            snprintf(buf, sizeof buf, " %llu: %llu frames", (unsigned long long)id, (unsigned long long)n);
+            r += buf;
+        }
+        r += "\n";
+    }
     auto line = [&](const char *name, const std::vector<int64_t> &v) {
         snprintf(buf, sizeof buf, "%-11s p50 %6.1f ms  p95 %6.1f ms  max %6.1f ms  (%zu)\n", name, ms(pct(v, 0.5)), ms(pct(v, 0.95)),
                  ms(pct(v, 1.0)), v.size());
@@ -656,7 +823,12 @@ std::string Receiver::Report() {
     r += buf;
     line("arrived", arrive_);
     line("decoded", decoded_);
-    line(renderer_ ? "on screen" : "drawn", shown_);
+    line(sink_ ? "on screen" : "drawn", shown_);
+    if (sink_) {
+        snprintf(buf, sizeof buf, "replaced    %llu pictures were replaced by a newer one before they were drawn\n",
+                 (unsigned long long)replaced_);
+        r += buf;
+    }
     if (o_.readStamp) {
         line("stamp", stamp_);
         snprintf(buf, sizeof buf, "stamp miss  %llu\n", (unsigned long long)stampMisses_);
