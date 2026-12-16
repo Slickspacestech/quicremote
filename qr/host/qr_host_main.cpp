@@ -8,7 +8,7 @@
 //           [--max-bitrate 20000000] [--vbv-frames 1] [--capture-min-ms MS] [--source-fps N]
 //           [--once] [--seconds N] [--bbr] [--log-adapt] [--gpu-priority normal|high|realtime]
 //           [--control | --secret HEX] [--log-input] [--copy-files PATH;PATH] [--log PATH]
-//           [--files-to DIR] [--no-bulk-pacing] [--displays-change S:N] [--audio-tone]
+//           [--files-to DIR] [--no-bulk-pacing] [--displays-change S:N] [--audio-tone] [--no-encoder-warmup]
 //   qr_host --install-service ARGS | --uninstall-service      (see qr_service.h)
 //
 // --control: let a viewer drive the mouse and keyboard, paste keystrokes, share the clipboard
@@ -135,6 +135,7 @@ struct Args {
     uintptr_t certHandle = 0;         // from the service: the pipe with the certificate
     bool fixed = false, stamp = true, once = false, bbr = false, logAdapt = false, control = false, logInput = false;
     bool audioTone = false;
+    bool encoderWarmup = true; // pick each display's encoder at start, not when the first viewer comes
 };
 
 bool parse(int argc, char **argv, Args &a) {
@@ -155,6 +156,7 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--log-input") a.logInput = true;
         else if (k == "--no-bulk-pacing") FileSender::Pacing = false;
         else if (k == "--audio-tone") a.audioTone = true;
+        else if (k == "--no-encoder-warmup") a.encoderWarmup = false;
         else if (!val(v)) return false;
         else if (k == "--secret") a.secret = v;
         else if (k == "--copy-files") a.copyFiles = v;
@@ -365,6 +367,7 @@ struct Host : SessionHandler {
         std::vector<DisplayInfo> before = displays;
         if (synthetic) syntheticCount = count;
         else displays = now;
+        if (!synthetic && a.encoderWarmup) WarmEncoders(now, a.fps, a.vbvFrames); // a new display or size
         qr_msg m;
         memset(&m, 0, sizeof m);
         m.type = QR_MSG_DISPLAYS;
@@ -952,6 +955,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     host.nameDisplays(host.displays);
+    if (a.source == "desktop" && a.encoderWarmup) WarmEncoders(host.displays, a.fps, a.vbvFrames);
     if (!QuicInit(err)) {
         std::fprintf(stderr, "QuicInit: %s\n", err.c_str());
         return 1;

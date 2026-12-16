@@ -4,6 +4,10 @@
 #include "qr_quic.h"
 #include "qr_stamp.h"
 
+#include "media/Encoder.h"
+
+#include <mfapi.h>
+
 #include <d2d1.h>
 #include <d3d10.h>
 #include <d3d11_1.h>
@@ -18,9 +22,11 @@
 #include <cwchar>
 #include <cwctype>
 #include <map>
+#include <set>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 namespace qr {
@@ -247,6 +253,72 @@ std::unique_ptr<FrameSource> OpenDesktopSource(const tv::Display &display, std::
                      display.name.c_str(), (unsigned long)s->desk->lastDuplicateResult(), display.gpu.empty() ? "?" : display.gpu.c_str(),
                      (unsigned long long)(ProbeEvery(display.name) / 1000000));
     return s;
+}
+
+namespace {
+std::mutex g_warmMu;
+std::set<std::tuple<LONG, DWORD, LONG, LONG>> g_warmed; // adapter LUID, width, height
+} // namespace
+
+void WarmEncoders(const std::vector<DisplayInfo> &displays, int fps, int vbvFrames) {
+    struct Job {
+        tv::Display d;
+        LONG w, h;
+    };
+    std::vector<Job> jobs;
+    {
+        std::lock_guard lock(g_warmMu);
+        for (const auto &di : displays) {
+            const tv::Display &d = di.display;
+            DXGI_ADAPTER_DESC1 ad{};
+            if (!d.adapter || FAILED(d.adapter->GetDesc1(&ad))) continue;
+            const LONG w = d.bounds.right - d.bounds.left, h = d.bounds.bottom - d.bounds.top;
+            if (w < 2 || h < 2 || !g_warmed.insert({ad.AdapterLuid.HighPart, ad.AdapterLuid.LowPart, w, h}).second) continue;
+            jobs.push_back({d, w, h});
+        }
+    }
+    if (jobs.empty()) return;
+    // Keep what the warm-up loads loaded. With no viewer, this thread is the process's only MTA
+    // thread, and when the last one leaves COM tears the MTA down and unloads every DLL it
+    // loaded: the vendor's encoder DLLs, about a second to load again on some Intel drivers.
+    static std::once_flag keep;
+    std::call_once(keep, [] {
+        CO_MTA_USAGE_COOKIE cookie{};
+        CoIncrementMTAUsage(&cookie);           // never decremented: the MTA lives as long as the process
+        MFStartup(MF_VERSION, MFSTARTUP_LITE); // likewise Media Foundation (upstream's encoders start and stop it)
+    });
+    std::thread([jobs = std::move(jobs), fps, vbvFrames] {
+        const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        for (const auto &j : jobs) {
+            const uint64_t t0 = NowUs();
+            ComPtr<ID3D11Device> dev;
+            ComPtr<ID3D11DeviceContext> ctx;
+            HRESULT hr = D3D11CreateDevice(j.d.adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+                                           D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, nullptr, 0,
+                                           D3D11_SDK_VERSION, &dev, nullptr, &ctx);
+            if (FAILED(hr)) continue;
+            ComPtr<ID3D10Multithread> guard;
+            if (SUCCEEDED(ctx.As(&guard))) guard->SetMultithreadProtected(TRUE);
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = (UINT)j.w;
+            td.Height = (UINT)j.h;
+            td.MipLevels = td.ArraySize = td.SampleDesc.Count = 1;
+            td.Format = DXGI_FORMAT_NV12;
+            td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE; // as upstream's capture surface
+            ComPtr<ID3D11Texture2D> tex;
+            if (FAILED(dev->CreateTexture2D(&td, nullptr, &tex))) {
+                td.BindFlags = D3D11_BIND_RENDER_TARGET;
+                if (FAILED(dev->CreateTexture2D(&td, nullptr, &tex))) continue;
+            }
+            tv::setH264GopFrames(fps * 120); // as the sender sets them before it picks
+            tv::setVbvFrames(vbvFrames);
+            std::string impl, err;
+            auto enc = tv::selectEncoder(tex.Get(), j.d.vendor, tv::VideoCodec::H264, fps, 6000000, impl, {}, &err);
+            std::fprintf(stderr, "encoder warm-up: %ls %ldx%ld: %s in %llu ms\n", j.d.name.c_str(), j.w, j.h,
+                         enc ? impl.c_str() : ("none (" + err + ")").c_str(), (unsigned long long)((NowUs() - t0) / 1000));
+        }
+        if (SUCCEEDED(co)) CoUninitialize();
+    }).detach();
 }
 
 // ---------------------------------------------------------------- synthetic

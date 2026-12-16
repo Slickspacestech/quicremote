@@ -55,6 +55,11 @@ bool ListDisplays(std::vector<DisplayInfo> &out, std::string &err);
 
 std::unique_ptr<FrameSource> OpenDesktopSource(const tv::Display &display, std::string &err);
 
+// Picks the encoder for each display's adapter and size on a background thread, so the first
+// viewer's picture doesn't wait while upstream opens every candidate and measures it on 16
+// frames (it keeps the choice for the process). Each adapter and size once per process.
+void WarmEncoders(const std::vector<DisplayInfo> &displays, int fps, int vbvFrames);
+
 struct SyntheticOptions {
     int width = 1920, height = 1080;
     int fps = 60;          // how often the scene is redrawn

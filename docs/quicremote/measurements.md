@@ -355,6 +355,23 @@ left it out (were it captured, the picture would read about 16 and 100% near bla
 notice shows on the PC's own screens and that its keyboard and mouse are blocked needs a person
 at the PC.
 
+## First picture (build 15)
+
+How long the first picture takes, from its capture to the viewer's screen (headless viewer, the
+other laptop, the SYSTEM service on each):
+
+| Host | Before | Build 15 | Where the time went |
+|---|---|---|---|
+| ENLT01, locked (GDI, Intel UHD) | 1,768 ms | 412 ms | encoder picked in 211 ms |
+| htlt01, unlocked (DXGI, Intel UHD + RTX 3060) | 4,342 ms (first viewer), 1,699 ms (later) | 543 ms | encoder picked in 436 ms (was 1,164 ms) |
+
+Two causes. Upstream opens every encoder candidate and measures it on 16 frames when the first
+picture is already waiting (3.4–5.8 s on htlt01, where it also tries the RTX's MFT and fails);
+the host now does that at start, per adapter and size, in the background. And with no viewer,
+the warm-up thread was the process's only MTA thread: leaving it tore the MTA down, which
+unloads every DLL COM loaded, so the next open loaded Intel's encoder DLLs again (~0.7 s). The
+host now holds the MTA (`CoIncrementMTAUsage`) and Media Foundation for its lifetime.
+
 ## Open items
 
 - **Thin links.** The frame rate now steps down (item 11). Dropping to 720p is still open, and

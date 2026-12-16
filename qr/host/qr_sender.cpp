@@ -335,6 +335,7 @@ void VideoSender::run() {
     std::string impl;
     std::vector<std::string> failed;
     int encodeFailures = 0;      // of the open encoder, in a row
+    bool firstSent = false;      // the first picture's delay is logged once
     uint64_t softwareSinceUs = 0; // when failures left this session on the software encoder
     PtsEntry ring[64];
     size_t ringWrite = 0;
@@ -509,6 +510,7 @@ void VideoSender::run() {
             tv::setH264GopFrames(cfg_.fps * 120);
             tv::setVbvFrames(cfg_.vbvFrames);
             const int encBitrate = (int)std::min<int64_t>((int64_t)bitrate_ * std::max(1, cfg_.fps) / std::max(1, fps_), 100000000);
+            const uint64_t pickStartUs = NowUs();
             enc = frame.nv12 ? tv::selectEncoder(frame.nv12, src->Vendor(), tv::VideoCodec::H264, cfg_.fps, encBitrate, impl, failed, &err)
                              : tv::selectSoftwareEncoder(src->Width(), src->Height(), tv::VideoCodec::H264, cfg_.fps, encBitrate, impl,
                                                          failed, &err);
@@ -523,7 +525,8 @@ void VideoSender::run() {
             noFpsCutUntilUs_ = NowUs() + 3000000;
             const bool software = impl.find("software") != std::string::npos;
             if (software && !softwareSinceUs && !failed.empty()) softwareSinceUs = NowUs();
-            std::fprintf(stderr, "encoder %s; the screen is captured on %s\n", impl.c_str(), AdapterName(src->Device()).c_str());
+            std::fprintf(stderr, "encoder %s; the screen is captured on %s (picked in %llu ms)\n", impl.c_str(),
+                         AdapterName(src->Device()).c_str(), (unsigned long long)((NowUs() - pickStartUs) / 1000));
             std::lock_guard lock(mu_);
             stats_.encoder = impl;
             stats_.error.clear();
@@ -585,6 +588,10 @@ void VideoSender::run() {
             continue;
         }
         encodeFailures = 0;
+        if (!firstSent) {
+            firstSent = true;
+            std::fprintf(stderr, "first picture sent %llu ms after it was captured\n", (unsigned long long)((NowUs() - contentUs) / 1000));
+        }
         lastSentUs = now;
         if (dirty) nextCaptureUs = nextCaptureUs + frameUs > now ? nextCaptureUs + frameUs : now + frameUs;
         if (!dirty && settle > 0) settle--;
