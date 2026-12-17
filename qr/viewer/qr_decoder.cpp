@@ -8,6 +8,8 @@
 #include <mferror.h>
 #include <wmcodecdsp.h>
 
+#include <dxgi.h>
+
 #include <cstring>
 
 namespace qr {
@@ -30,7 +32,7 @@ H264Decoder::~H264Decoder() {
     if (mfStarted_) MFShutdown();
 }
 
-bool H264Decoder::Open(ID3D11Device *dev, bool softwareOnly, std::string &err) {
+bool H264Decoder::Open(ID3D11Device *dev, bool softwareOnly, std::string &err, int copyMode) {
     dev_ = dev;
     dev_->GetImmediateContext(&ctx_);
     HRESULT hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
@@ -68,6 +70,15 @@ bool H264Decoder::Open(ID3D11Device *dev, bool softwareOnly, std::string &err) {
     in->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
     in->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
     if (FAILED(hr = mft_->SetInputType(0, in.Get(), 0))) return fail(err, "Set the decoder's input type", hr);
+    if (hardware_ && copyMode < 0) {
+        ComPtr<IDXGIDevice> dxgi;
+        ComPtr<IDXGIAdapter> adapter;
+        DXGI_ADAPTER_DESC ad{};
+        if (SUCCEEDED(dev_.As(&dxgi)) && SUCCEEDED(dxgi->GetAdapter(&adapter)) && SUCCEEDED(adapter->GetDesc(&ad)))
+            copyOut_ = ad.VendorId == 0x5143; // Qualcomm (Adreno): the slow viewer in the 2026-12 tests
+    } else {
+        copyOut_ = hardware_ && copyMode > 0;
+    }
     if (!setOutputType(err)) return false;
     mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
     mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
@@ -158,11 +169,46 @@ bool H264Decoder::drain(std::vector<DecodedFrame> &out, std::string &err) {
                 return fail(err, "read a decoded surface", hr);
             f.sample = s;
             f.ts = t;
+            if (copyOut_ && !copyOut(f, err)) return false;
             out.push_back(std::move(f));
         } else if (!upload(s.Get(), t, out, err)) {
             return false;
         }
     }
+}
+
+// copyOut_: into the next of our own textures (4: the window holds at most the picture it draws
+// and the newest; reusing one any sooner only shows a newer picture, as the copy and the draw
+// are ordered on the one device), and the decoder's sample is let go.
+bool H264Decoder::copyOut(DecodedFrame &f, std::string &err) {
+    D3D11_TEXTURE2D_DESC sd{};
+    f.tex->GetDesc(&sd);
+    D3D11_TEXTURE2D_DESC have{};
+    if (!ring_.empty()) ring_[0]->GetDesc(&have);
+    if (ring_.empty() || have.Width != sd.Width || have.Height != sd.Height || have.Format != sd.Format) {
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = sd.Width;
+        td.Height = sd.Height;
+        td.MipLevels = td.ArraySize = td.SampleDesc.Count = 1;
+        td.Format = sd.Format;
+        td.Usage = D3D11_USAGE_DEFAULT; // no bind flags, like the software path's pool, which the renderer takes everywhere
+        ring_.assign(4, nullptr);
+        for (auto &t : ring_) {
+            const HRESULT hr = dev_->CreateTexture2D(&td, nullptr, &t);
+            if (FAILED(hr)) {
+                ring_.clear();
+                copyOut_ = false; // keep the decoder's surface, as before
+                return true;
+            }
+        }
+    }
+    ComPtr<ID3D11Texture2D> dst = ring_[ringNext_++ % ring_.size()];
+    ctx_->CopySubresourceRegion(dst.Get(), 0, 0, 0, 0, f.tex.Get(), f.slice, nullptr);
+    f.tex = dst;
+    f.slice = 0;
+    f.sample.Reset();
+    (void)err;
+    return true;
 }
 
 bool H264Decoder::upload(IMFSample *s, int64_t ts, std::vector<DecodedFrame> &out, std::string &err) {

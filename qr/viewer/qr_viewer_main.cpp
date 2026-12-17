@@ -5,7 +5,7 @@
 //   QuicRemoteViewer (--connect H:P | --relay H:P --token HEX) --pin HEX
 //                    [--display N] [--layout one|all|windows] [--scale fit|actual]
 //                    [--headless --seconds N] [--same-clock] [--stamp]
-//                    [--software-decode] [--bbr] [--name TEXT] [--csv FILE]
+//                    [--software-decode] [--decoder-copy | --no-decoder-copy] [--bbr] [--name TEXT] [--csv FILE]
 //                    [--secret HEX] [--remote-cursor] [--input-test] [--no-clipboard]
 //                    [--send PATH]... [--get FOLDER] [--clip-picture]
 //                    [--device KEY] [--no-remember] [--send-at S] [--status-log] [--no-bulk-pacing]
@@ -130,6 +130,7 @@ struct Args {
     bool layoutGiven = false, scaleGiven = false, remember = true;
     int seconds = 0;
     bool headless = false, sameClock = false, stamp = false, softwareDecode = false, bbr = false;
+    int decoderCopy = -1; // --decoder-copy / --no-decoder-copy (qr_decoder.h); default: Qualcomm GPUs
     bool remoteCursor = false, inputTest = false, noClipboard = false, clipPicture = false;
     bool sound = false, soundToSpeaker = false;
     bool privacy = false, luma = false;
@@ -197,6 +198,8 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--same-clock") a.sameClock = true;
         else if (k == "--stamp") a.stamp = true;
         else if (k == "--software-decode") a.softwareDecode = true;
+        else if (k == "--decoder-copy") a.decoderCopy = 1;
+        else if (k == "--no-decoder-copy") a.decoderCopy = 0;
         else if (k == "--bbr") a.bbr = true;
         else if (k == "--remote-cursor") a.remoteCursor = true;
         else if (k == "--input-test") a.inputTest = true;
@@ -1385,7 +1388,8 @@ int main(int argc, char **argv) {
                         g_appName.c_str(), MB_OK | MB_ICONERROR);
         std::fprintf(stderr, "usage: QuicRemoteViewer (--connect H:P | --relay H:P --token HEX) --pin HEX [--display N]\n"
                              "       [--layout one|all|windows] [--scale fit|actual]\n"
-                             "       [--headless --seconds N] [--same-clock] [--stamp] [--software-decode] [--bbr] [--name TEXT]\n"
+                             "       [--headless --seconds N] [--same-clock] [--stamp] [--software-decode] [--decoder-copy | --no-decoder-copy]\n"
+                             "       [--bbr] [--name TEXT]\n"
                              "       [--csv FILE] [--secret HEX | --grant-file FILE] [--remote-cursor] [--no-clipboard]\n"
                              "       [--input-test [--test-interval MS] [--send PATH]... [--get FOLDER] [--clip-picture]]\n"
                              "       [--device KEY] [--no-remember] [--send-at S] [--status-log] [--no-bulk-pacing]\n"
@@ -1524,6 +1528,7 @@ int main(int argc, char **argv) {
     if (a.display) vo.displays = {a.display};
     vo.allDisplays = g_ui.arrange != Arrange::One;
     vo.softwareDecode = a.softwareDecode;
+    vo.decoderCopy = a.decoderCopy;
     vo.sameClock = a.sameClock;
     vo.readStamp = a.stamp;
     vo.csvPath = a.csv;

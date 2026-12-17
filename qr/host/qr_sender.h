@@ -33,12 +33,20 @@ struct SenderConfig {
     // values need SeIncreaseBasePriorityPrivilege: the service has it, an elevated console can.
     int gpuThreadPriority = 0;
     bool showCursor = true; // draw the PC's pointer into the picture (SetShowCursor changes it)
+    // After a change settles, resend the still picture this many times every 250 ms (each one
+    // sharpens it), then every 2 s. -1 = every 250 ms for as long as nothing changes (upstream).
+    int stillRefines = 8;
+    // A hardware encoder that keeps busy pictures well under their budget is asked for more, up
+    // to RustDesk's hwcodec curve (2x below 2 Mbit/s). Closed loop: see VideoSender::boost_. Off:
+    // on AMD's encoder busy pictures already fill their budget, and the loop chased easy ones.
+    bool boostLowRates = false;
 };
 
 struct SenderStats {
     std::string source, encoder, error;
     int width = 0, height = 0, bitrate = 0;
     int fpsCap = 0; // the frame rate rate control allows now (below SenderConfig::fps on a thin link)
+    double boost = 1; // the encoder is asked for bitrate x boost (SenderConfig::boostLowRates)
     uint64_t encoded = 0, repeats = 0, keyframes = 0, bytes = 0;
     uint64_t skipped = 0; // pictures replaced by a newer one before they could be sent
     uint64_t delivered = 0, undelivered = 0;
@@ -108,6 +116,13 @@ private:
     uint64_t producedBytes_ = 0, producedFrames_ = 0; // encoder output since the last adapt step
     double goodBps_ = 0;                           // the most a clean window delivered lately
     uint64_t goodUs_ = 0;                          // when goodBps_ was set
+    // RustDesk's hwcodec asks hardware encoders for up to twice the target at low rates, because
+    // theirs undershoot there. Ours mostly overshoot (see adapt), so here it is measured: at 4
+    // Mbit/s or less, busy pictures at 35-75% of their budget raise it 15% a step, up to that
+    // curve; pictures over 95% of the budget lower it, any cut resets it. bitrate_ stays what
+    // the link carries.
+    double boost_ = 1;
+    bool hwEncoder_ = false; // the open encoder is a hardware one
     void applyBitrate(void *encoder);
 };
 

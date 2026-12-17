@@ -210,6 +210,9 @@ bool Desktop::initSoftwareGdiFallback(std::string* err) {
     resetCachedCaptureState();
     outputDevice_.Reset();
     surface_.Reset();
+    targets_.clear(); // QuicRemote
+    targetSlot_ = -1;
+    converted_.Reset();
     yRtv_.Reset();
     uvRtv_.Reset();
     fullscreenVs_.Reset();

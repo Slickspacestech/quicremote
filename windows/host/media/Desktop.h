@@ -60,7 +60,12 @@ public:
         return captureFrame(timeout, showCursor, err) == CaptureResult::Frame;
     }
     ID3D11Device* device() const { return device_.Get(); }
-    ID3D11Texture2D* texture() const { return surface_.Get(); }
+    // The NV12 picture of the last capture: the own surface, or a convert target.
+    ID3D11Texture2D* texture() const { return converted_ ? converted_.Get() : surface_.Get(); }
+    // QuicRemote: draw the next pictures into this NV12 texture (an encoder's input, on device(),
+    // the size of the capture, a render target) instead of the own surface; nullptr, or a texture
+    // that doesn't fit, goes back to the own surface. Saves the encoder a full-frame copy.
+    void setConvertTarget(ID3D11Texture2D* target);
     const uint8_t* nv12Data() const { return softwareGdiFallback_ ? nv12Buffer_.data() : nullptr; }
     bool isSoftwareCapture() const { return softwareGdiFallback_; }
     int width() const { return width_; }
@@ -141,6 +146,13 @@ private:
     ComPtr<ID3D11Texture2D> surface_;
     ComPtr<ID3D11RenderTargetView> yRtv_;
     ComPtr<ID3D11RenderTargetView> uvRtv_;
+    struct ConvertTarget { // QuicRemote: setConvertTarget's textures and their plane views
+        ComPtr<ID3D11Texture2D> texture;
+        ComPtr<ID3D11RenderTargetView> y, uv;
+    };
+    std::vector<ConvertTarget> targets_;
+    int targetSlot_ = -1;
+    ComPtr<ID3D11Texture2D> converted_; // where the last picture went (texture())
     ComPtr<ID3D11VertexShader> fullscreenVs_;
     ComPtr<ID3D11PixelShader> yPs_;
     ComPtr<ID3D11PixelShader> uvPs_;

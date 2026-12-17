@@ -9,7 +9,8 @@
 //           [--once] [--seconds N] [--bbr] [--log-adapt] [--gpu-priority normal|high|realtime]
 //           [--control | --secret HEX] [--log-input] [--copy-files PATH;PATH] [--log PATH]
 //           [--files-to DIR] [--no-bulk-pacing] [--displays-change S:N] [--audio-tone] [--no-encoder-warmup]
-//           [--no-notice] [--no-direct]
+//           [--no-notice] [--no-direct] [--no-scenario] [--quality-vs-speed N] [--no-direct-input]
+//           [--encoder-wait-ms N] [--hw-boost] [--still-refines N] [--no-encoder-probe]
 //   qr_host --install-service ARGS | --uninstall-service      (see qr_service.h)
 //
 // --control: let a viewer drive the mouse and keyboard, paste keystrokes, share the clipboard
@@ -37,6 +38,20 @@
 // Every 2 s while a viewer streams, the log has a line per display (fps, bitrate, encode and
 // ACK times) and a "net" line per viewer connection: msquic's RTT, packets lost and coming back,
 // and how long the acknowledged frames waited on congestion, pacing, flow control or stream credit.
+//
+// Encoder tuning taken from RustDesk's hwcodec (each flag turns one off, for A/B tests): the
+// encoder is told it carries a remote desktop (--no-scenario: not); hardware encoders run at
+// their fastest setting (--quality-vs-speed N, 0-100, -1 = upstream's 50; default 0); the
+// capture draws its NV12 picture straight into the encoder's own texture (--no-direct-input:
+// a copy, as upstream); an encoder that answers nothing for --encoder-wait-ms (default 1000,
+// 0 = wait for ever) has failed and is reopened. --hw-boost: a hardware encoder that keeps busy
+// pictures well under budget at 4 Mbit/s or less is asked for more, up to hwcodec's 2x (off:
+// AMD's encoder fills its budget, and the measured boost chased easy pictures instead).
+// Each display's encoder is picked at start in a child process (qr_encoder_probe.h), so a
+// driver that crashes opening one doesn't take the host with it; the verdicts are kept in
+// encoders.txt beside the log. --no-encoder-probe picks in this process, as upstream.
+// After a change, a still picture is resent 6 times quickly, then --still-refines times every
+// 250 ms (default 8; -1 = for as long as nothing changes, as upstream), then every 2 s.
 //
 // Sound: a viewer with the secret may turn on the PC's sound (AUDIO); it is off at the start of
 // every session and nothing is captured until then (qr_audio_sender.h). --audio-tone sends a
@@ -81,6 +96,9 @@
 #include "qr_relay_bind.h"
 #include "qr_sender.h"
 #include "qr_service.h"
+
+#include "media/Encoder.h"
+#include "qr_encoder_probe.h"
 
 #include <bcrypt.h>
 #include <shellapi.h>
@@ -169,6 +187,9 @@ struct Args {
     bool noNotice = false;     // --no-notice: no "connected" notice on the PC
     bool noDirect = false;     // --no-direct: platform sessions stay relayed (no PATHS)
     bool noFirewall = false;   // --no-firewall: leave the direct rule alone (tests on one PC)
+    bool scenario = true, directInput = true, hwBoost = false; // encoder tuning (see the header)
+    bool encoderProbe = true;  // --no-encoder-probe: pick encoders in this process (qr_encoder_probe.h)
+    int qualityVsSpeed = 0, encoderWaitMs = 1000, stillRefines = 8;
     uintptr_t controlHandle = 0; // from the service: its end of the control pipe (qr_ctl.h)
     std::string controlPipe;   // tests: serve the control protocol on this pipe name
     std::string platformFile;  // from the service: the platform's keys, device id and brand (qr_ctl.h)
@@ -197,6 +218,10 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--no-notice") a.noNotice = true;
         else if (k == "--no-direct") a.noDirect = true;
         else if (k == "--no-firewall") a.noFirewall = true;
+        else if (k == "--no-scenario") a.scenario = false;
+        else if (k == "--no-direct-input") a.directInput = false;
+        else if (k == "--hw-boost") a.hwBoost = true;
+        else if (k == "--no-encoder-probe") a.encoderProbe = false;
         else if (!val(v)) return false;
         else if (k == "--secret") a.secret = v;
         else if (k == "--device-id") a.deviceId = _strtoui64(v.c_str(), nullptr, 10);
@@ -229,12 +254,16 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--displays") a.syntheticDisplays = atoi(v.c_str());
         else if (k == "--capture-min-ms") a.captureMinMs = atof(v.c_str());
         else if (k == "--gpu-priority") a.gpuPriority = v;
+        else if (k == "--quality-vs-speed") a.qualityVsSpeed = atoi(v.c_str());
+        else if (k == "--encoder-wait-ms") a.encoderWaitMs = atoi(v.c_str());
+        else if (k == "--still-refines") a.stillRefines = atoi(v.c_str());
         else if (k == "--size") {
             if (sscanf_s(v.c_str(), "%dx%d", &a.width, &a.height) != 2) return false;
         } else return false;
     }
     return (a.source == "desktop" || a.source == "synthetic") && a.fps > 0 && a.fps <= 240 && a.sourceFps >= 0 && a.sourceFps <= 1000 &&
-           a.syntheticDisplays >= 1 && a.syntheticDisplays <= (int)QR_MAX_DISPLAYS &&
+           a.syntheticDisplays >= 1 && a.syntheticDisplays <= (int)QR_MAX_DISPLAYS && a.qualityVsSpeed >= -1 &&
+           a.qualityVsSpeed <= 100 && a.encoderWaitMs >= 0 && a.stillRefines >= -1 &&
            (a.gpuPriority == "normal" || a.gpuPriority == "high" || a.gpuPriority == "realtime");
 }
 
@@ -1367,6 +1396,8 @@ struct Host : SessionHandler {
             cfg.vbvFrames = a.vbvFrames;
             cfg.logAdapt = a.logAdapt;
             cfg.gpuThreadPriority = a.gpuPriority == "normal" ? 0 : 7;
+            cfg.stillRefines = a.stillRefines;
+            cfg.boostLowRates = a.hwBoost;
             {
                 std::lock_guard lock(mu);
                 for (auto &e : sessions)
@@ -1773,13 +1804,14 @@ struct Host : SessionHandler {
         if (!snds.empty()) idleReports = 0;
         for (const auto &[id, snd] : snds) {
             SenderStats st = snd->Stats();
-            char cap[32] = "", which[32] = "";
+            char cap[32] = "", which[32] = "", boost[24] = "";
             if (st.fpsCap && st.fpsCap < a.fps) std::snprintf(cap, sizeof cap, " (max %d)", st.fpsCap);
+            if (st.boost > 1.01) std::snprintf(boost, sizeof boost, ", asked x%.2f", st.boost);
             if (snds.size() > 1) std::snprintf(which, sizeof which, "display %llu: ", (unsigned long long)id);
-            std::printf("%s%s %dx%d via %s | %.0f fps%s %.2f Mbit/s (target %.1f) | encode p50 %.1f p95 %.1f ms | ack p50 %.1f p95 %.1f ms | "
+            std::printf("%s%s %dx%d via %s | %.0f fps%s %.2f Mbit/s (target %.1f%s) | encode p50 %.1f p95 %.1f ms | ack p50 %.1f p95 %.1f ms | "
                         "skipped %llu | cpu %.1f%% (%.0f%% of a core)%s%s\n",
                         which, st.source.c_str(), st.width, st.height, st.encoder.empty() ? "-" : st.encoder.c_str(), st.fps, cap, st.mbps,
-                        st.bitrate / 1e6, st.encodeMsP50, st.encodeMsP95, st.ackMsP50, st.ackMsP95, (unsigned long long)st.skipped,
+                        st.bitrate / 1e6, boost, st.encodeMsP50, st.encodeMsP95, st.ackMsP50, st.ackMsP95, (unsigned long long)st.skipped,
                         total, core, st.error.empty() ? "" : " | ", st.error.c_str());
         }
         if (!snds.empty()) printNet();
@@ -1825,6 +1857,7 @@ void LogTo(const std::string &path) {
 } // namespace
 
 int main(int argc, char **argv) {
+    if (argc >= 2 && !strcmp(argv[1], "--probe-encoders")) return RunEncoderProbe(argc, argv); // a child of WarmEncoders
     // The service's own modes take the rest of the command line as the host's arguments.
     if (argc >= 2 && (!strcmp(argv[1], "--install-service") || !strcmp(argv[1], "--service") || !strcmp(argv[1], "--uninstall-service"))) {
         if (!strcmp(argv[1], "--uninstall-service")) return UninstallService();
@@ -1852,10 +1885,38 @@ int main(int argc, char **argv) {
                              "               [--gpu-priority normal|high|realtime] [--control | --secret HEX] [--log-input]\n"
                              "               [--copy-files PATH;PATH] [--device-id N --grant-key HEX [--grant-key HEX]]\n"
                              "               [--platform-file PATH] [--control-pipe NAME] [--no-notice] [--no-direct]\n"
-                             "               [--no-firewall]\n");
+                             "               [--no-firewall] [--no-scenario] [--quality-vs-speed N] [--no-direct-input]\n"
+                             "               [--encoder-wait-ms N] [--hw-boost] [--still-refines N] [--no-encoder-probe]\n");
         return 2;
     }
     if (!a.log.empty()) LogTo(a.log);
+    {
+        tv::EncoderTuning t; // before WarmEncoders opens any
+        t.displayRemoting = a.scenario;
+        t.qualityVsSpeed = a.qualityVsSpeed;
+        t.waitMs = (unsigned)a.encoderWaitMs;
+        t.directInput = a.directInput;
+        tv::setEncoderTuning(t);
+        // Encoder picks in a child process (qr_encoder_probe.h), cached beside the log: the
+        // service's ProgramData\QuicRemote, else this user's LocalAppData\QuicRemote.
+        std::vector<std::wstring> childArgs = {L"--quality-vs-speed", std::to_wstring(a.qualityVsSpeed), L"--encoder-wait-ms",
+                                               std::to_wstring(a.encoderWaitMs)};
+        if (!a.scenario) childArgs.push_back(L"--no-scenario");
+        if (!a.directInput) childArgs.push_back(L"--no-direct-input");
+        std::wstring dir;
+        if (!a.log.empty()) {
+            wchar_t full[MAX_PATH];
+            const std::wstring log(a.log.begin(), a.log.end());
+            if (GetFullPathNameW(log.c_str(), MAX_PATH, full, nullptr)) {
+                dir = full;
+                dir.resize(dir.find_last_of(L"\\/") == std::wstring::npos ? 0 : dir.find_last_of(L"\\/"));
+            }
+        } else if (PWSTR local = nullptr; SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local))) {
+            dir = std::wstring(local) + L"\\QuicRemote";
+            CoTaskMemFree(local);
+        }
+        if (a.encoderProbe) SetEncoderProbe(dir, childArgs);
+    }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     KeepFineTimers();
     if (a.gpuPriority != "normal") std::printf("GPU priority: %s\n", SetGpuPriority(a.gpuPriority).c_str());

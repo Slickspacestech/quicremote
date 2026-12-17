@@ -33,6 +33,10 @@ public:
     // Waits up to timeoutMs. Frame: out holds a new picture. NoChange: out still holds the last
     // one (re-encoding it is fine). Recreate: open the source again (mode change, desktop switch).
     virtual SourceResult Next(unsigned timeoutMs, SourceFrame &out, std::string &err) = 0;
+    // Draw the next GPU pictures straight into this NV12 texture (the encoder's input, see
+    // tv::Encoder::inputTarget), saving a full-frame copy; nullptr = the source's own texture.
+    // A texture the source can't use is ignored. The frame's nv12 says where a picture went.
+    virtual void SetTarget(ID3D11Texture2D *) {}
     // Draw the PC's mouse pointer into the picture, from the next one on. A viewer that shows
     // its own pointer turns it off: the picture then doesn't change (or get encoded) for every
     // move, and the technician isn't chasing a second pointer a round trip behind their own.

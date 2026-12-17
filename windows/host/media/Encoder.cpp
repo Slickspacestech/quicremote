@@ -11,12 +11,78 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <mutex>
 
 namespace tv {
 namespace {
 
 std::atomic<int> g_h264GopFrames{0};
 std::atomic<int> g_vbvFrames{0};
+std::mutex g_tuningMu;
+EncoderTuning g_tuning;
+
+// QuicRemote: one outstanding BeginGetEvent at a time; Wait gives up after a time limit. A
+// request still pending after a time out stays with this object (MF holds a reference to it
+// until it answers, at the latest when the encoder shuts down), and the encoder is given up.
+class EventWaiter final : public IMFAsyncCallback {
+public:
+    explicit EventWaiter(IMFMediaEventGenerator* gen) : gen_(gen), done_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+    ~EventWaiter() { if (done_) CloseHandle(done_); }
+    // S_OK with evt, HRESULT_FROM_WIN32(WAIT_TIMEOUT), or the failure.
+    HRESULT Wait(DWORD ms, ComPtr<IMFMediaEvent>& evt) {
+        if (!done_) return E_OUTOFMEMORY;
+        if (!pending_) {
+            ResetEvent(done_);
+            got_.Reset();
+            const HRESULT hr = gen_->BeginGetEvent(this, nullptr);
+            if (FAILED(hr)) return hr;
+            pending_ = true;
+        }
+        if (WaitForSingleObject(done_, ms) != WAIT_OBJECT_0) return HRESULT_FROM_WIN32(WAIT_TIMEOUT);
+        pending_ = false;
+        if (FAILED(hr_)) return hr_;
+        evt = std::move(got_);
+        return evt ? S_OK : E_UNEXPECTED;
+    }
+    // After the encoder shut down: a request left pending by a time out is answered then
+    // (MF_E_SHUTDOWN); wait for that, so nothing of MF runs after MFShutdown.
+    void Drain(DWORD ms) {
+        if (pending_ && done_) WaitForSingleObject(done_, ms);
+        pending_ = false;
+    }
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IMFAsyncCallback)) {
+            *ppv = static_cast<IMFAsyncCallback*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return InterlockedIncrement(&ref_); }
+    STDMETHODIMP_(ULONG) Release() override {
+        const ULONG n = InterlockedDecrement(&ref_);
+        if (!n) delete this;
+        return n;
+    }
+    STDMETHODIMP GetParameters(DWORD*, DWORD*) override { return E_NOTIMPL; }
+    STDMETHODIMP Invoke(IMFAsyncResult* result) override {
+        ComPtr<IMFMediaEvent> e;
+        hr_ = gen_->EndGetEvent(result, &e);
+        got_ = std::move(e);
+        SetEvent(done_);
+        return S_OK;
+    }
+
+private:
+    LONG ref_ = 1;
+    ComPtr<IMFMediaEventGenerator> gen_;
+    HANDLE done_;
+    ComPtr<IMFMediaEvent> got_;
+    HRESULT hr_ = S_OK;
+    bool pending_ = false;
+};
 
 bool requireHr(HRESULT hr, const char* op, std::string* err) {
     if (SUCCEEDED(hr)) return true;
@@ -73,6 +139,31 @@ bool adapterInfo(ID3D11Device* device, LUID& outLuid, UINT& outVendorId, std::st
 void setH264GopFrames(int frames) { g_h264GopFrames.store(frames); }
 void setVbvFrames(int frames) { g_vbvFrames.store(frames); }
 
+void setEncoderTuning(const EncoderTuning& tuning) {
+    std::lock_guard lock(g_tuningMu);
+    g_tuning = tuning;
+}
+
+EncoderTuning encoderTuning() {
+    std::lock_guard lock(g_tuningMu);
+    return g_tuning;
+}
+
+ID3D11Texture2D* Encoder::inputTarget() const {
+    if (!directInput_ || pool_.empty()) return nullptr;
+    return pool_[poolIndex_ % pool_.size()].Get();
+}
+
+bool Encoder::waitEvent(ComPtr<IMFMediaEvent>& evt, const char* op, std::string* err) {
+    if (!waitMs_ || !waiter_) return requireHr(events_->GetEvent(0, &evt), op, err);
+    const HRESULT hr = static_cast<EventWaiter*>(waiter_.Get())->Wait(waitMs_, evt);
+    if (hr == HRESULT_FROM_WIN32(WAIT_TIMEOUT)) {
+        if (err) *err = std::string(op) + ": the encoder answered nothing for " + std::to_string(waitMs_) + " ms";
+        return false;
+    }
+    return requireHr(hr, op, err);
+}
+
 std::vector<std::string> encoders(UINT /*vendor*/, VideoCodec codec) {
     return {codec == VideoCodec::H265 ? "hevc_mf" : "h264_mf"};
 }
@@ -86,6 +177,8 @@ Encoder::~Encoder() {
         ComPtr<IMFShutdown> shutdown;
         if (SUCCEEDED(mft_.As(&shutdown))) shutdown->Shutdown();
     }
+    if (waiter_) static_cast<EventWaiter*>(waiter_.Get())->Drain(500);
+    waiter_.Reset();
     codecApi_.Reset();
     events_.Reset();
     mft_.Reset();
@@ -104,6 +197,13 @@ bool Encoder::open(ID3D11Device* device, const std::string& backend, int w, int 
     mfStarted_ = true;
 
     software_ = (backend == "h264_mf_software");
+    const EncoderTuning tuning = encoderTuning();
+    waitMs_ = tuning.waitMs;
+    directInput_ = false;
+    lastSubmitted_ = -1;
+    lastSource_ = nullptr;
+    stillNoCopy_ = tuning.directInput;
+    requestedBitrate_ = 0;
     vbrRateControl_ = false;
     nvencVbr_ = false;
     const bool hevc = backend.starts_with("hevc_");
@@ -210,6 +310,7 @@ bool Encoder::open(ID3D11Device* device, const std::string& backend, int w, int 
             if (!requireHr(mftAttrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE), "Unlock async MFT", err)) return false;
             if (!requireHr(mft_.As(&events_), "Query IMFMediaEventGenerator", err)) return false;
             async_ = true;
+            if (waitMs_) waiter_.Attach(new EventWaiter(events_.Get()));
         }
     }
 
@@ -233,8 +334,22 @@ bool Encoder::open(ID3D11Device* device, const std::string& backend, int w, int 
         td.SampleDesc.Count = 1;
         td.Usage = D3D11_USAGE_DEFAULT;
         td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        // QuicRemote: render targets the capture's colour pass draws into (no copy), when it
+        // runs on this device. An encoder or driver that won't take them keeps the copy.
+        directInput_ = tuning.directInput && !staging_ && device == encodeDevice;
+        if (directInput_) td.BindFlags |= D3D11_BIND_RENDER_TARGET;
         for (auto& tex : pool_) {
-            if (!requireHr(encodeDevice_->CreateTexture2D(&td, nullptr, &tex), "Create encoder NV12 texture", err)) return false;
+            HRESULT thr = encodeDevice_->CreateTexture2D(&td, nullptr, &tex);
+            if (FAILED(thr) && directInput_) {
+                directInput_ = false;
+                td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                for (auto& t : pool_) t.Reset();
+                thr = encodeDevice_->CreateTexture2D(&td, nullptr, &pool_[0]);
+                for (size_t i = 1; SUCCEEDED(thr) && i < pool_.size(); ++i) thr = encodeDevice_->CreateTexture2D(&td, nullptr, &pool_[i]);
+                if (!requireHr(thr, "Create encoder NV12 texture", err)) return false;
+                break;
+            }
+            if (!requireHr(thr, "Create encoder NV12 texture", err)) return false;
         }
     }
 
@@ -267,7 +382,9 @@ bool Encoder::open(ID3D11Device* device, const std::string& backend, int w, int 
     const int h264Gop = g_h264GopFrames.load();
     setU32(codecApi_.Get(), CODECAPI_AVEncMPVGOPSize,
            static_cast<UINT32>(hevc ? std::min(7200, fps_ * 240) : (h264Gop > 0 ? h264Gop : fps_ * 4)));
-    setU32(codecApi_.Get(), CODECAPI_AVEncCommonQualityVsSpeed, 50);
+    setU32(codecApi_.Get(), CODECAPI_AVEncCommonQualityVsSpeed,
+           static_cast<UINT32>(!software_ && tuning.qualityVsSpeed >= 0 ? std::min(tuning.qualityVsSpeed, 100) : 50));
+    if (tuning.displayRemoting) setU32(codecApi_.Get(), CODECAPI_AVScenarioInfo, eAVScenarioInfo_DisplayRemoting);
 
     ComPtr<IMFMediaType> outType;
     if (!requireHr(MFCreateMediaType(&outType), "Create output media type", err) ||
@@ -331,6 +448,7 @@ bool Encoder::open(ID3D11Device* device, const std::string& backend, int w, int 
         setU32(codecApi_.Get(), CODECAPI_AVEncCommonBufferSize, static_cast<UINT32>(std::max(1, bitrate / 2)));
     }
     setBool(codecApi_.Get(), CODECAPI_AVLowLatencyMode, true);
+    if (tuning.displayRemoting) setU32(codecApi_.Get(), CODECAPI_AVScenarioInfo, eAVScenarioInfo_DisplayRemoting);
     applyBitrate(targetBitrate_);
 
     MFT_OUTPUT_STREAM_INFO streamInfo{};
@@ -344,6 +462,7 @@ bool Encoder::open(ID3D11Device* device, const std::string& backend, int w, int 
 
 void Encoder::applyBitrate(int bitrate) {
     if (!codecApi_ || bitrate <= 0) return;
+    requestedBitrate_ = bitrate;
     // An async encoder reads these on its own thread, so it can see them between two calls.
     // Raise the ceiling before the mean and lower it after, so the mean is never above the
     // maximum: Intel's Quick Sync encoder failed the next frame after a raise, now and then.
@@ -469,8 +588,25 @@ bool Encoder::encode(ID3D11Texture2D* texture, int64_t pts, bool key, const Pack
         buffer->Unlock();
         buffer->SetCurrentLength(nv12Size);
     } else {
-        auto* dstTex = pool_[poolIndex_++ % pool_.size()].Get();
-        if (staging_) {
+        // QuicRemote: no copy when the picture is already in our pool: the source drew it there
+        // (inputTarget), or it is a still resend of the last picture sent. Anything else is
+        // copied into the next pool texture, as upstream does.
+        int slot = -1;
+        for (size_t i = 0; i < pool_.size(); ++i)
+            if (pool_[i].Get() == texture) slot = static_cast<int>(i);
+        bool copy = slot < 0;
+        if (copy && isStaticSettle && stillNoCopy_ && lastSubmitted_ >= 0 && lastSource_ == texture) {
+            slot = lastSubmitted_; // the same picture as the last one sent, already in the pool
+            copy = false;
+        }
+        if (slot < 0) slot = static_cast<int>(poolIndex_ % pool_.size());
+        if (static_cast<size_t>(slot) == poolIndex_ % pool_.size()) poolIndex_++;
+        auto* dstTex = pool_[static_cast<size_t>(slot)].Get();
+        lastSubmitted_ = slot;
+        lastSource_ = texture;
+        if (!copy) {
+            // already there
+        } else if (staging_) {
             captureContext_->CopyResource(staging_.Get(), texture);
             D3D11_MAPPED_SUBRESOURCE src{};
             if (!setHrError(captureContext_->Map(staging_.Get(), 0, D3D11_MAP_READ, 0, &src), "Read cross-GPU frame", err))
@@ -549,7 +685,7 @@ bool Encoder::submitSample(IMFSample* sample, int64_t pts, bool key, const Packe
     if (async_) {
         while (!pendingNeedInput_) {
             ComPtr<IMFMediaEvent> evt;
-            if (!requireHr(events_->GetEvent(0, &evt), "GetEvent (wait input)", err)) return false;
+            if (!waitEvent(evt, "GetEvent (wait input)", err)) return false;
             MediaEventType type = MEUnknown;
             if (!requireHr(evt->GetType(&type), "GetEvent type", err)) return false;
             if (type == METransformNeedInput) {
@@ -563,7 +699,7 @@ bool Encoder::submitSample(IMFSample* sample, int64_t pts, bool key, const Packe
             }
         }
         pendingNeedInput_ = false;
-        if (effectiveBitrate && effectiveBitrate != appliedBitrate_) applyBitrate(effectiveBitrate);
+        if (effectiveBitrate && effectiveBitrate != requestedBitrate_) applyBitrate(effectiveBitrate);
         if (key) setU32(codecApi_.Get(), CODECAPI_AVEncVideoForceKeyFrame, 1);
         HRESULT inHr = mft_->ProcessInput(inStreamId_, sample, 0);
         if (inHr == MF_E_NOTACCEPTING) {
@@ -599,7 +735,7 @@ bool Encoder::submitSample(IMFSample* sample, int64_t pts, bool key, const Packe
         // Wait until either output is ready or MFT asks for the next input (initial priming).
         for (;;) {
             ComPtr<IMFMediaEvent> evt;
-            if (!requireHr(events_->GetEvent(0, &evt), "GetEvent (wait output)", err)) return false;
+            if (!waitEvent(evt, "GetEvent (wait output)", err)) return false;
             MediaEventType type = MEUnknown;
             if (!requireHr(evt->GetType(&type), "GetEvent type", err)) return false;
             if (type == METransformHaveOutput) {
@@ -615,7 +751,7 @@ bool Encoder::submitSample(IMFSample* sample, int64_t pts, bool key, const Packe
             }
         }
     } else {
-        if (effectiveBitrate && effectiveBitrate != appliedBitrate_) applyBitrate(effectiveBitrate);
+        if (effectiveBitrate && effectiveBitrate != requestedBitrate_) applyBitrate(effectiveBitrate);
         if (key) setU32(codecApi_.Get(), CODECAPI_AVEncVideoForceKeyFrame, 1);
         if (!requireHr(mft_->ProcessInput(inStreamId_, sample, 0), "ProcessInput (sync)", err)) return false;
         for (;;) {

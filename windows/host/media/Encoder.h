@@ -9,6 +9,8 @@
 
 struct IMFTransform;
 struct IMFSample;
+struct IMFMediaEvent;
+struct IMFAsyncCallback;
 struct IMFMediaEventGenerator;
 struct IMFDXGIDeviceManager;
 struct ICodecAPI;
@@ -39,6 +41,10 @@ public:
                     std::string* err = nullptr, bool isStaticSettle = false);
     void setBitrate(int bitrate);
     const std::string& friendlyName() const { return friendlyName_; }
+    // QuicRemote (EncoderTuning::directInput): the NV12 texture the next encode() reads without
+    // a copy, on the encoder's device, so a source can draw the next picture straight into it;
+    // nullptr when this encoder copies (software, another GPU, or the tuning is off).
+    ID3D11Texture2D* inputTarget() const;
 
 private:
     bool submitSample(IMFSample* sample, int64_t pts, bool key, const Packet& callback,
@@ -83,7 +89,27 @@ private:
     bool providesSamples_ = false;
     bool pendingNeedInput_ = false;
     bool mfStarted_ = false;
+    // QuicRemote
+    bool waitEvent(ComPtr<IMFMediaEvent>& evt, const char* op, std::string* err);
+    bool directInput_ = false;          // pool_ textures are render targets a source draws into
+    int lastSubmitted_ = -1;            // pool_ index the last encode() sent, for a still resend
+    const void* lastSource_ = nullptr;  // the texture it came from (compared, never used)
+    bool stillNoCopy_ = false;          // a still resend of that picture sends lastSubmitted_ again
+    int requestedBitrate_ = 0;          // the last bitrate applyBitrate was given
+    unsigned waitMs_ = 0;               // async waits give up after this (0: never)
+    ComPtr<IMFAsyncCallback> waiter_; // waitEvent's BeginGetEvent callback
 };
+
+// QuicRemote: tuning taken from RustDesk's hwcodec, for encoders opened after this call. Every
+// field off by default (upstream's behaviour).
+struct EncoderTuning {
+    bool displayRemoting = false; // CODECAPI_AVScenarioInfo = DisplayRemoting (the encoder tunes for screen content)
+    int qualityVsSpeed = -1;      // hardware encoders' CODECAPI_AVEncCommonQualityVsSpeed (-1 keeps 50; 0 = fastest)
+    unsigned waitMs = 0;          // an async encoder that answers nothing for this long has failed (0: wait for ever)
+    bool directInput = false;     // inputTarget(): the source draws into the encoder's own textures
+};
+void setEncoderTuning(const EncoderTuning& tuning);
+EncoderTuning encoderTuning();
 
 // QuicRemote: frames between periodic H.264 keyframes, for encoders opened after this call
 // (0 keeps fps * 4). A client that asks for keyframes when it needs one wants few others.
@@ -103,4 +129,15 @@ std::unique_ptr<Encoder> selectSoftwareEncoder(int width, int height, VideoCodec
                                                std::string* err = nullptr,
                                                H264Profile h264Profile = H264Profile::Baseline);
 bool supportsHardwareHEVC();
+
+// QuicRemote: an out-of-process encoder probe (qr_encoder_probe.h) feeds selectEncoder.
+// The observer hears each candidate's stages: "open" before it is opened, then "ok" (detail:
+// its measurements) or "failed" (detail: why). A candidate whose "open" is never followed by
+// either took the process down. Process-wide; nullptr removes it.
+void setEncoderObserver(std::function<void(const std::string& label, const char* stage, const std::string& detail)> observer);
+// The pick for this adapter, size, frame rate and codec, as a pick in this process would have
+// cached it: selectEncoder opens that candidate without measuring the others again.
+void seedEncoderChoice(LUID adapter, int width, int height, int fps, VideoCodec codec, H264Profile profile, const std::string& label);
+// Never open this candidate on this adapter (it crashed or hung the probe).
+void markEncoderBad(LUID adapter, const std::string& label);
 } // namespace tv

@@ -1,6 +1,7 @@
 // Frame sources for the QuicRemote host. SPDX-License-Identifier: AGPL-3.0-or-later
 #include "qr_source.h"
 
+#include "qr_encoder_probe.h"
 #include "qr_quic.h"
 #include "qr_stamp.h"
 
@@ -201,6 +202,7 @@ public:
     int Height() const override { return desk->height(); }
     const char *Name() const override { return desk->captureMode(); }
     void SetShowCursor(bool show) override { showCursor = show; }
+    void SetTarget(ID3D11Texture2D *target) override { desk->setConvertTarget(target); }
     const char *CursorShape() const override { return desk->cursorShape(); }
     bool CursorVisible() const override { return cursorVisible; }
     bool CursorHere() const override { return cursorHere; }
@@ -310,6 +312,7 @@ void WarmEncoders(const std::vector<DisplayInfo> &displays, int fps, int vbvFram
                 td.BindFlags = D3D11_BIND_RENDER_TARGET;
                 if (FAILED(dev->CreateTexture2D(&td, nullptr, &tex))) continue;
             }
+            ProbeEncoders(j.d.adapter.Get(), (int)j.w, (int)j.h, fps, vbvFrames); // seeds the pick below (or does nothing)
             tv::setH264GopFrames(fps * 120); // as the sender sets them before it picks
             tv::setVbvFrames(vbvFrames);
             std::string impl, err;
@@ -386,12 +389,26 @@ public:
     uint64_t startUs = 0, nextUs = 0;
     uint64_t lastKey = ~0ull;
     SourceFrame last;
+    // SetTarget: the scene is copied into the encoder's texture, as the desktop's video-processor
+    // path does (no saving here: it puts the encoder's no-copy path under the headless tests).
+    ComPtr<ID3D11Texture2D> target, drawnTo; // drawnTo keeps last.nv12 alive
 
     ID3D11Device *Device() const override { return dev.Get(); }
     UINT Vendor() const override { return vendor; }
     int Width() const override { return o.width; }
     int Height() const override { return o.height; }
     const char *Name() const override { return "synthetic"; }
+    void SetTarget(ID3D11Texture2D *t) override {
+        target.Reset();
+        if (!t) return;
+        ComPtr<ID3D11Device> d;
+        t->GetDevice(&d);
+        D3D11_TEXTURE2D_DESC td{};
+        t->GetDesc(&td);
+        if (d.Get() == dev.Get() && td.Format == DXGI_FORMAT_NV12 && (int)td.Width == o.width && (int)td.Height == o.height &&
+            td.ArraySize == 1)
+            target = t;
+    }
 
     bool init(std::string &err) {
         ComPtr<IDXGIFactory1> factory;
@@ -627,7 +644,12 @@ public:
         lastKey = key;
         last.captureUs = NowUs();
         draw(st, qr_stamp_value(last.captureUs));
-        last.nv12 = nv12.Get();
+        drawnTo = nv12;
+        if (target) {
+            ctx->CopyResource(target.Get(), nv12.Get());
+            drawnTo = target;
+        }
+        last.nv12 = drawnTo.Get();
         out = last;
         return SourceResult::Frame;
     }

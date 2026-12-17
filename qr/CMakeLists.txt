@@ -12,7 +12,7 @@ project(QuicRemoteCore LANGUAGES C CXX)
 
 # The test kit's build number is the minor version: bump it with each kit (status reports it,
 # so the platform knows what a PC's host can do).
-set(QR_VERSION "0.27.0")
+set(QR_VERSION "0.28.0")
 
 option(QR_BUILD_TESTS "Build QuicRemote core tests" ON)
 option(QR_ASAN "Build with AddressSanitizer" OFF)
@@ -209,7 +209,7 @@ if(QR_TRANSPORT AND WIN32)
   qr_strict(qr_common)
 
   # ---- host: frame sources, the capture -> encode -> QUIC sender, qr_host ----
-  add_library(qr_host_core STATIC host/qr_source.cpp host/qr_sender.cpp host/qr_input.cpp host/qr_service.cpp host/qr_audio_sender.cpp host/qr_privacy.cpp host/qr_grant.cpp host/qr_ask.cpp host/qr_ctl.cpp host/qr_notice.cpp host/qr_brand.cpp host/qr_platform.cpp host/qr_carry.cpp host/qr_firewall.cpp)
+  add_library(qr_host_core STATIC host/qr_source.cpp host/qr_sender.cpp host/qr_input.cpp host/qr_service.cpp host/qr_audio_sender.cpp host/qr_privacy.cpp host/qr_grant.cpp host/qr_ask.cpp host/qr_ctl.cpp host/qr_notice.cpp host/qr_brand.cpp host/qr_platform.cpp host/qr_carry.cpp host/qr_firewall.cpp host/qr_encoder_probe.cpp)
   target_include_directories(qr_host_core PUBLIC host)
   target_link_libraries(qr_host_core PUBLIC qr_transport qr_common qr_upstream_media qr_bench d2d1 dwrite wtsapi32 advapi32 msimg32 windowscodecs ole32 oleaut32 bcrypt)
   qr_strict(qr_host_core)
@@ -345,6 +345,12 @@ if(QR_BUILD_TESTS)
     qr_strict(test_carry)
     qr_with_msquic(test_carry)
     add_test(NAME test_carry COMMAND test_carry)
+
+    add_executable(test_encoder_probe tests/test_encoder_probe.cpp)
+    target_link_libraries(test_encoder_probe PRIVATE qr_host_core)
+    qr_strict(test_encoder_probe)
+    qr_with_msquic(test_encoder_probe)
+    add_test(NAME test_encoder_probe COMMAND test_encoder_probe)
 
     add_executable(test_files tests/test_files.cpp)
     target_link_libraries(test_files PRIVATE qr_common)

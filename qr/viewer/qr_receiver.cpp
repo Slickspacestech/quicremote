@@ -68,8 +68,8 @@ bool Receiver::Start(std::string &err) {
         HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         {
             H264Decoder probe;
-            ok = probe.Open(dev_.Get(), o_.softwareDecode, decErr);
-            name = probe.Hardware() ? "DXVA" : "software";
+            ok = probe.Open(dev_.Get(), o_.softwareDecode, decErr, o_.decoderCopy);
+            name = probe.Hardware() ? (probe.CopiesOut() ? "DXVA (copied out)" : "DXVA") : "software";
         }
         if (SUCCEEDED(co)) CoUninitialize();
     }).join();
@@ -769,7 +769,7 @@ void Receiver::streamThread(std::shared_ptr<Stream> st) {
     {
         H264Decoder decoder;
         std::string err;
-        if (decoder.Open(dev_.Get(), o_.softwareDecode, err)) {
+        if (decoder.Open(dev_.Get(), o_.softwareDecode, err, o_.decoderCopy)) {
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
             decodeLoop(*st, decoder);
         } else {

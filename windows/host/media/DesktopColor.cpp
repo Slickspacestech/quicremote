@@ -367,6 +367,37 @@ ID3D11ShaderResourceView* Desktop::resolveSourceSrv(ID3D11Texture2D* texture,
     return srvScratchView_.Get();
 }
 
+void Desktop::setConvertTarget(ID3D11Texture2D* target) {
+    targetSlot_ = -1;
+    if (!target || !surface_ || !device_) return;
+    for (size_t i = 0; i < targets_.size(); ++i)
+        if (targets_[i].texture.Get() == target) {
+            targetSlot_ = static_cast<int>(i);
+            return;
+        }
+    ComPtr<ID3D11Device> dev;
+    target->GetDevice(&dev);
+    D3D11_TEXTURE2D_DESC want{}, have{};
+    surface_->GetDesc(&want);
+    target->GetDesc(&have);
+    if (dev.Get() != device_.Get() || have.Format != DXGI_FORMAT_NV12 || have.Width != want.Width || have.Height != want.Height ||
+        !(have.BindFlags & D3D11_BIND_RENDER_TARGET) || have.ArraySize != 1)
+        return;
+    ConvertTarget t;
+    t.texture = target;
+    D3D11_RENDER_TARGET_VIEW_DESC yDesc{};
+    yDesc.Format = DXGI_FORMAT_R8_UNORM;
+    yDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+    D3D11_RENDER_TARGET_VIEW_DESC uvDesc{};
+    uvDesc.Format = DXGI_FORMAT_R8G8_UNORM;
+    uvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+    if (FAILED(device_->CreateRenderTargetView(target, &yDesc, &t.y)) || FAILED(device_->CreateRenderTargetView(target, &uvDesc, &t.uv)))
+        return;
+    if (targets_.size() >= 8) targets_.erase(targets_.begin()); // an older encoder's pool
+    targets_.push_back(std::move(t));
+    targetSlot_ = static_cast<int>(targets_.size() - 1);
+}
+
 bool Desktop::convertWithShader(ID3D11Texture2D* texture, std::string* err) {
     D3D11_TEXTURE2D_DESC srcDesc{};
     texture->GetDesc(&srcDesc);
@@ -394,7 +425,8 @@ bool Desktop::convertWithShader(ID3D11Texture2D* texture, std::string* err) {
 
     // Y Pass (width_ x height_)
     D3D11_VIEWPORT yVp{0.0f, 0.0f, static_cast<float>(width_), static_cast<float>(height_), 0.0f, 1.0f};
-    ID3D11RenderTargetView* rtv = yRtv_.Get();
+    const ConvertTarget* to = targetSlot_ >= 0 ? &targets_[static_cast<size_t>(targetSlot_)] : nullptr;
+    ID3D11RenderTargetView* rtv = to ? to->y.Get() : yRtv_.Get();
     context_->RSSetViewports(1, &yVp);
     context_->OMSetRenderTargets(1, &rtv, nullptr);
     context_->PSSetShader(yPs_.Get(), nullptr, 0);
@@ -402,7 +434,7 @@ bool Desktop::convertWithShader(ID3D11Texture2D* texture, std::string* err) {
 
     // UV Pass ((width_ / 2) x (height_ / 2))
     D3D11_VIEWPORT uvVp{0.0f, 0.0f, static_cast<float>(width_ / 2), static_cast<float>(height_ / 2), 0.0f, 1.0f};
-    rtv = uvRtv_.Get();
+    rtv = to ? to->uv.Get() : uvRtv_.Get();
     context_->RSSetViewports(1, &uvVp);
     context_->OMSetRenderTargets(1, &rtv, nullptr);
     context_->PSSetShader(uvPs_.Get(), nullptr, 0);
@@ -412,6 +444,7 @@ bool Desktop::convertWithShader(ID3D11Texture2D* texture, std::string* err) {
     ID3D11ShaderResourceView* nullSrv = nullptr;
     context_->OMSetRenderTargets(1, &nullRtv, nullptr);
     context_->PSSetShaderResources(0, 1, &nullSrv);
+    converted_ = to ? to->texture : surface_;
     return true;
 }
 
@@ -438,6 +471,15 @@ bool Desktop::convert(ID3D11Texture2D* texture, std::string* err) {
     D3D11_VIDEO_PROCESSOR_STREAM stream{};
     stream.Enable = TRUE;
     stream.pInputSurface = input.Get();
-    return setHrError(processorContext_->VideoProcessorBlt(processor_.Get(), output_.Get(), 0, 1, &stream), "Convert desktop to NV12", err);
+    if (!setHrError(processorContext_->VideoProcessorBlt(processor_.Get(), output_.Get(), 0, 1, &stream), "Convert desktop to NV12", err))
+        return false;
+    // QuicRemote: the video processor writes the own surface; a convert target gets a copy.
+    if (targetSlot_ >= 0) {
+        context_->CopyResource(targets_[static_cast<size_t>(targetSlot_)].texture.Get(), surface_.Get());
+        converted_ = targets_[static_cast<size_t>(targetSlot_)].texture;
+    } else {
+        converted_ = surface_;
+    }
+    return true;
 }
 } // namespace tv

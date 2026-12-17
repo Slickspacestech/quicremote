@@ -40,6 +40,7 @@ struct ViewerOptions {
     std::vector<uint64_t> displays;
     bool allDisplays = false;
     bool softwareDecode = false;
+    int decoderCopy = -1; // H264Decoder::Open's copyOut: 1 on, 0 off, -1 for Qualcomm GPUs
     bool sameClock = false;
     bool readStamp = false;
     std::string csvPath;   // one line per picture: when it arrived, decoded and was drawn

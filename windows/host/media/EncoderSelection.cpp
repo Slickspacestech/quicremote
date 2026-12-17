@@ -6,6 +6,7 @@
 #include <cmath>
 #include <chrono>
 #include <cstdio>
+#include <functional>
 #include <mutex>
 #include <tuple>
 #include <d3d10.h>
@@ -19,6 +20,15 @@ struct Measured { Candidate candidate; EncoderMetrics metrics; };
 using CacheKey = std::tuple<LONG, DWORD, int, int, int, VideoCodec, H264Profile>;
 std::mutex cacheMutex;
 FlatMap<CacheKey, std::string> cache;
+// QuicRemote: the probe's hooks (Encoder.h), under cacheMutex.
+std::function<void(const std::string&, const char*, const std::string&)> observer;
+std::vector<std::tuple<LONG, DWORD, std::string>> bad;
+
+void notify(const std::string& label, const char* stage, const std::string& detail = {}) {
+    std::function<void(const std::string&, const char*, const std::string&)> o;
+    { std::lock_guard lock(cacheMutex); o = observer; }
+    if (o) o(label, stage, detail);
+}
 
 bool measure(Encoder& enc, ID3D11Texture2D* sample, int fps, bool onCaptureGpu, EncoderMetrics& out, std::string* err) {
     constexpr int kProbeFrames = 16;
@@ -84,18 +94,30 @@ std::unique_ptr<Encoder> selectEncoder(ID3D11Texture2D* sample, UINT vendor, Vid
     std::unique_ptr<Encoder> ready;
     auto tryCandidate = [&](Candidate c, bool onCaptureGpu) {
         if (std::find(failed.begin(), failed.end(), c.label) != failed.end()) return;
+        {
+            std::lock_guard lock(cacheMutex);
+            if (std::find(bad.begin(), bad.end(), std::make_tuple(info.AdapterLuid.HighPart, info.AdapterLuid.LowPart, c.label)) != bad.end())
+                return;
+        }
         std::string candErr;
+        notify(c.label, "open");
         auto encoder = open(c, &candErr);
         if (!encoder) {
             std::fprintf(stderr, "%s: %s\n", c.label.c_str(), candErr.c_str());
+            notify(c.label, "failed", candErr);
             return;
         }
-        if (c.label == cached) { implementation = c.label; ready = std::move(encoder); return; }
+        if (c.label == cached) { implementation = c.label; ready = std::move(encoder); notify(c.label, "ok", "cached"); return; }
         EncoderMetrics metrics{};
         if (!measure(*encoder, sample, fps, onCaptureGpu, metrics, &candErr)) {
             std::fprintf(stderr, "%s: %s\n", c.label.c_str(), candErr.c_str());
+            notify(c.label, "failed", candErr);
             return;
         }
+        char detail[96];
+        std::snprintf(detail, sizeof detail, "p95 %.1f ms, %.1f ms a frame, %.2f frames buffered", metrics.latencyP95Ms, metrics.avgFrameMs,
+                      metrics.bufferedFramesP95);
+        notify(c.label, "ok", detail);
         ranked.push_back({std::move(c), metrics});
     };
     for (auto& name : encoders(vendor, codec)) {
@@ -132,7 +154,10 @@ std::unique_ptr<Encoder> selectEncoder(ID3D11Texture2D* sample, UINT vendor, Vid
         return encoderCandidateBetter(a.metrics, b.metrics, fps);
     });
     for (auto& m : ranked) {
-        if (auto encoder = open(m.candidate, nullptr)) {
+        notify(m.candidate.label, "open");
+        auto encoder = open(m.candidate, nullptr);
+        notify(m.candidate.label, encoder ? "ok" : "failed", encoder ? "picked" : "would not open again");
+        if (encoder) {
             implementation = m.candidate.label;
             std::lock_guard lock(cacheMutex);
             cache[key] = implementation;
@@ -172,6 +197,22 @@ std::unique_ptr<Encoder> selectSoftwareEncoder(int width, int height, VideoCodec
     }
     implementation = kSoftwareLabel;
     return encoder;
+}
+
+void setEncoderObserver(std::function<void(const std::string&, const char*, const std::string&)> o) {
+    std::lock_guard lock(cacheMutex);
+    observer = std::move(o);
+}
+
+void seedEncoderChoice(LUID adapter, int width, int height, int fps, VideoCodec codec, H264Profile profile, const std::string& label) {
+    std::lock_guard lock(cacheMutex);
+    cache[CacheKey{adapter.HighPart, adapter.LowPart, width, height, fps, codec, profile}] = label;
+}
+
+void markEncoderBad(LUID adapter, const std::string& label) {
+    std::lock_guard lock(cacheMutex);
+    auto t = std::make_tuple(adapter.HighPart, adapter.LowPart, label);
+    if (std::find(bad.begin(), bad.end(), t) == bad.end()) bad.push_back(std::move(t));
 }
 
 bool supportsHardwareHEVC() {

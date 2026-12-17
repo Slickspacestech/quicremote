@@ -451,6 +451,9 @@ bool Desktop::init(const Display& display, std::string* err, int targetWidth, in
     target.MipLevels = target.ArraySize = target.SampleDesc.Count = 1;
     target.Format = DXGI_FORMAT_NV12;
     target.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    targets_.clear(); // QuicRemote: convert targets belong to the old surface's size and device
+    targetSlot_ = -1;
+    converted_.Reset();
     HRESULT texHr = device_->CreateTexture2D(&target, nullptr, &surface_);
     if (FAILED(texHr)) {
         target.BindFlags = D3D11_BIND_RENDER_TARGET;

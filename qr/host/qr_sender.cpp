@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -27,11 +28,20 @@ double pct(std::vector<double> v, double p) {
 }
 
 // After a change, resend the still picture a few times (this also flushes a frame an async
-// hardware encoder is still holding), then every 250 ms. Upstream's capture loop does the same.
-uint64_t still_interval_us(int settleRemaining) {
+// hardware encoder is still holding), then every 250 ms. Upstream's capture loop does the same,
+// for ever; here the 250 ms resends stop after refineRemaining (each one sharpens the picture,
+// and a handful is enough), then one every 2 s keeps an idle screen's stream alive.
+uint64_t still_interval_us(int settleRemaining, int refineRemaining) {
     static const int kSettleMs[6] = {35, 50, 70, 95, 120, 150};
     if (settleRemaining > 0) return (uint64_t)kSettleMs[std::clamp(6 - settleRemaining, 0, 5)] * 1000;
-    return 250000;
+    return refineRemaining != 0 ? 250000 : 2000000;
+}
+
+// hwcodec's calc_bitrate factor for H.264: 2 up to 2 Mbit/s, then 1 + 1 / (1 + Mbit/s over 2)
+// (3 Mbit/s: 1.5, 6: 1.2, 12: 1.09).
+double boost_cap(int bitrate) {
+    const double mbps = bitrate / 1e6;
+    return mbps <= 2.0 ? 2.0 : 1.0 + 1.0 / (1.0 + (mbps - 2.0));
 }
 
 // A plain sleep rounds up to the system tick (15.6 ms unless something raised the timer
@@ -142,7 +152,7 @@ SenderStats VideoSender::Stats() {
 // carries about bitrate_.
 void VideoSender::applyBitrate(void *encoderPtr) {
     if (auto *encoder = static_cast<tv::Encoder *>(encoderPtr))
-        encoder->setBitrate((int)std::min<int64_t>((int64_t)bitrate_ * std::max(1, cfg_.fps) / std::max(1, fps_), 100000000));
+        encoder->setBitrate((int)std::min<double>((double)bitrate_ * boost_ * std::max(1, cfg_.fps) / std::max(1, fps_), 100000000.0));
 }
 
 // Every 250 ms. Congestion is any of:
@@ -206,6 +216,7 @@ void VideoSender::adapt(uint64_t now, void *encoderPtr) {
     // What the encoder made, sent or not: new pictures only (a still resend is tiny).
     const double producedBps = (double)producedBytes_ * 8 / secs;
     const double perFrameBits = producedFrames_ ? (double)producedBytes_ * 8 / (double)producedFrames_ : 0;
+    const double producedFps = (double)producedFrames_ / secs;
     producedBytes_ = producedFrames_ = 0;
     // A quiet window makes tiny pictures, and climbing the frame rate on those cut it again a
     // window later. Climb against the busiest picture of the last few seconds instead.
@@ -307,6 +318,22 @@ void VideoSender::adapt(uint64_t now, void *encoderPtr) {
             if (next >= thinBps || pictureBits_ * up <= 0.8 * next) nextFps = up;
         }
     }
+    // The low-rate boost (boost_): against the rate this window settles on. Only up to 4 Mbit/s,
+    // where hwcodec's curve is 1.33x or more: above it, pictures under budget are easy ones (a
+    // loopback test raised it on typing at 7-20 Mbit/s), not an encoder holding back.
+    double nextBoost = boost_;
+    if (!cfg_.boostLowRates || !hwEncoder_ || congested || next < bitrate_ || bitrate_ > 4000000) {
+        nextBoost = 1;
+    } else if (perFrameBits > 0 && producedFps >= 0.8 * fps_) {
+        const double fill = perFrameBits * fps_ / std::max(1, bitrate_); // of each picture's budget this window
+        if (fill > 0.95) nextBoost = boost_ / 1.25;
+        else if (fill >= 0.35 && fill < 0.75) nextBoost = boost_ * 1.15;
+    }
+    nextBoost = std::clamp(nextBoost, 1.0, boost_cap(next));
+    if (std::abs(nextBoost - boost_) < 0.02) nextBoost = boost_;
+    if (cfg_.logAdapt && nextBoost != boost_)
+        std::fprintf(stderr, "adapt boost x%.2f -> x%.2f (pictures %.0f kbit at %.0f a second, for %.2f Mbit/s)\n", boost_, nextBoost,
+                     perFrameBits / 1e3, producedFps, next / 1e6);
     if (cfg_.logAdapt && why && next != bitrate_)
         std::fprintf(stderr, "adapt %.2f -> %.2f Mbit/s (%s; used %.2f, queue %.1f ms, rtt %.1f ms, lost %llu/%llu, blocked %llu)\n",
                      bitrate_ / 1e6, next / 1e6, why, usedBps / 1e6, queueUs / 1000.0, rtt / 1000.0, (unsigned long long)lostDelta,
@@ -314,14 +341,16 @@ void VideoSender::adapt(uint64_t now, void *encoderPtr) {
     if (cfg_.logAdapt && nextFps != fps_)
         std::fprintf(stderr, "adapt %d -> %d pictures/s (encoder made %.2f Mbit/s, %.0f kbit a picture, for %.2f)\n", fps_, nextFps,
                      producedBps / 1e6, perFrameBits / 1e3, next / 1e6);
-    if (next != bitrate_ || nextFps != fps_) {
+    if (next != bitrate_ || nextFps != fps_ || nextBoost != boost_) {
         if (nextFps != fps_) fpsChangedUs_ = now;
         bitrate_ = next;
         fps_ = nextFps;
+        boost_ = nextBoost;
         applyBitrate(encoder);
         std::lock_guard lock(mu_);
         stats_.bitrate = bitrate_;
         stats_.fpsCap = fps_;
+        stats_.boost = boost_;
     }
 }
 
@@ -342,7 +371,7 @@ void VideoSender::run() {
     int64_t lastPts = 0;
     std::vector<uint8_t> au; // the access unit as sent, without filler
     uint64_t seq = 0, lastSentUs = 0, contentUs = 0, nextCaptureUs = 0;
-    int settle = 0, errors = 0;
+    int settle = 0, refine = 0, errors = 0;
     bool valid = false, dirty = false;
     SourceFrame frame;
     std::string cursorShape; // as last sent to the viewer
@@ -417,12 +446,13 @@ void VideoSender::run() {
         if (valid) {
             if (dirty || keyPending_) waitMs = 0;
             else {
-                uint64_t due = lastSentUs + still_interval_us(settle);
+                uint64_t due = lastSentUs + still_interval_us(settle, refine);
                 waitMs = due <= now ? 0 : (unsigned)std::clamp<uint64_t>((due - now) / 1000, 1, std::max<uint64_t>(1, frameUs / 1000));
             }
         }
         SourceFrame f;
         src->SetShowCursor(showCursor_);
+        src->SetTarget(enc ? enc->inputTarget() : nullptr); // the encoder's next input texture, if it takes one
         SourceResult r = src->Next(waitMs, f, err);
         // The pointer's shape, for the viewer's own pointer (a text beam over text, a hand on a link).
         const char *shape = src->CursorHere() ? src->CursorShape() : nullptr;
@@ -462,6 +492,7 @@ void VideoSender::run() {
             contentUs = f.captureUs;
             valid = dirty = true;
             settle = 6;
+            refine = cfg_.stillRefines;
             errors = 0;
         } else if (f.nv12 || f.nv12Data) {
             frame = f; // same picture (the source may hand back a new texture pointer)
@@ -469,7 +500,7 @@ void VideoSender::run() {
         if (!valid) continue;
         now = NowUs();
         bool key = keyPending_;
-        bool still = !dirty && now - lastSentUs >= still_interval_us(settle);
+        bool still = !dirty && now - lastSentUs >= still_interval_us(settle, refine);
         if (!dirty && !key && !still) continue;
 
         // Backpressure: don't add to a queue that is already late; send the newest picture once
@@ -525,10 +556,13 @@ void VideoSender::run() {
             noFpsCutUntilUs_ = NowUs() + 3000000;
             const bool software = impl.find("software") != std::string::npos;
             if (software && !softwareSinceUs && !failed.empty()) softwareSinceUs = NowUs();
+            hwEncoder_ = !software;
+            boost_ = 1; // opened at encBitrate
             std::fprintf(stderr, "encoder %s; the screen is captured on %s (picked in %llu ms)\n", impl.c_str(),
                          AdapterName(src->Device()).c_str(), (unsigned long long)((NowUs() - pickStartUs) / 1000));
             std::lock_guard lock(mu_);
             stats_.encoder = impl;
+            stats_.boost = 1;
             stats_.error.clear();
         }
         keyPending_ = false;
@@ -595,6 +629,7 @@ void VideoSender::run() {
         lastSentUs = now;
         if (dirty) nextCaptureUs = nextCaptureUs + frameUs > now ? nextCaptureUs + frameUs : now + frameUs;
         if (!dirty && settle > 0) settle--;
+        else if (!dirty && refine > 0) refine--;
         dirty = false;
         adapt(NowUs(), enc.get());
     }
