@@ -277,11 +277,15 @@ void ProbeEncoders(IDXGIAdapter1 *adapter, int width, int height, int fps, int v
     }
     DXGI_ADAPTER_DESC1 d{};
     if (!adapter || FAILED(adapter->GetDesc1(&d))) return;
-    const std::string key = GpuSignature(adapter) + "|" + std::to_string(width) + "x" + std::to_string(height) + "|" + std::to_string(fps) + "|h264";
+    // The profile is part of the pick: selectEncoder's cache is keyed by it, and a seed for
+    // another profile would be ignored (the host would measure every candidate itself).
+    const tv::H264Profile profile = tv::encoderTuning().h264Profile;
+    const char *profileTag = profile == tv::H264Profile::High ? "|h264-high" : profile == tv::H264Profile::Main ? "|h264-main" : "|h264";
+    const std::string key = GpuSignature(adapter) + "|" + std::to_string(width) + "x" + std::to_string(height) + "|" + std::to_string(fps) + profileTag;
     auto apply = [&](const Entry &e) {
         for (const auto &b : e.bad) tv::markEncoderBad(d.AdapterLuid, b);
         if (!e.choice.empty() && e.choice != "-")
-            tv::seedEncoderChoice(d.AdapterLuid, width, height, fps, tv::VideoCodec::H264, tv::H264Profile::Baseline, e.choice);
+            tv::seedEncoderChoice(d.AdapterLuid, width, height, fps, tv::VideoCodec::H264, profile, e.choice);
     };
     auto describe = [](const Entry &e) {
         std::string s = e.choice == "-" ? "no hardware pick" : e.choice;
@@ -338,9 +342,10 @@ int RunEncoderProbe(int argc, char **argv, std::function<void(const std::string 
     std::vector<std::string> skip;
     tv::EncoderTuning t;
     t.displayRemoting = true;
-    t.qualityVsSpeed = 0;
+    t.qualityVsSpeed = 50;
     t.waitMs = 1000;
     t.directInput = true;
+    t.h264Profile = tv::H264Profile::High;
     bool haveLuid = false;
     for (int i = 2; i < argc; i++) {
         const std::string k = argv[i];
@@ -356,7 +361,9 @@ int RunEncoderProbe(int argc, char **argv, std::function<void(const std::string 
         else if (k == "--skip") skip.push_back(argv[++i]);
         else if (k == "--quality-vs-speed") t.qualityVsSpeed = atoi(argv[++i]);
         else if (k == "--encoder-wait-ms") t.waitMs = (unsigned)atoi(argv[++i]);
-        else return 2;
+        else if (k == "--h264-profile") {
+            if (!ParseH264Profile(argv[++i], t.h264Profile)) return 2;
+        } else return 2;
     }
     if (!haveLuid || w < 2 || h < 2 || fps < 1 || fps > 240) return 2;
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX); // a crash ends it at once, no dialog
@@ -400,7 +407,7 @@ int RunEncoderProbe(int argc, char **argv, std::function<void(const std::string 
         if (test) test(label, stage);
     });
     std::string impl, err;
-    auto enc = tv::selectEncoder(tex.Get(), ad.VendorId, tv::VideoCodec::H264, fps, 6000000, impl, skip, &err);
+    auto enc = tv::selectEncoder(tex.Get(), ad.VendorId, tv::VideoCodec::H264, fps, 6000000, impl, skip, &err, tv::encoderTuning().h264Profile);
     std::printf("probe\tchoice\t%s\t%s\n", enc ? impl.c_str() : "", enc ? "" : err.c_str());
     enc.reset();
     tv::setEncoderObserver(nullptr);

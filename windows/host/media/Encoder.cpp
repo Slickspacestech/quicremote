@@ -247,6 +247,7 @@ bool Encoder::open(ID3D11Device* device, const std::string& backend, int w, int 
     vbrRateControl_ = false;
     nvencVbr_ = false;
     const bool hevc = backend.starts_with("hevc_");
+    profileName_ = hevc ? "main" : "";
     if (!encodeDevice) encodeDevice = device;
     encodeDevice_ = encodeDevice;
     if (encodeDevice_) encodeDevice_->GetImmediateContext(&context_);
@@ -449,15 +450,20 @@ bool Encoder::open(ID3D11Device* device, const std::string& backend, int w, int 
         };
         const size_t start = (h264Profile == H264Profile::High) ? 0
                            : (h264Profile == H264Profile::Main) ? 1 : 2;
+        static constexpr const char* kProfileNames[] = {"high", "main", "constrained baseline", "baseline"};
         for (size_t i = start; i < sizeof(kProfiles) / sizeof(kProfiles[0]); ++i) {
             outType->SetUINT32(MF_MT_MPEG2_PROFILE, kProfiles[i]);
             hr = mft_->SetOutputType(outStreamId_, outType.Get(), 0);
-            if (SUCCEEDED(hr)) break;
+            if (SUCCEEDED(hr)) {
+                profileName_ = kProfileNames[i];
+                break;
+            }
         }
     }
     if (FAILED(hr)) {
         outType->DeleteItem(MF_MT_MPEG2_PROFILE);
         hr = mft_->SetOutputType(outStreamId_, outType.Get(), 0);
+        profileName_ = "the encoder's default";
     }
     if (FAILED(hr)) return requireHr(hr, ("SetOutputType [" + friendlyName_ + "]").c_str(), err);
 

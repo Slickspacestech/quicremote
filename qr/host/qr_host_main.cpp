@@ -11,7 +11,7 @@
 //           [--files-to DIR] [--no-bulk-pacing] [--displays-change S:N] [--audio-tone] [--no-encoder-warmup]
 //           [--no-notice] [--no-direct] [--no-scenario] [--quality-vs-speed N] [--no-direct-input]
 //           [--encoder-wait-ms N] [--hw-boost] [--still-refines N] [--no-encoder-probe]
-//           [--dump-y N DIR]
+//           [--h264-profile high|main|baseline] [--dump-y N DIR]
 //   qr_host --install-service ARGS | --uninstall-service      (see qr_service.h)
 //
 // --control: let a viewer drive the mouse and keyboard, paste keystrokes, share the clipboard
@@ -42,7 +42,10 @@
 //
 // Encoder tuning taken from RustDesk's hwcodec (each flag turns one off, for A/B tests): the
 // encoder is told it carries a remote desktop (--no-scenario: not); hardware encoders run at
-// their fastest setting (--quality-vs-speed N, 0-100, -1 = upstream's 50; default 0); the
+// upstream's balanced setting (--quality-vs-speed N, 0-100, 0 = fastest, which builds 28-29 used;
+// default 50); H.264 High profile (--h264-profile high|main|baseline, default high: CABAC and 8x8
+// transforms, where builds before 30 used constrained baseline; an encoder that won't take it
+// falls back to main, then baseline, and the log says which it took); the
 // capture draws its NV12 picture straight into the encoder's own texture (--no-direct-input:
 // a copy, as upstream); an encoder that answers nothing for --encoder-wait-ms (default 1000,
 // 0 = wait for ever) has failed and is reopened. --hw-boost: a hardware encoder that keeps busy
@@ -192,7 +195,8 @@ struct Args {
     bool noFirewall = false;   // --no-firewall: leave the direct rule alone (tests on one PC)
     bool scenario = true, directInput = true, hwBoost = false; // encoder tuning (see the header)
     bool encoderProbe = true;  // --no-encoder-probe: pick encoders in this process (qr_encoder_probe.h)
-    int qualityVsSpeed = 0, encoderWaitMs = 1000, stillRefines = 8;
+    int qualityVsSpeed = 50, encoderWaitMs = 1000, stillRefines = 8;
+    std::string h264Profile = "high"; // --h264-profile
     int dumpYEvery = 0;        // --dump-y N DIR (tests)
     std::string dumpYDir;
     uintptr_t controlHandle = 0; // from the service: its end of the control pipe (qr_ctl.h)
@@ -262,6 +266,7 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--quality-vs-speed") a.qualityVsSpeed = atoi(v.c_str());
         else if (k == "--encoder-wait-ms") a.encoderWaitMs = atoi(v.c_str());
         else if (k == "--still-refines") a.stillRefines = atoi(v.c_str());
+        else if (k == "--h264-profile") a.h264Profile = v;
         else if (k == "--dump-y") {
             a.dumpYEvery = atoi(v.c_str());
             if (a.dumpYEvery < 1 || !val(a.dumpYDir)) return false;
@@ -273,6 +278,7 @@ bool parse(int argc, char **argv, Args &a) {
     return (a.source == "desktop" || a.source == "synthetic") && a.fps > 0 && a.fps <= 240 && a.sourceFps >= 0 && a.sourceFps <= 1000 &&
            a.syntheticDisplays >= 1 && a.syntheticDisplays <= (int)QR_MAX_DISPLAYS && a.qualityVsSpeed >= -1 &&
            a.qualityVsSpeed <= 100 && a.encoderWaitMs >= 0 && a.stillRefines >= -1 &&
+           (a.h264Profile == "high" || a.h264Profile == "main" || a.h264Profile == "baseline") &&
            (a.gpuPriority == "normal" || a.gpuPriority == "high" || a.gpuPriority == "realtime");
 }
 
@@ -1897,7 +1903,8 @@ int main(int argc, char **argv) {
                              "               [--copy-files PATH;PATH] [--device-id N --grant-key HEX [--grant-key HEX]]\n"
                              "               [--platform-file PATH] [--control-pipe NAME] [--no-notice] [--no-direct]\n"
                              "               [--no-firewall] [--no-scenario] [--quality-vs-speed N] [--no-direct-input]\n"
-                             "               [--encoder-wait-ms N] [--hw-boost] [--still-refines N] [--no-encoder-probe]\n");
+                             "               [--encoder-wait-ms N] [--hw-boost] [--still-refines N] [--no-encoder-probe]\n"
+                             "               [--h264-profile high|main|baseline] [--dump-y N DIR]\n");
         return 2;
     }
     if (!a.log.empty()) LogTo(a.log);
@@ -1907,11 +1914,13 @@ int main(int argc, char **argv) {
         t.qualityVsSpeed = a.qualityVsSpeed;
         t.waitMs = (unsigned)a.encoderWaitMs;
         t.directInput = a.directInput;
+        ParseH264Profile(a.h264Profile, t.h264Profile); // checked by parse
         tv::setEncoderTuning(t);
         // Encoder picks in a child process (qr_encoder_probe.h), cached beside the log: the
         // service's ProgramData\QuicRemote, else this user's LocalAppData\QuicRemote.
         std::vector<std::wstring> childArgs = {L"--quality-vs-speed", std::to_wstring(a.qualityVsSpeed), L"--encoder-wait-ms",
-                                               std::to_wstring(a.encoderWaitMs)};
+                                               std::to_wstring(a.encoderWaitMs), L"--h264-profile",
+                                               std::wstring(a.h264Profile.begin(), a.h264Profile.end())};
         if (!a.scenario) childArgs.push_back(L"--no-scenario");
         if (!a.directInput) childArgs.push_back(L"--no-direct-input");
         std::wstring dir;

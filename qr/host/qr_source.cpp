@@ -316,7 +316,8 @@ void WarmEncoders(const std::vector<DisplayInfo> &displays, int fps, int vbvFram
             tv::setH264GopFrames(fps * 120); // as the sender sets them before it picks
             tv::setVbvFrames(vbvFrames);
             std::string impl, err;
-            auto enc = tv::selectEncoder(tex.Get(), j.d.vendor, tv::VideoCodec::H264, fps, 6000000, impl, {}, &err);
+            auto enc = tv::selectEncoder(tex.Get(), j.d.vendor, tv::VideoCodec::H264, fps, 6000000, impl, {}, &err,
+                                         tv::encoderTuning().h264Profile);
             std::fprintf(stderr, "encoder warm-up: %ls %ldx%ld: %s in %llu ms\n", j.d.name.c_str(), j.w, j.h,
                          enc ? impl.c_str() : ("none (" + err + ")").c_str(), (unsigned long long)((NowUs() - t0) / 1000));
         }

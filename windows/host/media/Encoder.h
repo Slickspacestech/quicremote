@@ -42,6 +42,7 @@ public:
                     std::string* err = nullptr, bool isStaticSettle = false);
     void setBitrate(int bitrate);
     const std::string& friendlyName() const { return friendlyName_; }
+    const char* profileName() const { return profileName_; } // QuicRemote: the H.264 profile the MFT took
     // QuicRemote (EncoderTuning::directInput): the NV12 texture the next encode() reads without
     // a copy, on the encoder's device, so a source can draw the next picture straight into it;
     // nullptr when this encoder copies (software, another GPU, or the tuning is off).
@@ -120,6 +121,7 @@ private:
     bool waitEvent(ComPtr<IMFMediaEvent>& evt, const char* op, std::string* err);
     bool directInput_ = false;          // pool_ textures are render targets a source draws into
     bool poolRtv_ = false;              // new pool_ textures are made render targets (directInput_)
+    const char* profileName_ = "";
     int lastSubmitted_ = -1;            // pool_ index the last encode() sent, for a still resend
     const void* lastSource_ = nullptr;  // the texture it came from (compared, never used)
     bool stillNoCopy_ = false;          // a still resend of that picture sends lastSubmitted_ again
@@ -135,6 +137,7 @@ struct EncoderTuning {
     int qualityVsSpeed = -1;      // hardware encoders' CODECAPI_AVEncCommonQualityVsSpeed (-1 keeps 50; 0 = fastest)
     unsigned waitMs = 0;          // an async encoder that answers nothing for this long has failed (0: wait for ever)
     bool directInput = false;     // inputTarget(): the source draws into the encoder's own textures
+    H264Profile h264Profile = H264Profile::Baseline; // what the host's callers ask selectEncoder for
 };
 void setEncoderTuning(const EncoderTuning& tuning);
 EncoderTuning encoderTuning();

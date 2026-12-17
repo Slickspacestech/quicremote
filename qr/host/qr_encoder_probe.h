@@ -12,11 +12,22 @@
 
 #include <dxgi.h>
 
+#include "media/EncoderSelection.h"
+
 #include <functional>
 #include <string>
 #include <vector>
 
 namespace qr {
+
+// --h264-profile: high, main or baseline (constrained baseline).
+inline bool ParseH264Profile(const std::string &s, tv::H264Profile &out) {
+    if (s == "high") out = tv::H264Profile::High;
+    else if (s == "main") out = tv::H264Profile::Main;
+    else if (s == "baseline") out = tv::H264Profile::Baseline;
+    else return false;
+    return true;
+}
 
 // Turns probing on: the cache lives in dir (created if missing), and the child gets
 // childArgs as well (the encoder tuning flags, so it opens encoders as the host will).
@@ -26,7 +37,7 @@ void SetEncoderProbe(const std::wstring &dir, const std::vector<std::wstring> &c
 // Does nothing unless SetEncoderProbe was called. Blocks for as long as the child runs.
 void ProbeEncoders(IDXGIAdapter1 *adapter, int width, int height, int fps, int vbvFrames);
 // The child: qr_host --probe-encoders --luid HIGH:LOW --size WxH --fps N --vbv-frames N
-// [--skip LABEL]... [tuning flags]. Prints "probe\t<stage>\t<label>\t<detail>" lines.
+// [--skip LABEL]... [tuning flags, --h264-profile among them]. Prints "probe\t<stage>\t<label>\t<detail>" lines.
 // test also hears every stage, after it is printed (test_encoder_probe crashes or hangs there).
 int RunEncoderProbe(int argc, char **argv, std::function<void(const std::string &label, const char *stage)> test = {});
 // "vendor-device-subsystem-revision-driver", e.g. 8086-a7a0-30c917aa-04-31.0.101.5186.
