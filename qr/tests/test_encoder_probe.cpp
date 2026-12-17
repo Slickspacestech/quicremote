@@ -2,8 +2,8 @@
 // The out-of-process encoder probe (qr_encoder_probe.h) end to end: this program is its own
 // child (--probe-encoders), so the real parent and child run, on a blank picture (no screen
 // capture). Checks the pick is cached, then that a candidate which crashes or hangs the child
-// is marked bad and the pick goes on without it. On a machine with no hardware encoder (CI
-// runners) only the first part runs.
+// is marked bad and the pick goes on without it. Skipped with no vendor GPU (CI runners); with
+// a GPU but no hardware encoder only the first part runs.
 #include "qr_encoder_probe.h"
 
 #include <windows.h>
@@ -68,11 +68,13 @@ int main(int argc, char **argv) {
     for (UINT i = 0; factory->EnumAdapters1(i, &adapter) == S_OK; i++) {
         DXGI_ADAPTER_DESC1 d{};
         adapter->GetDesc1(&d);
-        if (!(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) break;
+        // Microsoft's basic display adapter (CI runners, VMs) isn't always flagged software, and
+        // makes no video device: the probe rightly learns nothing there.
+        if (!(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) && d.VendorId != 0x1414) break;
         adapter.Reset();
     }
     if (!adapter) {
-        std::printf("SKIP: no hardware GPU\n");
+        std::printf("SKIP: no vendor GPU\n");
         return 0;
     }
     const std::string sig = qr::GpuSignature(adapter.Get());
