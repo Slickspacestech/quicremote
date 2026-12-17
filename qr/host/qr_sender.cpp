@@ -441,6 +441,10 @@ void VideoSender::run() {
     const void *encInput = nullptr; // InputOf the pictures enc was opened for
     std::string impl;
     std::vector<std::string> failed;
+    // HEVC while this viewer decodes it and a hardware HEVC encoder opens; H.264 for the rest of
+    // this sender once none does (a replacement sender tries again). wire: what enc produces.
+    bool hevcOff = !cfg_.hevc;
+    int wire = QR_CODEC_H264;
     int encodeFailures = 0;      // of the open encoder, in a row
     bool firstSent = false;      // the first picture's delay is logged once
     uint64_t softwareSinceUs = 0; // when failures left this session on the software encoder
@@ -652,10 +656,21 @@ void VideoSender::run() {
             const int encBitrate = (int)std::min<int64_t>((int64_t)bitrate_ * std::max(1, cfg_.fps) / std::max(1, fps_), 100000000);
             const uint64_t pickStartUs = NowUs();
             const tv::H264Profile profile = tv::encoderTuning().h264Profile;
-            enc = frame.nv12 ? tv::selectEncoder(frame.nv12, src->Vendor(), tv::VideoCodec::H264, cfg_.fps, encBitrate, impl, failed, &err,
-                                                 profile)
-                             : tv::selectSoftwareEncoder(src->Width(), src->Height(), tv::VideoCodec::H264, cfg_.fps, encBitrate, impl,
-                                                         failed, &err, profile);
+            auto pick = [&](tv::VideoCodec codec) {
+                return frame.nv12 ? tv::selectEncoder(frame.nv12, src->Vendor(), codec, cfg_.fps, encBitrate, impl, failed, &err, profile)
+                                  : tv::selectSoftwareEncoder(src->Width(), src->Height(), codec, cfg_.fps, encBitrate, impl, failed,
+                                                              &err, profile);
+            };
+            if (!hevcOff) {
+                enc = pick(tv::VideoCodec::H265);
+                if (!enc) {
+                    std::fprintf(stderr, "no HEVC encoder (%s); H.264 instead\n", err.empty() ? "none opened" : err.c_str());
+                    hevcOff = true;
+                    err.clear();
+                }
+            }
+            wire = enc ? QR_CODEC_HEVC : QR_CODEC_H264;
+            if (!enc) enc = pick(tv::VideoCodec::H264);
             if (!enc) {
                 setError(err.empty() ? "no H.264 encoder" : err);
                 if (++errors > 15) break;
@@ -669,8 +684,9 @@ void VideoSender::run() {
             if (software && !softwareSinceUs && !failed.empty()) softwareSinceUs = NowUs();
             hwEncoder_ = !software;
             boost_ = 1; // opened at encBitrate
-            std::fprintf(stderr, "encoder %s (H.264 %s); the screen is captured on %s (picked in %llu ms)\n", impl.c_str(),
-                         enc->profileName(), AdapterName(src->Device()).c_str(), (unsigned long long)((NowUs() - pickStartUs) / 1000));
+            std::fprintf(stderr, "encoder %s (%s %s); the screen is captured on %s (picked in %llu ms)\n", impl.c_str(),
+                         wire == QR_CODEC_HEVC ? "HEVC" : "H.264", enc->profileName(), AdapterName(src->Device()).c_str(),
+                         (unsigned long long)((NowUs() - pickStartUs) / 1000));
             std::lock_guard lock(mu_);
             stats_.encoder = impl;
             stats_.boost = 1;
@@ -696,9 +712,10 @@ void VideoSender::run() {
                 if (x.pts == p.pts) e = x;
             // CBR encoders pad with filler NAL units: never worth sending (see qr_h264.h).
             au.assign(p.data, p.data + p.size);
-            au.resize(qr_h264_strip_filler(au.data(), au.size()));
-            // A keyframe is a frame the viewer can start at: an IDR, whatever the encoder calls it.
-            const bool idr = qr_h264_has_idr(au.data(), au.size()) != 0;
+            au.resize(qr_video_strip_filler(wire, au.data(), au.size()));
+            // A keyframe is a frame the viewer can start at (an IDR; in HEVC any IRAP picture),
+            // whatever the encoder calls it.
+            const bool idr = qr_video_is_key(wire, au.data(), au.size()) != 0;
             if (idr) {
                 idrOwedPts = -1;
                 idrReopensInRow = 0;
@@ -714,7 +731,7 @@ void VideoSender::run() {
             hdr.display_id = displayId_;
             hdr.seq = seq;
             hdr.capture_us = e.pts >= 0 ? e.captureUs : contentUs;
-            hdr.codec = QR_CODEC_H264;
+            hdr.codec = (uint64_t)wire;
             hdr.flags = (idr ? QR_FRAME_KEY : 0u) | (e.repeat ? QR_FRAME_REPEAT : 0u);
             hdr.width = (uint64_t)w;
             hdr.height = (uint64_t)h;

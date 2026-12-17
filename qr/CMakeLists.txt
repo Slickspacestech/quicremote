@@ -184,6 +184,80 @@ if(QR_TRANSPORT AND WIN32)
   set(OPUS_INSTALL_CMAKE_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
   add_subdirectory("${QR_OPUS_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/opus" EXCLUDE_FROM_ALL)
 
+  # ---- FFmpeg (LGPL-2.1, shared DLLs), for the viewer's HEVC decoder (and FFmpeg's H.264 one, as
+  # an option): the minimal build qr/deps/ffmpeg/build.sh makes in this repo's CI, published as the
+  # release named in qr/deps/ffmpeg/versions.env. Fetched and checked by SHA-256 like msquic, or
+  # taken from QR_FFMPEG_DIR (an unpacked zip). The DLLs are delay-loaded (qr_ffdecoder.cpp): a
+  # viewer without them still runs, on Media Foundation's H.264 decoder.
+  option(QR_FFMPEG "Use FFmpeg's decoders in the viewer (fetches the pinned FFmpeg build)" ON)
+  set(QR_FFMPEG_DIR "" CACHE PATH "An unpacked ffmpeg-<tag>-qr<rev>-<arch> zip, instead of fetching")
+  set(QR_FFMPEG_DLLS "")
+  if(QR_FFMPEG)
+    set(QR_FFMPEG_RELEASE "ffmpeg-n9.1-qr1")
+    set(QR_FFMPEG_SHA256_x64 "5fd48a5a9ea0ac9069c0df61fe05ba5e8fe65d82be841072ec7414064f1a505e")
+    set(QR_FFMPEG_SHA256_arm64 "b4b4571a6c4cd6caebeb427b6895e0b894b1c94123fc0d72c230a706c72a1f19")
+    set(_qr_ffarch ${QR_MSQUIC_ARCH})
+    if(NOT QR_FFMPEG_DIR)
+      set(_qr_ffdir "${CMAKE_CURRENT_SOURCE_DIR}/.deps/${QR_FFMPEG_RELEASE}-${_qr_ffarch}")
+      set(_qr_ffsha "${QR_FFMPEG_SHA256_${_qr_ffarch}}")
+      set(_qr_ffstamp "")
+      if(EXISTS "${_qr_ffdir}/.stamp")
+        file(READ "${_qr_ffdir}/.stamp" _qr_ffstamp)
+      endif()
+      if(NOT _qr_ffstamp STREQUAL _qr_ffsha)
+        set(_qr_ffzip "${_qr_ffdir}.zip")
+        set(_qr_ffurl "https://github.com/Slickspacestech/quicremote/releases/download/${QR_FFMPEG_RELEASE}/${QR_FFMPEG_RELEASE}-${_qr_ffarch}.zip")
+        message(STATUS "Fetching ${QR_FFMPEG_RELEASE}-${_qr_ffarch}")
+        set(_qr_ffcode 1)
+        foreach(_qr_ffverify ON OFF) # the SHA-256 pin vouches for the bytes either way
+          if(NOT _qr_ffcode EQUAL 0)
+            file(DOWNLOAD "${_qr_ffurl}" "${_qr_ffzip}" TLS_VERIFY ${_qr_ffverify} STATUS _qr_ffstatus)
+            list(GET _qr_ffstatus 0 _qr_ffcode)
+          endif()
+        endforeach()
+        if(NOT _qr_ffcode EQUAL 0)
+          list(GET _qr_ffstatus 1 _qr_ffmsg)
+          message(FATAL_ERROR "FFmpeg download failed: ${_qr_ffmsg} (or configure with -DQR_FFMPEG=OFF)")
+        endif()
+        file(SHA256 "${_qr_ffzip}" _qr_ffgot)
+        if(NOT _qr_ffgot STREQUAL _qr_ffsha)
+          file(REMOVE "${_qr_ffzip}")
+          message(FATAL_ERROR "${QR_FFMPEG_RELEASE}-${_qr_ffarch}: SHA-256 ${_qr_ffgot}, expected ${_qr_ffsha}")
+        endif()
+        file(REMOVE_RECURSE "${_qr_ffdir}")
+        file(ARCHIVE_EXTRACT INPUT "${_qr_ffzip}" DESTINATION "${_qr_ffdir}")
+        file(REMOVE "${_qr_ffzip}")
+        file(WRITE "${_qr_ffdir}/.stamp" "${_qr_ffsha}")
+      endif()
+      set(QR_FFMPEG_DIR "${_qr_ffdir}")
+    endif()
+    file(GLOB _qr_avcodec_dll "${QR_FFMPEG_DIR}/bin/avcodec-*.dll")
+    file(GLOB _qr_avutil_dll "${QR_FFMPEG_DIR}/bin/avutil-*.dll")
+    find_file(_qr_avcodec_lib avcodec.lib PATHS "${QR_FFMPEG_DIR}/bin" "${QR_FFMPEG_DIR}/lib" NO_DEFAULT_PATH NO_CACHE)
+    find_file(_qr_avutil_lib avutil.lib PATHS "${QR_FFMPEG_DIR}/bin" "${QR_FFMPEG_DIR}/lib" NO_DEFAULT_PATH NO_CACHE)
+    list(LENGTH _qr_avcodec_dll _qr_n1)
+    list(LENGTH _qr_avutil_dll _qr_n2)
+    if(NOT _qr_n1 EQUAL 1 OR NOT _qr_n2 EQUAL 1 OR NOT _qr_avcodec_lib OR NOT _qr_avutil_lib)
+      message(FATAL_ERROR "${QR_FFMPEG_DIR} is not an FFmpeg build from qr/deps/ffmpeg (one avcodec-N.dll, one avutil-N.dll, their .lib files)")
+    endif()
+    get_filename_component(_qr_avcodec_name "${_qr_avcodec_dll}" NAME)
+    get_filename_component(_qr_avutil_name "${_qr_avutil_dll}" NAME)
+    add_library(qr_ffmpeg INTERFACE)
+    target_include_directories(qr_ffmpeg INTERFACE "${QR_FFMPEG_DIR}/include")
+    target_compile_definitions(qr_ffmpeg INTERFACE QR_FFMPEG=1 QR_AVCODEC_DLL=L"${_qr_avcodec_name}" QR_AVUTIL_DLL=L"${_qr_avutil_name}")
+    target_link_libraries(qr_ffmpeg INTERFACE "${_qr_avcodec_lib}" "${_qr_avutil_lib}" delayimp)
+    target_link_options(qr_ffmpeg INTERFACE "/DELAYLOAD:${_qr_avcodec_name}" "/DELAYLOAD:${_qr_avutil_name}")
+    set(QR_FFMPEG_DLLS "${_qr_avcodec_dll}" "${_qr_avutil_dll}")
+    message(STATUS "FFmpeg: ${QR_FFMPEG_DIR} (${_qr_avcodec_name}, ${_qr_avutil_name})")
+  endif()
+  # Every program that may decode with FFmpeg gets its DLLs beside it.
+  function(qr_with_ffmpeg target)
+    if(QR_FFMPEG_DLLS)
+      add_custom_command(TARGET ${target} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${QR_FFMPEG_DLLS} "$<TARGET_FILE_DIR:${target}>")
+    endif()
+  endfunction()
+
   # ---- upstream's capture and encoder, compiled unchanged (windows/host/media) ----
   set(QR_UPSTREAM_HOST "${CMAKE_CURRENT_SOURCE_DIR}/../windows/host")
   add_library(qr_upstream_media STATIC
@@ -220,10 +294,13 @@ if(QR_TRANSPORT AND WIN32)
   qr_with_msquic(qr_host)
 
   # ---- viewer: decoder, renderer, session, QuicRemoteViewer ----
-  add_library(qr_viewer_core STATIC viewer/qr_decoder.cpp viewer/qr_render.cpp viewer/qr_receiver.cpp viewer/qr_view.cpp
-                                    viewer/qr_audio_player.cpp viewer/qr_direct_path.cpp)
+  add_library(qr_viewer_core STATIC viewer/qr_decoder.cpp viewer/qr_ffdecoder.cpp viewer/qr_render.cpp viewer/qr_receiver.cpp
+                                    viewer/qr_view.cpp viewer/qr_audio_player.cpp viewer/qr_direct_path.cpp)
   target_include_directories(qr_viewer_core PUBLIC viewer)
-  target_link_libraries(qr_viewer_core PUBLIC qr_transport qr_common qr_bench opus d3d11 dxgi mfplat mfuuid wmcodecdspuuid ole32)
+  target_link_libraries(qr_viewer_core PUBLIC qr_transport qr_common qr_bench opus d3d11 dxgi dxguid mfplat mfuuid wmcodecdspuuid ole32)
+  if(QR_FFMPEG)
+    target_link_libraries(qr_viewer_core PUBLIC qr_ffmpeg)
+  endif()
   qr_strict(qr_viewer_core)
 
   add_executable(QuicRemoteViewer viewer/qr_viewer_main.cpp viewer/qr_link.cpp host/qr_grant.cpp)
@@ -231,6 +308,7 @@ if(QR_TRANSPORT AND WIN32)
   target_link_libraries(QuicRemoteViewer PRIVATE qr_viewer_core user32 shcore winmm shell32 ole32 uuid bcrypt advapi32)
   qr_strict(QuicRemoteViewer)
   qr_with_msquic(QuicRemoteViewer)
+  qr_with_ffmpeg(QuicRemoteViewer)
 
   # The same viewer without a console, for links: a browser that opens QuicRemoteViewer.exe
   # leaves a console window beside the viewer. Installers register this one; the console build
@@ -241,6 +319,7 @@ if(QR_TRANSPORT AND WIN32)
   target_link_options(QuicRemoteViewerW PRIVATE /ENTRY:mainCRTStartup)
   qr_strict(QuicRemoteViewerW)
   qr_with_msquic(QuicRemoteViewerW)
+  qr_with_ffmpeg(QuicRemoteViewerW)
 
   # ---- measurement tools: network impairment proxy, glass-to-glass stamp + reader ----
   add_executable(qr_impair tools/qr_impair.cpp)

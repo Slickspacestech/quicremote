@@ -709,7 +709,7 @@ std::wstring ExtraHostFlags(const std::wstring &data) {
     } kAllowed[] = {{"--ladder", true},         {"--bpp-target", true},      {"--max-qp", true},          {"--key-budget", true},
                     {"--h264-profile", true},   {"--quality-vs-speed", true}, {"--still-refines", true},  {"--vbv-frames", true},
                     {"--encoder-wait-ms", true}, {"--no-direct-input", false}, {"--no-scenario", false},   {"--hw-boost", false},
-                    {"--refine-done-bytes", true}, {"--log-adapt", false}};
+                    {"--refine-done-bytes", true}, {"--log-adapt", false},       {"--codec", true}};
     if (data.empty()) return {};
     FILE *f = nullptr;
     if (_wfopen_s(&f, (data + L"\\host-flags.txt").c_str(), L"rb") != 0 || !f) return {};

@@ -271,7 +271,7 @@ std::mutex g_warmMu;
 std::set<std::tuple<LONG, DWORD, LONG, LONG>> g_warmed; // adapter LUID, width, height
 } // namespace
 
-void WarmEncoders(const std::vector<DisplayInfo> &displays, int fps, int vbvFrames, bool ladderSizes) {
+void WarmEncoders(const std::vector<DisplayInfo> &displays, int fps, int vbvFrames, bool ladderSizes, bool hevc) {
     struct Job {
         tv::Display d;
         LONG w, h;
@@ -302,10 +302,9 @@ void WarmEncoders(const std::vector<DisplayInfo> &displays, int fps, int vbvFram
         CoIncrementMTAUsage(&cookie);           // never decremented: the MTA lives as long as the process
         MFStartup(MF_VERSION, MFSTARTUP_LITE); // likewise Media Foundation (upstream's encoders start and stop it)
     });
-    std::thread([jobs = std::move(jobs), fps, vbvFrames] {
+    std::thread([jobs = std::move(jobs), fps, vbvFrames, hevc] {
         const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         for (const auto &j : jobs) {
-            const uint64_t t0 = NowUs();
             ComPtr<ID3D11Device> dev;
             ComPtr<ID3D11DeviceContext> ctx;
             HRESULT hr = D3D11CreateDevice(j.d.adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
@@ -325,14 +324,20 @@ void WarmEncoders(const std::vector<DisplayInfo> &displays, int fps, int vbvFram
                 td.BindFlags = D3D11_BIND_RENDER_TARGET;
                 if (FAILED(dev->CreateTexture2D(&td, nullptr, &tex))) continue;
             }
-            ProbeEncoders(j.d.adapter.Get(), (int)j.w, (int)j.h, fps, vbvFrames); // seeds the pick below (or does nothing)
-            tv::setH264GopFrames(fps * 120); // as the sender sets them before it picks
-            tv::setVbvFrames(vbvFrames);
-            std::string impl, err;
-            auto enc = tv::selectEncoder(tex.Get(), j.d.vendor, tv::VideoCodec::H264, fps, 6000000, impl, {}, &err,
-                                         tv::encoderTuning().h264Profile);
-            std::fprintf(stderr, "encoder warm-up: %ls %ldx%ld: %s in %llu ms\n", j.d.name.c_str(), j.w, j.h,
-                         enc ? impl.c_str() : ("none (" + err + ")").c_str(), (unsigned long long)((NowUs() - t0) / 1000));
+            // HEVC first when the host prefers it (the codec a viewer that decodes it gets), then
+            // H.264, which every other viewer gets and the sender falls back to.
+            for (const tv::VideoCodec codec : {tv::VideoCodec::H265, tv::VideoCodec::H264}) {
+                if (codec == tv::VideoCodec::H265 && !hevc) continue;
+                const uint64_t c0 = NowUs();
+                ProbeEncoders(j.d.adapter.Get(), (int)j.w, (int)j.h, fps, vbvFrames, codec); // seeds the pick below (or does nothing)
+                tv::setH264GopFrames(fps * 120); // as the sender sets them before it picks
+                tv::setVbvFrames(vbvFrames);
+                std::string impl, err;
+                auto enc = tv::selectEncoder(tex.Get(), j.d.vendor, codec, fps, 6000000, impl, {}, &err, tv::encoderTuning().h264Profile);
+                std::fprintf(stderr, "encoder warm-up: %ls %ldx%ld %s: %s in %llu ms\n", j.d.name.c_str(), j.w, j.h,
+                             codec == tv::VideoCodec::H265 ? "HEVC" : "H.264", enc ? impl.c_str() : ("none (" + err + ")").c_str(),
+                             (unsigned long long)((NowUs() - c0) / 1000));
+            }
         }
         if (SUCCEEDED(co)) CoUninitialize();
     }).detach();

@@ -54,7 +54,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Cache msquic
+      - name: Cache msquic and FFmpeg
         uses: actions/cache@v4
         with:
           path: qr/.deps
@@ -91,5 +91,7 @@ jobs:
             build/Release/QuicRemoteViewer.exe
             build/Release/QuicRemoteViewerW.exe
             build/Release/msquic.dll
+            build/Release/avcodec-*.dll
+            build/Release/avutil-*.dll
           if-no-files-found: error
           retention-days: 30

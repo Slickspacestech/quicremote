@@ -1,5 +1,5 @@
 /*
- * Small H.264 Annex B helpers shared by the host and the viewer.
+ * Small H.264 and HEVC Annex B helpers shared by the host and the viewer.
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 #pragma once
@@ -25,6 +25,20 @@ size_t qr_h264_strip_filler(uint8_t *au, size_t n);
  * flags a frame as a keyframe only when this says so.
  */
 int qr_h264_has_idr(const uint8_t *au, size_t n);
+
+/* HEVC's filler data (NAL type 38, FD_NUT), stripped the same way and for the same reason. */
+size_t qr_hevc_strip_filler(uint8_t *au, size_t n);
+
+/*
+ * 1 when the access unit holds an IRAP picture (NAL types 16-21: BLA, IDR or CRA), else 0. Any
+ * of them is a point where an HEVC decoder can start; pictures that lean on what came before a
+ * CRA (RASL) are dropped by the decoder.
+ */
+int qr_hevc_has_irap(const uint8_t *au, size_t n);
+
+/* By codec: 2 is HEVC (QR_CODEC_HEVC), anything else H.264. */
+size_t qr_video_strip_filler(int codec, uint8_t *au, size_t n);
+int qr_video_is_key(int codec, const uint8_t *au, size_t n);
 
 #ifdef __cplusplus
 }

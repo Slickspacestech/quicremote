@@ -68,7 +68,7 @@ std::unique_ptr<FrameSource> OpenDesktopSource(const tv::Display &display, std::
 // viewer's picture doesn't wait while upstream opens every candidate and measures it on 16
 // frames (it keeps the choice for the process). Each adapter and size once per process.
 // ladderSizes: also the smaller sizes qr_ladder.h may step down to, so a step costs no pick.
-void WarmEncoders(const std::vector<DisplayInfo> &displays, int fps, int vbvFrames, bool ladderSizes);
+void WarmEncoders(const std::vector<DisplayInfo> &displays, int fps, int vbvFrames, bool ladderSizes, bool hevc = false);
 
 struct SyntheticOptions {
     int width = 1920, height = 1080; // the scene's size (the "display")

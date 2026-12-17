@@ -1,6 +1,7 @@
 // The QuicRemote viewer's session. SPDX-License-Identifier: AGPL-3.0-or-later
 #include "qr_receiver.h"
 
+#include "qr_ffdecoder.h"
 #include "qr_frame_queue.h"
 #include "qr_ycmp.h"
 
@@ -68,16 +69,32 @@ Receiver::~Receiver() {
 }
 
 bool Receiver::Start(std::string &err) {
-    // Each display opens its own decoder on its own thread once it streams; check now that one
-    // opens at all (and which kind), on a thread of its own (COM is per thread).
-    std::string decErr, name;
-    bool ok = false;
+    // Each display opens its own decoder on its own thread once it streams, for the codec its
+    // frames carry; check now that one opens at all (and which kind), on a thread of its own
+    // (COM is per thread). HEVC is offered only when FFmpeg is here and this GPU decodes it.
+    std::string decErr, name, hevcWhy;
+    bool ok = false, hevc = false, ffH264 = false;
     std::thread([&] {
         HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         {
             H264Decoder probe;
             ok = probe.Open(dev_.Get(), o_.softwareDecode, decErr, o_.decoderCopy);
             name = probe.Hardware() ? (probe.CopiesOut() ? "DXVA (copied out)" : "DXVA") : "software";
+            std::string why;
+            if (ok && o_.h264Ffmpeg && !o_.softwareDecode) {
+                FfDecoder ff;
+                ffH264 = GpuDecodes(dev_.Get(), QR_CODEC_H264) && ff.Open(dev_.Get(), QR_CODEC_H264, why);
+                if (ffH264) name = "DXVA (FFmpeg)";
+                else std::printf("H.264 through FFmpeg isn't possible here (%s): Media Foundation decodes it\n", why.empty() ? "no D3D11 H.264 decoder" : why.c_str());
+            }
+            if (!o_.hevc) hevcWhy = "--no-hevc";
+            else if (o_.softwareDecode) hevcWhy = "software decoding";
+            else if (!FfmpegLoaded(&hevcWhy)) {
+            } else if (!GpuDecodes(dev_.Get(), QR_CODEC_HEVC)) hevcWhy = "this GPU has no HEVC decoder";
+            else {
+                FfDecoder ff;
+                hevc = ff.Open(dev_.Get(), QR_CODEC_HEVC, hevcWhy);
+            }
         }
         if (SUCCEEDED(co)) CoUninitialize();
     }).join();
@@ -85,6 +102,9 @@ bool Receiver::Start(std::string &err) {
         err = decErr;
         return false;
     }
+    codecs_ = (1u << QR_CODEC_H264) | (hevc ? 1u << QR_CODEC_HEVC : 0u);
+    h264Ffmpeg_ = ffH264;
+    hevcWhy_ = hevc ? "" : hevcWhy;
     decoderName_ = name;
     return true;
 }
@@ -277,7 +297,7 @@ bool Receiver::showLocked(std::vector<uint64_t> ids, std::vector<qr_msg> &msgs, 
         qr_msg m{};
         m.type = QR_MSG_SUBSCRIBE;
         m.u.subscribe.display_id = id;
-        m.u.subscribe.codecs = 1u << QR_CODEC_H264;
+        m.u.subscribe.codecs = codecs_;
         m.u.subscribe.mode = mode;
         msgs.push_back(m);
     };
@@ -772,16 +792,8 @@ int64_t Receiver::offsetUs() {
 void Receiver::streamThread(std::shared_ptr<Stream> st) {
     HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     {
-        H264Decoder decoder;
-        std::string err;
-        if (decoder.Open(dev_.Get(), o_.softwareDecode, err, o_.decoderCopy)) {
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
-            decodeLoop(*st, decoder);
-        } else {
-            std::lock_guard lock(smu_);
-            decodeErrors_++;
-            lastError_ = "decoder: " + err;
-        }
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        decodeLoop(*st);
         st->offTarget.Reset();
         st->stampStage.Reset();
         st->lumaStage.Reset();
@@ -793,7 +805,8 @@ void Receiver::streamThread(std::shared_ptr<Stream> st) {
 // Decode in sequence order; the queue says when to jump to a keyframe and when to ask for one.
 // Between frames the thread sleeps until one arrives or the queue's next deadline, never
 // spinning on a hole.
-void Receiver::decodeLoop(Stream &st, H264Decoder &decoder) {
+void Receiver::decodeLoop(Stream &st) {
+    std::unique_ptr<VideoDecoder> decoder; // opened for the codec the frames carry (handle)
     if (!sink_) {
         std::string err;
         if (!st.offscreen.Init(dev_.Get(), err)) {
@@ -850,11 +863,51 @@ bool Receiver::Link(LinkStats &out) {
     return connected_ && sp && sp->Stats(out);
 }
 
-void Receiver::handle(Stream &st, H264Decoder &decoder, Pending &f) {
-    if (drawFailed_ && decoder.CopiesOut()) {
-        decoder.StopCopyOut();
+// The decoder for codec: FFmpeg's for HEVC (and for H.264 with --decoder ffmpeg, falling back
+// to Media Foundation's), else Media Foundation's.
+std::unique_ptr<VideoDecoder> Receiver::openDecoder(int codec, std::string &err) {
+    if (codec == QR_CODEC_HEVC || (codec == QR_CODEC_H264 && h264Ffmpeg_)) {
+        auto ff = std::make_unique<FfDecoder>();
+        if (ff->Open(dev_.Get(), codec, err)) return ff;
+        if (codec == QR_CODEC_HEVC) return nullptr;
+    }
+    if (codec != QR_CODEC_H264) {
+        err = "the PC sent a codec this viewer doesn't decode";
+        return nullptr;
+    }
+    auto mf = std::make_unique<H264Decoder>();
+    if (!mf->Open(dev_.Get(), o_.softwareDecode, err, o_.decoderCopy)) return nullptr;
+    return mf;
+}
+
+void Receiver::handle(Stream &st, std::unique_ptr<VideoDecoder> &decoder, Pending &f) {
+    // Each frame says its codec; a host that changes codec opens a new encoder, so the first
+    // frame in the new one is a keyframe.
+    const int codec = f.h.codec ? (int)f.h.codec : QR_CODEC_H264;
+    if (!decoder || decoder->Codec() != codec) {
+        std::string err;
+        decoder.reset();
+        decoder = openDecoder(codec, err);
+        if (!decoder) {
+            {
+                std::lock_guard lock(smu_);
+                decodeErrors_++;
+                lastError_ = "decoder: " + err;
+            }
+            std::lock_guard lock(st.qmu);
+            st.queue.Resync();
+            return;
+        }
         std::lock_guard lock(smu_);
-        decoderName_ = "DXVA (copy-out off: a picture failed to draw)";
+        const char *what = codec == QR_CODEC_HEVC ? "HEVC" : "H.264";
+        decoderName_ = std::string(what) + ", " +
+                       (decoder->Hardware() ? (decoder->CopiesOut() ? "DXVA (copied out)" : "DXVA") : "software") +
+                       (std::strcmp(decoder->Kind(), "FFmpeg") == 0 ? " (FFmpeg)" : "");
+    }
+    if (drawFailed_ && decoder->CopiesOut()) {
+        decoder->StopCopyOut();
+        std::lock_guard lock(smu_);
+        decoderName_ = "H.264, DXVA (copy-out off: a picture failed to draw)";
     }
     // Remember the frame's header: a decoder may hand a picture back later than the frame that
     // carried it, and each picture is measured against its own capture time (its ts is its seq).
@@ -866,7 +919,7 @@ void Receiver::handle(Stream &st, H264Decoder &decoder, Pending &f) {
     }
     std::vector<DecodedFrame> out;
     std::string err;
-    if (!decoder.Decode(f.data.data(), f.data.size(), (int64_t)f.h.seq, out, err)) {
+    if (!decoder->Decode(f.data.data(), f.data.size(), (int64_t)f.h.seq, out, err)) {
         {
             std::lock_guard lock(smu_);
             decodeErrors_++;
@@ -1201,7 +1254,8 @@ std::string Receiver::Report() {
     char buf[320];
     double secs = lastUs_ > firstUs_ ? (double)(lastUs_ - firstUs_) / 1e6 : 0;
     uint64_t fresh = frames_ - repeats_;
-    snprintf(buf, sizeof buf, "decoder     %s\n", decoderName_.c_str());
+    snprintf(buf, sizeof buf, "decoder     %s%s%s%s\n", decoderName_.c_str(), (codecs_ & (1u << QR_CODEC_HEVC)) ? "; HEVC offered" : "",
+             hevcWhy_.empty() ? "" : "; no HEVC: ", hevcWhy_.c_str());
     r += buf;
     r += "percentiles leave out the first second\n";
     snprintf(buf, sizeof buf, "frames      %llu (%llu new pictures, %llu still resends, %llu keyframes), %dx%d\n",

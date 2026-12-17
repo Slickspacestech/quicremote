@@ -79,6 +79,9 @@
 // starts again at the next keyframe; --no-corruption-check shows it anyway (an A/B switch).
 // --vp-quality: ask the GPU's video processor for quality rather than speed when it scales the
 // picture (Fit), an A/B switch for text sharpness.
+// HEVC (Phase 5d): when FFmpeg's DLLs sit next to the viewer and this GPU has an HEVC decoder,
+// the viewer offers HEVC and the PC may send it (qr_ffdecoder.h); --no-hevc offers H.264 only.
+// --decoder ffmpeg decodes H.264 with FFmpeg too (default: Media Foundation), an A/B switch.
 // --reconnect: a headless run reconnects after a lost connection as a window does (tests).
 //
 // Through a relay, the viewer also looks for a direct connection when the PC allows it
@@ -168,6 +171,8 @@ struct Args {
     std::string psnrDir; // --psnr DIR (tests)
     bool corruptionCheck = true; // --no-corruption-check
     bool vpQuality = false;      // --vp-quality
+    bool noHevc = false;         // --no-hevc
+    bool h264Ffmpeg = false;     // --decoder ffmpeg
     std::string grantFile; // the platform's session token: raw bytes or hex
     std::string link, trustKey, registerLinks; // --link, --trust-key, --register-links
     bool unregisterLinks = false;
@@ -257,6 +262,16 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--privacy") a.privacy = true;
         else if (k == "--luma") a.luma = true;
         else if (k == "--no-corruption-check") a.corruptionCheck = false;
+        else if (k == "--no-hevc") a.noHevc = true;
+        else if (k == "--decoder" && i + 1 < argc) {
+            const std::string dec = argv[++i];
+            if (dec == "ffmpeg") a.h264Ffmpeg = true;
+            else if (dec == "mf") a.h264Ffmpeg = false;
+            else {
+                std::fprintf(stderr, "--decoder takes mf or ffmpeg\n");
+                return false;
+            }
+        }
         else if (k == "--vp-quality") a.vpQuality = true;
         else if (k == "--clip-picture") a.clipPicture = true;
         else if (k == "--reconnect") a.reconnect = true;
@@ -1442,6 +1457,7 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "usage: QuicRemoteViewer (--connect H:P | --relay H:P --token HEX) --pin HEX [--display N]\n"
                              "       [--layout one|all|windows] [--scale fit|actual]\n"
                              "       [--headless --seconds N] [--same-clock] [--stamp] [--software-decode] [--decoder-copy | --no-decoder-copy]\n"
+                             "       [--decoder mf|ffmpeg] [--no-hevc]\n"
                              "       [--no-direct] [--relay-tcp] [--reconnect]\n"
                              "       [--bbr] [--name TEXT]\n"
                              "       [--csv FILE] [--psnr DIR] [--no-corruption-check] [--vp-quality] [--secret HEX | --grant-file FILE] [--remote-cursor] [--no-clipboard]\n"
@@ -1589,6 +1605,8 @@ int main(int argc, char **argv) {
     vo.csvPath = a.csv;
     vo.psnrDir = a.psnrDir;
     vo.corruptionCheck = a.corruptionCheck;
+    vo.hevc = !a.noHevc;
+    vo.h264Ffmpeg = a.h264Ffmpeg;
     vo.grant = secret;
     vo.showRemoteCursor = a.remoteCursor;
     vo.notify = hwnd;

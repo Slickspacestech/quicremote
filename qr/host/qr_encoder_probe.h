@@ -12,7 +12,7 @@
 
 #include <dxgi.h>
 
-#include "media/EncoderSelection.h"
+#include "media/Encoder.h" // tv::VideoCodec (and EncoderSelection.h)
 
 #include <functional>
 #include <string>
@@ -33,10 +33,10 @@ inline bool ParseH264Profile(const std::string &s, tv::H264Profile &out) {
 // childArgs as well (the encoder tuning flags, so it opens encoders as the host will).
 // timeoutSeconds: a child that answers nothing for this long is ended (tests shorten it).
 void SetEncoderProbe(const std::wstring &dir, const std::vector<std::wstring> &childArgs, int timeoutSeconds = 30);
-// Before a pick for this adapter, size and frame rate: from encoders.txt, else from a child.
-// Does nothing unless SetEncoderProbe was called. Blocks for as long as the child runs.
-void ProbeEncoders(IDXGIAdapter1 *adapter, int width, int height, int fps, int vbvFrames);
-// The child: qr_host --probe-encoders --luid HIGH:LOW --size WxH --fps N --vbv-frames N
+// Before a pick for this adapter, size, frame rate and codec: from encoders.txt, else from a
+// child. Does nothing unless SetEncoderProbe was called. Blocks for as long as the child runs.
+void ProbeEncoders(IDXGIAdapter1 *adapter, int width, int height, int fps, int vbvFrames, tv::VideoCodec codec = tv::VideoCodec::H264);
+// The child: qr_host --probe-encoders --luid HIGH:LOW --size WxH --fps N --vbv-frames N [--codec hevc]
 // [--skip LABEL]... [tuning flags, --h264-profile among them]. Prints "probe\t<stage>\t<label>\t<detail>" lines.
 // test also hears every stage, after it is printed (test_encoder_probe crashes or hangs there).
 int RunEncoderProbe(int argc, char **argv, std::function<void(const std::string &label, const char *stage)> test = {});

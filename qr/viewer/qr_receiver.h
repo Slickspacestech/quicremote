@@ -41,6 +41,8 @@ struct ViewerOptions {
     bool allDisplays = false;
     bool softwareDecode = false;
     int decoderCopy = -1; // H264Decoder::Open's copyOut: 1 on, 0 off, -1 for Qualcomm GPUs
+    bool h264Ffmpeg = false; // H.264 through FFmpeg's decoder instead of Media Foundation's (--decoder ffmpeg)
+    bool hevc = true;        // offer HEVC when FFmpeg is here and the GPU decodes it (--no-hevc)
     bool sameClock = false;
     bool readStamp = false;
     std::string csvPath;   // one line per picture: when it arrived, decoded and was drawn
@@ -194,8 +196,9 @@ private:
     void stopStreams(std::vector<std::shared_ptr<Stream>> &dropped, bool forget = true);
     void makeClipboard(Session &s); // under xmu_
     void streamThread(std::shared_ptr<Stream> st);
-    void decodeLoop(Stream &st, H264Decoder &decoder);
-    void handle(Stream &st, H264Decoder &decoder, Pending &f);
+    void decodeLoop(Stream &st);
+    void handle(Stream &st, std::unique_ptr<VideoDecoder> &decoder, Pending &f);
+    std::unique_ptr<VideoDecoder> openDecoder(int codec, std::string &err);
     void readStamp(Stream &st, ID3D11Texture2D *tex, UINT slice, int w, int h, uint64_t offsetHostUs, bool count);
     void readLuma(Stream &st, ID3D11Texture2D *tex, UINT slice, int w, int h);
     void checkPsnr(Stream &st, ID3D11Texture2D *tex, UINT slice, int w, int h, const Picture &p);
@@ -241,6 +244,10 @@ private:
     uint64_t firstUs_ = 0, lastUs_ = 0;
     int64_t firstPictureUs_ = 0;
     std::string decoderName_, lastError_, refusedWhy_;
+    // Set by Start, before any session: what SUBSCRIBE offers, and why HEVC isn't in it.
+    uint64_t codecs_ = 1u << QR_CODEC_H264;
+    bool h264Ffmpeg_ = false;
+    std::string hevcWhy_;
     std::atomic<bool> drawFailed_{false};
     uint64_t drawErrors_ = 0;
     int width_ = 0, height_ = 0; // the last picture's size (any display), for the title

@@ -12,7 +12,7 @@
 //           [--no-notice] [--no-direct] [--no-scenario] [--quality-vs-speed N] [--no-direct-input]
 //           [--encoder-wait-ms N] [--hw-boost] [--still-refines N] [--refine-done-bytes N] [--no-encoder-probe]
 //           [--h264-profile high|main|baseline] [--key-budget N] [--max-qp N]
-//           [--ladder full|fps|off] [--bpp-target X] [--dump-y N DIR]
+//           [--ladder full|fps|off] [--bpp-target X] [--dump-y N DIR] [--codec h264|hevc]
 //   qr_host --install-service ARGS | --uninstall-service      (see qr_service.h)
 //
 // --control: let a viewer drive the mouse and keyboard, paste keystrokes, share the clipboard
@@ -70,6 +70,9 @@
 // viewer scales back up, and goes back up a step after 10 busy seconds with room to spare.
 // --ladder off keeps the frame rate too. --max-qp N (0 = the encoder's own, the default) caps how coarse a
 // picture may get, bitrate or not, where the encoder takes it.
+// --codec hevc: HEVC to a viewer that says it decodes it (one with the FFmpeg decoder and a GPU
+// that decodes HEVC), from the PC's hardware HEVC encoder, which costs fewer bits for the same
+// picture than H.264. Without one, or to an older viewer, H.264 as before. Default h264.
 // After a change, a still picture is resent 6 times quickly, then up to --still-refines times
 // every 250 ms (default 30; -1 = for as long as nothing changes, as upstream), then every 2 s.
 // The 250 ms resends stop sooner once one comes out under --refine-done-bytes (default: 1 byte
@@ -221,6 +224,7 @@ struct Args {
     int qualityVsSpeed = 50, encoderWaitMs = 1000, stillRefines = 30, refineDoneBytes = -1, keyBudgetFrames = 4, maxQp = 0;
     std::string h264Profile = "high"; // --h264-profile
     std::string ladder = "fps";       // --ladder
+    std::string codec = "h264";       // --codec
     double bppTarget = 0.04;          // --bpp-target
     int dumpYEvery = 0;        // --dump-y N DIR (tests)
     std::string dumpYDir;
@@ -297,6 +301,7 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--key-budget") a.keyBudgetFrames = atoi(v.c_str());
         else if (k == "--max-qp") a.maxQp = atoi(v.c_str());
         else if (k == "--ladder") a.ladder = v;
+        else if (k == "--codec") a.codec = v;
         else if (k == "--bpp-target") a.bppTarget = atof(v.c_str());
         else if (k == "--dump-y") {
             a.dumpYEvery = atoi(v.c_str());
@@ -311,6 +316,7 @@ bool parse(int argc, char **argv, Args &a) {
            a.qualityVsSpeed <= 100 && a.encoderWaitMs >= 0 && a.stillRefines >= -1 && a.refineDoneBytes >= -1 && a.keyBudgetFrames >= 0 && a.keyBudgetFrames <= 30 && a.maxQp >= 0 && a.maxQp <= 51 &&
            (a.h264Profile == "high" || a.h264Profile == "main" || a.h264Profile == "baseline") &&
            (a.ladder == "full" || a.ladder == "fps" || a.ladder == "off") && a.bppTarget > 0 && a.bppTarget < 1 &&
+           (a.codec == "h264" || a.codec == "hevc") &&
            (a.gpuPriority == "normal" || a.gpuPriority == "high" || a.gpuPriority == "realtime");
 }
 
@@ -600,7 +606,7 @@ struct Host : SessionHandler {
         std::vector<DisplayInfo> before = displays;
         if (synthetic) syntheticCount = count;
         else displays = now;
-        if (!synthetic && a.encoderWarmup) WarmEncoders(now, a.fps, a.vbvFrames, a.ladder == "full"); // a new display or size
+        if (!synthetic && a.encoderWarmup) WarmEncoders(now, a.fps, a.vbvFrames, a.ladder == "full", a.codec == "hevc"); // a new display or size
         qr_msg m;
         memset(&m, 0, sizeof m);
         m.type = QR_MSG_DISPLAYS;
@@ -1456,6 +1462,7 @@ struct Host : SessionHandler {
             cfg.bppTarget = a.bppTarget;
             cfg.dumpYEvery = a.dumpYEvery;
             cfg.dumpYDir = a.dumpYDir;
+            cfg.hevc = a.codec == "hevc" && (m.u.subscribe.codecs & (1ull << QR_CODEC_HEVC));
             std::shared_ptr<FrameLine> line;
             {
                 std::lock_guard lock(mu);
@@ -1967,7 +1974,7 @@ int main(int argc, char **argv) {
                              "               [--no-firewall] [--no-scenario] [--quality-vs-speed N] [--no-direct-input]\n"
                              "               [--encoder-wait-ms N] [--hw-boost] [--still-refines N] [--refine-done-bytes N] [--no-encoder-probe]\n"
                              "               [--h264-profile high|main|baseline] [--key-budget N] [--max-qp N]\n"
-                             "               [--ladder full|fps|off] [--bpp-target X] [--dump-y N DIR]\n");
+                             "               [--ladder full|fps|off] [--bpp-target X] [--dump-y N DIR] [--codec h264|hevc]\n");
         return 2;
     }
     if (!a.log.empty()) LogTo(a.log);
@@ -2034,7 +2041,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     host.nameDisplays(host.displays);
-    if (a.source == "desktop" && a.encoderWarmup) WarmEncoders(host.displays, a.fps, a.vbvFrames, a.ladder == "full");
+    if (a.source == "desktop" && a.encoderWarmup) WarmEncoders(host.displays, a.fps, a.vbvFrames, a.ladder == "full", a.codec == "hevc");
     if (!QuicInit(err)) {
         std::fprintf(stderr, "QuicInit: %s\n", err.c_str());
         return 1;

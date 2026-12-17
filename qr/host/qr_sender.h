@@ -50,6 +50,9 @@ struct SenderConfig {
     // under which the picture steps down in size (Full).
     LadderMode ladder = LadderMode::Fps;
     double bppTarget = 0.04;
+    // Encode HEVC: the host prefers it (--codec hevc) and this viewer said it decodes it. Only on
+    // a hardware HEVC encoder; without one, or once it has failed, the sender carries on in H.264.
+    bool hevc = false;
     // Tests (--dump-y N DIR): the luma of every Nth new picture, as the encoder gets it, written
     // to DIR\<capture_us>.y for the viewer's --psnr on the same PC (qr_ycmp.h). 0 = off.
     int dumpYEvery = 0;
