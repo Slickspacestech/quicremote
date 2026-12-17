@@ -80,6 +80,9 @@ if [ "$arch" = x64 ]; then
     -DCMAKE_POLICY_DEFAULT_CMP0091=NEW -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
   cmake --build "$(cygpath -m "$work/build-vpl")"
   cmake --install "$(cygpath -m "$work/build-vpl")"
+  # The static dispatcher reads the registry and formats GUIDs; its vpl.pc doesn't say so.
+  sed -i 's/^Libs: \(.*\)$/Libs: \1 -ladvapi32 -lole32/' "$deps/lib/pkgconfig/vpl.pc"
+  grep '^Libs:' "$deps/lib/pkgconfig/vpl.pc"
   cp "$work/src/libvpl/LICENSE" "$out/licenses/libvpl.txt"
 fi
 
