@@ -13,6 +13,8 @@ Rules (applied in order, per file):
      domain someone else owns, even if a later upstream change adds a new one.
   3. TailRemote / tailremote / TAILREMOTE / Tailremote -> QuicRemote forms.
   4. Files whose names contain the brand are renamed (git mv when in a repo).
+  5. web/i18n.js's I18N_VERSION is recomputed from the (rebranded) language packs
+     with scripts/minify-web.py's own hash, which its --check compares.
 
 The script is idempotent: running it twice changes nothing the second time.
 
@@ -119,6 +121,29 @@ def tracked_files(root: str) -> list[str]:
         return files
 
 
+def i18n_version(root: str, check: bool) -> str | None:
+    """Rule 5: the hash of web/i18n/*.json in web/i18n.js. Rebranded packs change it."""
+    i18n_js = os.path.join(root, "web", "i18n.js")
+    minify = os.path.join(root, "scripts", "minify-web.py")
+    if not (os.path.isfile(i18n_js) and os.path.isdir(os.path.join(root, "web", "i18n")) and os.path.isfile(minify)):
+        return None
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("minify_web", minify)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    want, _ = mod._compute_i18n_packs(os.path.join(root, "web", "i18n"))
+    with open(i18n_js, "rb") as f:
+        text = f.read().decode("utf-8")
+    new = re.sub(r"""(export\s+const\s+I18N_VERSION\s*=\s*['"])[0-9a-f]+(['"])""", lambda m: m.group(1) + want + m.group(2), text, count=1)
+    if new == text:
+        return None
+    if not check:
+        with open(i18n_js, "wb") as f:
+            f.write(new.encode("utf-8"))
+    return "web/i18n.js (I18N_VERSION)"
+
+
 def main(argv: list[str]) -> int:
     check = "--check" in argv
     args = [a for a in argv if a != "--check"]
@@ -160,6 +185,10 @@ def main(argv: list[str]) -> int:
                     subprocess.run(["git", "-C", root, "mv", rel, new_rel], check=True)
                 else:
                     os.replace(path, os.path.join(root, new_rel))
+
+    v = i18n_version(root, check)
+    if v:
+        changed.append(v)
 
     for c in changed:
         print(("would change: " if check else "changed: ") + c)
