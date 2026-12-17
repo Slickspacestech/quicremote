@@ -46,6 +46,33 @@ struct SenderConfig {
     std::string dumpYDir;
 };
 
+// One display's frame numbers on one connection, shared by every VideoSender it gets in turn.
+// A replacement carries on from the last number instead of starting at 0 again, so the viewer
+// never takes its frames for stale ones, and only the newest sender may take a number: one being
+// retired sends nothing more, even before its thread has stopped.
+class FrameLine {
+public:
+    void Claim(const void *sender) {
+        std::lock_guard lock(mu_);
+        owner_ = sender;
+    }
+    void Release(const void *sender) {
+        std::lock_guard lock(mu_);
+        if (owner_ == sender) owner_ = nullptr;
+    }
+    bool Take(const void *sender, uint64_t &seq) {
+        std::lock_guard lock(mu_);
+        if (owner_ != sender) return false;
+        seq = next_++;
+        return true;
+    }
+
+private:
+    std::mutex mu_;
+    uint64_t next_ = 0;
+    const void *owner_ = nullptr;
+};
+
 struct SenderStats {
     std::string source, encoder, error;
     int width = 0, height = 0, bitrate = 0;
@@ -54,6 +81,11 @@ struct SenderStats {
     uint64_t encoded = 0, repeats = 0, keyframes = 0, bytes = 0;
     uint64_t skipped = 0; // pictures replaced by a newer one before they could be sent
     uint64_t delivered = 0, undelivered = 0;
+    uint64_t keyAsks = 0;      // keyframes the viewer asked for
+    uint64_t sendFailures = 0; // frames that could not be sent (each is followed by a keyframe)
+    uint64_t noIdr = 0;        // frames the encoder called clean points that hold no IDR (not flagged as keyframes)
+    uint64_t idrReopens = 0;   // encoders reopened because a keyframe asked for never came
+    double qp = -1;            // last window's average QP of new pictures, where the encoder says (-1: it doesn't)
     // Over the last stats window (about 1 s):
     double encodeMsP50 = 0, encodeMsP95 = 0; // capture -> packet out of the encoder
     double ackMsP50 = 0, ackMsP95 = 0;       // SendFrame -> viewer acknowledged every byte
@@ -64,12 +96,22 @@ class VideoSender {
 public:
     using OpenSource = std::function<std::unique_ptr<FrameSource>(std::string &err)>;
     // s must be held (Session::Retain) for as long as this object lives; the destructor stops
-    // the thread. Never destroy it from an msquic callback.
-    VideoSender(Session &s, uint64_t displayId, OpenSource open, const SenderConfig &cfg);
+    // the thread. Never destroy it from an msquic callback. line: the display's frame numbers
+    // on this connection (nullptr: its own, from 0); the new sender claims it.
+    VideoSender(Session &s, uint64_t displayId, OpenSource open, const SenderConfig &cfg, std::shared_ptr<FrameLine> line = nullptr);
     ~VideoSender();
     VideoSender(const VideoSender &) = delete;
 
-    void RequestKeyframe() { keyPending_ = true; }
+    void RequestKeyframe() {
+        keyPending_ = true;
+        keyAsks_++;
+    }
+    // Retired (a newer sender has the display, or the viewer dropped it): nothing more goes
+    // out, and the thread winds down; the destructor joins it.
+    void Mute() {
+        line_->Release(this);
+        stop_ = true;
+    }
     // The display moved or changed size: capture it again through open (a keyframe follows).
     void Reopen(OpenSource open);
     void SetShowCursor(bool show) { showCursor_ = show; }
@@ -89,11 +131,15 @@ private:
     std::atomic<bool> reopenPending_{false};
     SenderConfig cfg_;
     std::atomic<bool> stop_{false}, done_{false}, keyPending_{true}, showCursor_{true};
+    std::atomic<uint64_t> keyAsks_{0};
+    std::shared_ptr<FrameLine> line_;
     std::thread thread_;
 
     std::mutex mu_;
     SenderStats stats_;
     std::vector<double> encodeMs_, ackMs_;
+    double qpSum_ = 0;
+    uint64_t qpCount_ = 0; // new pictures with a QP this window
     uint64_t windowStartUs_ = 0, windowFrames_ = 0, windowBytes_ = 0;
     // Rate control state, sender thread only (plus acked bytes under mu_).
     int bitrate_ = 0;

@@ -34,3 +34,10 @@ size_t qr_h264_strip_filler(uint8_t *au, size_t n) {
     }
     return out;
 }
+
+int qr_h264_has_idr(const uint8_t *au, size_t n) {
+    if (!au) return 0;
+    for (size_t sc = next_start(au, 0, n); sc < n; sc = next_start(au, sc + 3, n))
+        if (sc + 3 < n && (au[sc + 3] & 0x1f) == 5) return 1;
+    return 0;
+}

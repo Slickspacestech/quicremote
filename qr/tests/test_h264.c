@@ -45,6 +45,21 @@ int main(void) {
     CHECK(strip_equals(cut, sizeof cut, cut, sizeof cut));
     CHECK(qr_h264_strip_filler(NULL, 0) == 0);
 
+    /* IDR: found after SPS/PPS with either start code length and any nal_ref_idc. */
+    CHECK(qr_h264_has_idr(middle, sizeof middle));
+    static const uint8_t idr_low_ref[] = {0, 0, 0, 1, 0x09, 0x10, 0, 0, 1, 0x25, 0x88};
+    CHECK(qr_h264_has_idr(idr_low_ref, sizeof idr_low_ref));
+    /* A P slice, a non-IDR I slice with a recovery point SEI, filler, an IDR type byte that
+       is not right after a start code, and a start code with nothing after it: none. */
+    CHECK(!qr_h264_has_idr(trailing, sizeof trailing));
+    static const uint8_t recovery[] = {0, 0, 0, 1, 0x06, 0x06, 0x01, 0x80, 0, 0, 0, 1, 0x41, 0x88, 0x65};
+    CHECK(!qr_h264_has_idr(recovery, sizeof recovery));
+    CHECK(!qr_h264_has_idr(only, sizeof only));
+    CHECK(!qr_h264_has_idr(cut, sizeof cut));
+    static const uint8_t ends[] = {0, 0, 1, 0x41, 0x9a, 0, 0, 1};
+    CHECK(!qr_h264_has_idr(ends, sizeof ends));
+    CHECK(!qr_h264_has_idr(NULL, 0));
+
     if (failures) {
         fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

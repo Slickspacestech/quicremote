@@ -11,7 +11,7 @@
 //           [--files-to DIR] [--no-bulk-pacing] [--displays-change S:N] [--audio-tone] [--no-encoder-warmup]
 //           [--no-notice] [--no-direct] [--no-scenario] [--quality-vs-speed N] [--no-direct-input]
 //           [--encoder-wait-ms N] [--hw-boost] [--still-refines N] [--no-encoder-probe]
-//           [--h264-profile high|main|baseline] [--dump-y N DIR]
+//           [--h264-profile high|main|baseline] [--key-budget N] [--dump-y N DIR]
 //   qr_host --install-service ARGS | --uninstall-service      (see qr_service.h)
 //
 // --control: let a viewer drive the mouse and keyboard, paste keystrokes, share the clipboard
@@ -54,6 +54,13 @@
 // Each display's encoder is picked at start in a child process (qr_encoder_probe.h), so a
 // driver that crashes opening one doesn't take the host with it; the verdicts are kept in
 // encoders.txt beside the log. --no-encoder-probe picks in this process, as upstream.
+// A keyframe asked for (or an encoder's first) may use --key-budget frames' worth of bits
+// (default 4; 1 = one frame's, as before), so it isn't squeezed into one frame's budget, which
+// made it blocky until refinements caught up; the frame after it gets the normal rate back. A frame is flagged as a keyframe only when it holds an IDR,
+// and a keyframe asked for that doesn't come out as one reopens the encoder (RustDesk always
+// starts again with a new encoder). Each viewer connection numbers a display's frames on one
+// line that a replacement sender carries on (a re-subscribe, a moved display); a sender being
+// retired sends nothing more. A frame that cannot be sent is followed by a keyframe.
 // After a change, a still picture is resent 6 times quickly, then --still-refines times every
 // 250 ms (default 8; -1 = for as long as nothing changes, as upstream), then every 2 s.
 // --dump-y N DIR (tests): the luma of every Nth new picture, as the encoder gets it, to
@@ -195,7 +202,7 @@ struct Args {
     bool noFirewall = false;   // --no-firewall: leave the direct rule alone (tests on one PC)
     bool scenario = true, directInput = true, hwBoost = false; // encoder tuning (see the header)
     bool encoderProbe = true;  // --no-encoder-probe: pick encoders in this process (qr_encoder_probe.h)
-    int qualityVsSpeed = 50, encoderWaitMs = 1000, stillRefines = 8;
+    int qualityVsSpeed = 50, encoderWaitMs = 1000, stillRefines = 8, keyBudgetFrames = 4;
     std::string h264Profile = "high"; // --h264-profile
     int dumpYEvery = 0;        // --dump-y N DIR (tests)
     std::string dumpYDir;
@@ -267,6 +274,7 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--encoder-wait-ms") a.encoderWaitMs = atoi(v.c_str());
         else if (k == "--still-refines") a.stillRefines = atoi(v.c_str());
         else if (k == "--h264-profile") a.h264Profile = v;
+        else if (k == "--key-budget") a.keyBudgetFrames = atoi(v.c_str());
         else if (k == "--dump-y") {
             a.dumpYEvery = atoi(v.c_str());
             if (a.dumpYEvery < 1 || !val(a.dumpYDir)) return false;
@@ -277,7 +285,7 @@ bool parse(int argc, char **argv, Args &a) {
     }
     return (a.source == "desktop" || a.source == "synthetic") && a.fps > 0 && a.fps <= 240 && a.sourceFps >= 0 && a.sourceFps <= 1000 &&
            a.syntheticDisplays >= 1 && a.syntheticDisplays <= (int)QR_MAX_DISPLAYS && a.qualityVsSpeed >= -1 &&
-           a.qualityVsSpeed <= 100 && a.encoderWaitMs >= 0 && a.stillRefines >= -1 &&
+           a.qualityVsSpeed <= 100 && a.encoderWaitMs >= 0 && a.stillRefines >= -1 && a.keyBudgetFrames >= 0 && a.keyBudgetFrames <= 30 &&
            (a.h264Profile == "high" || a.h264Profile == "main" || a.h264Profile == "baseline") &&
            (a.gpuPriority == "normal" || a.gpuPriority == "high" || a.gpuPriority == "realtime");
 }
@@ -420,6 +428,7 @@ struct Host : SessionHandler {
     struct Entry {
         Session *s;
         std::map<uint64_t, std::shared_ptr<VideoSender>> senders; // by display id
+        std::map<uint64_t, std::shared_ptr<FrameLine>> lines;      // by display id: frame numbers every sender carries on
         uint64_t perms = 0;                  // QR_PERM_x granted at HELLO
         std::shared_ptr<InputInjector> input; // when perms has CONTROL
         bool showCursor = true;              // the viewer's choice (CURSOR_MODE)
@@ -601,7 +610,7 @@ struct Host : SessionHandler {
                     if (now_ && (!was || !same(*now_, *was))) it->second->Reopen(openFor(*now_));
                 }
                 if (gone) { // stopped by reap(), never under the lock
-                    retired.push_back(it->second);
+                    retire(it->second);
                     it = e.senders.erase(it);
                 } else {
                     ++it;
@@ -1360,7 +1369,7 @@ struct Host : SessionHandler {
                     if (e.s == &s) {
                         auto it = e.senders.find(id);
                         if (it != e.senders.end()) {
-                            retired.push_back(it->second);
+                            retire(it->second);
                             e.senders.erase(it);
                         }
                     }
@@ -1415,24 +1424,31 @@ struct Host : SessionHandler {
             cfg.boostLowRates = a.hwBoost;
             cfg.dumpYEvery = a.dumpYEvery;
             cfg.dumpYDir = a.dumpYDir;
+            std::shared_ptr<FrameLine> line;
             {
                 std::lock_guard lock(mu);
                 for (auto &e : sessions)
-                    if (e.s == &s) cfg.showCursor = e.showCursor;
+                    if (e.s == &s) {
+                        cfg.showCursor = e.showCursor;
+                        auto &l = e.lines[id];
+                        if (!l) l = std::make_shared<FrameLine>();
+                        line = l;
+                    }
             }
             // ONLY replaces every display the viewer had; ADD keeps them. A display already streaming
-            // gets a new sender too (a fresh keyframe). Old senders are stopped by main, never here.
-            auto sender = std::make_shared<VideoSender>(s, id, open, cfg);
+            // gets a new sender too (a fresh keyframe), which carries on the display's frame
+            // numbers and mutes the old one. Old senders are stopped by main, never here.
+            auto sender = std::make_shared<VideoSender>(s, id, open, cfg, line);
             std::lock_guard lock(mu);
             Entry *own = nullptr;
             for (auto &e : sessions)
                 if (e.s == &s) {
                     own = &e;
                     if (mode == QR_SUBSCRIBE_ONLY) {
-                        for (auto &kv : e.senders) retired.push_back(kv.second);
+                        for (auto &kv : e.senders) retire(kv.second);
                         e.senders.clear();
                     } else if (auto it = e.senders.find(id); it != e.senders.end()) {
-                        retired.push_back(it->second);
+                        retire(it->second);
                     }
                     e.senders[id] = sender;
                 }
@@ -1442,7 +1458,7 @@ struct Host : SessionHandler {
                 own->standby->store(false);
                 for (auto &e : sessions)
                     if (siblings(e, *own) && !e.standby->exchange(true)) {
-                        for (auto &kv : e.senders) retired.push_back(kv.second);
+                        for (auto &kv : e.senders) retire(kv.second);
                         e.senders.clear();
                         std::printf("session %s: carried by the viewer's %s connection now\n", HexOf(own->via->session.data(), 16).c_str(),
                                     own->direct ? "direct" : "relayed");
@@ -1628,6 +1644,11 @@ struct Host : SessionHandler {
     }
 
     std::vector<std::shared_ptr<VideoSender>> retired;
+    // Under mu: snd sends nothing more from now on; reap stops it (never in a callback).
+    void retire(std::shared_ptr<VideoSender> snd) {
+        snd->Mute();
+        retired.push_back(std::move(snd));
+    }
     uint64_t idleReports = 0; // printStats: idle passes since a viewer was last streaming
     AudioStats lastAudio;     // printStats: the audio counters at the last pass
     std::map<const Session *, LinkStats> lastNet; // printStats: each connection's counters at the last pass
@@ -1821,15 +1842,22 @@ struct Host : SessionHandler {
         if (!snds.empty()) idleReports = 0;
         for (const auto &[id, snd] : snds) {
             SenderStats st = snd->Stats();
-            char cap[32] = "", which[32] = "", boost[24] = "";
+            char cap[32] = "", which[32] = "", boost[24] = "", keys[160] = "", qp[24] = "";
             if (st.fpsCap && st.fpsCap < a.fps) std::snprintf(cap, sizeof cap, " (max %d)", st.fpsCap);
             if (st.boost > 1.01) std::snprintf(boost, sizeof boost, ", asked x%.2f", st.boost);
             if (snds.size() > 1) std::snprintf(which, sizeof which, "display %llu: ", (unsigned long long)id);
-            std::printf("%s%s %dx%d via %s | %.0f fps%s %.2f Mbit/s (target %.1f%s) | encode p50 %.1f p95 %.1f ms | ack p50 %.1f p95 %.1f ms | "
-                        "skipped %llu | cpu %.1f%% (%.0f%% of a core)%s%s\n",
+            if (st.qp >= 0) std::snprintf(qp, sizeof qp, " qp %.1f", st.qp);
+            int k = std::snprintf(keys, sizeof keys, " | keyframes %llu (asked %llu)", (unsigned long long)st.keyframes,
+                                  (unsigned long long)st.keyAsks);
+            if (st.noIdr || st.idrReopens)
+                k += std::snprintf(keys + k, sizeof keys - k, ", %llu without an IDR, %llu reopens", (unsigned long long)st.noIdr,
+                                   (unsigned long long)st.idrReopens);
+            if (st.sendFailures) std::snprintf(keys + k, sizeof keys - k, ", %llu not sent", (unsigned long long)st.sendFailures);
+            std::printf("%s%s %dx%d via %s | %.0f fps%s %.2f Mbit/s (target %.1f%s)%s | encode p50 %.1f p95 %.1f ms | ack p50 %.1f p95 %.1f ms | "
+                        "skipped %llu%s | cpu %.1f%% (%.0f%% of a core)%s%s\n",
                         which, st.source.c_str(), st.width, st.height, st.encoder.empty() ? "-" : st.encoder.c_str(), st.fps, cap, st.mbps,
-                        st.bitrate / 1e6, boost, st.encodeMsP50, st.encodeMsP95, st.ackMsP50, st.ackMsP95, (unsigned long long)st.skipped,
-                        total, core, st.error.empty() ? "" : " | ", st.error.c_str());
+                        st.bitrate / 1e6, boost, qp, st.encodeMsP50, st.encodeMsP95, st.ackMsP50, st.ackMsP95, (unsigned long long)st.skipped,
+                        keys, total, core, st.error.empty() ? "" : " | ", st.error.c_str());
         }
         if (!snds.empty()) printNet();
         else lastNet.clear();
@@ -1904,7 +1932,7 @@ int main(int argc, char **argv) {
                              "               [--platform-file PATH] [--control-pipe NAME] [--no-notice] [--no-direct]\n"
                              "               [--no-firewall] [--no-scenario] [--quality-vs-speed N] [--no-direct-input]\n"
                              "               [--encoder-wait-ms N] [--hw-boost] [--still-refines N] [--no-encoder-probe]\n"
-                             "               [--h264-profile high|main|baseline] [--dump-y N DIR]\n");
+                             "               [--h264-profile high|main|baseline] [--key-budget N] [--dump-y N DIR]\n");
         return 2;
     }
     if (!a.log.empty()) LogTo(a.log);
@@ -1914,6 +1942,7 @@ int main(int argc, char **argv) {
         t.qualityVsSpeed = a.qualityVsSpeed;
         t.waitMs = (unsigned)a.encoderWaitMs;
         t.directInput = a.directInput;
+        t.keyBudgetFrames = a.keyBudgetFrames;
         ParseH264Profile(a.h264Profile, t.h264Profile); // checked by parse
         tv::setEncoderTuning(t);
         // Encoder picks in a child process (qr_encoder_probe.h), cached beside the log: the

@@ -13,6 +13,9 @@
 #include <cstdio>
 #include <mutex>
 
+// QuicRemote: Encoder::setProp with the property's name for its log line.
+#define QR_SET(prop, val) setProp(prop, val, #prop)
+
 namespace tv {
 namespace {
 
@@ -121,13 +124,13 @@ std::string wideToUtf8(const wchar_t* w) {
     return out;
 }
 
-void setU32(ICodecAPI* api, const GUID& prop, UINT32 val) {
-    if (!api) return;
+HRESULT setU32(ICodecAPI* api, const GUID& prop, UINT32 val) {
+    if (!api) return E_POINTER;
     VARIANT v;
     VariantInit(&v);
     v.vt = VT_UI4;
     v.ulVal = val;
-    api->SetValue(&prop, &v);
+    return api->SetValue(&prop, &v);
 }
 
 void setBool(ICodecAPI* api, const GUID& prop, bool val) {
@@ -164,6 +167,19 @@ void setEncoderTuning(const EncoderTuning& tuning) {
 EncoderTuning encoderTuning() {
     std::lock_guard lock(g_tuningMu);
     return g_tuning;
+}
+
+// QuicRemote: a codec property, and one line when this encoder refuses it (vendors differ on
+// what they take, and on what they take again mid-stream).
+bool Encoder::setProp(const GUID& prop, UINT32 val, const char* name) {
+    const HRESULT hr = setU32(codecApi_.Get(), prop, val);
+    if (SUCCEEDED(hr)) return true;
+    if (std::find(refused_.begin(), refused_.end(), name) == refused_.end()) {
+        refused_.push_back(name);
+        std::fprintf(stderr, "encoder %s: %s %u refused (0x%08lx)\n", friendlyName_.c_str(), name + 9 /* past CODECAPI_ */,
+                     (unsigned)val, (unsigned long)hr);
+    }
+    return false;
 }
 
 // QuicRemote: where the capture should draw its next picture: a pool slot the encoder holds no
@@ -403,25 +419,26 @@ bool Encoder::open(ID3D11Device* device, const std::string& backend, int w, int 
     const UINT32 rcMode = (vbrRateControl_ || nvencVbr_)
         ? eAVEncCommonRateControlMode_PeakConstrainedVBR
         : eAVEncCommonRateControlMode_CBR;
-    setU32(codecApi_.Get(), CODECAPI_AVEncCommonRateControlMode, rcMode);
+    QR_SET(CODECAPI_AVEncCommonRateControlMode, rcMode);
     if (vbrRateControl_) {
-        setU32(codecApi_.Get(), CODECAPI_AVEncCommonMaxBitRate, 100000000u);
+        QR_SET(CODECAPI_AVEncCommonMaxBitRate, 100000000u);
     } else if (nvencVbr_) {
-        setU32(codecApi_.Get(), CODECAPI_AVEncVideoMinQP, 20u);
-        setU32(codecApi_.Get(), CODECAPI_AVEncCommonBufferSize, static_cast<UINT32>(std::max(1, bitrate / 2)));
+        QR_SET(CODECAPI_AVEncVideoMinQP, 20u);
+        QR_SET(CODECAPI_AVEncCommonBufferSize, static_cast<UINT32>(std::max(1, bitrate / 2)));
     } else {
-        setU32(codecApi_.Get(), CODECAPI_AVEncCommonBufferSize, static_cast<UINT32>(std::max(1, bitrate / 2)));
+        QR_SET(CODECAPI_AVEncCommonBufferSize, static_cast<UINT32>(std::max(1, bitrate / 2)));
     }
     vbvFrames_ = g_vbvFrames.load();
+    keyBudgetFrames_ = tuning.keyBudgetFrames;
     applyBitrate(targetBitrate_);
     setBool(codecApi_.Get(), CODECAPI_AVLowLatencyMode, true);
-    setU32(codecApi_.Get(), CODECAPI_AVEncMPVDefaultBPictureCount, 0);
+    QR_SET(CODECAPI_AVEncMPVDefaultBPictureCount, 0);
     const int h264Gop = g_h264GopFrames.load();
-    setU32(codecApi_.Get(), CODECAPI_AVEncMPVGOPSize,
+    QR_SET(CODECAPI_AVEncMPVGOPSize,
            static_cast<UINT32>(hevc ? std::min(7200, fps_ * 240) : (h264Gop > 0 ? h264Gop : fps_ * 4)));
-    setU32(codecApi_.Get(), CODECAPI_AVEncCommonQualityVsSpeed,
+    QR_SET(CODECAPI_AVEncCommonQualityVsSpeed,
            static_cast<UINT32>(!software_ && tuning.qualityVsSpeed >= 0 ? std::min(tuning.qualityVsSpeed, 100) : 50));
-    if (tuning.displayRemoting) setU32(codecApi_.Get(), CODECAPI_AVScenarioInfo, eAVScenarioInfo_DisplayRemoting);
+    if (tuning.displayRemoting) QR_SET(CODECAPI_AVScenarioInfo, eAVScenarioInfo_DisplayRemoting);
 
     ComPtr<IMFMediaType> outType;
     if (!requireHr(MFCreateMediaType(&outType), "Create output media type", err) ||
@@ -482,15 +499,15 @@ bool Encoder::open(ID3D11Device* device, const std::string& backend, int w, int 
     inType->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
     if (!requireHr(mft_->SetInputType(inStreamId_, inType.Get(), 0), "SetInputType", err)) return false;
 
-    setU32(codecApi_.Get(), CODECAPI_AVEncCommonRateControlMode, rcMode);
+    QR_SET(CODECAPI_AVEncCommonRateControlMode, rcMode);
     if (vbrRateControl_) {
-        setU32(codecApi_.Get(), CODECAPI_AVEncCommonMaxBitRate, 100000000u);
+        QR_SET(CODECAPI_AVEncCommonMaxBitRate, 100000000u);
     } else if (nvencVbr_) {
-        setU32(codecApi_.Get(), CODECAPI_AVEncVideoMinQP, 20u);
-        setU32(codecApi_.Get(), CODECAPI_AVEncCommonBufferSize, static_cast<UINT32>(std::max(1, bitrate / 2)));
+        QR_SET(CODECAPI_AVEncVideoMinQP, 20u);
+        QR_SET(CODECAPI_AVEncCommonBufferSize, static_cast<UINT32>(std::max(1, bitrate / 2)));
     }
     setBool(codecApi_.Get(), CODECAPI_AVLowLatencyMode, true);
-    if (tuning.displayRemoting) setU32(codecApi_.Get(), CODECAPI_AVScenarioInfo, eAVScenarioInfo_DisplayRemoting);
+    if (tuning.displayRemoting) QR_SET(CODECAPI_AVScenarioInfo, eAVScenarioInfo_DisplayRemoting);
     applyBitrate(targetBitrate_);
 
     MFT_OUTPUT_STREAM_INFO streamInfo{};
@@ -510,13 +527,13 @@ void Encoder::applyBitrate(int bitrate) {
     // maximum: Intel's Quick Sync encoder failed the next frame after a raise, now and then.
     const bool raising = bitrate > appliedBitrate_;
     appliedBitrate_ = bitrate;
-    auto mean = [&] { setU32(codecApi_.Get(), CODECAPI_AVEncCommonMeanBitRate, static_cast<UINT32>(bitrate)); };
+    auto mean = [&] { QR_SET(CODECAPI_AVEncCommonMeanBitRate, static_cast<UINT32>(bitrate)); };
     auto ceiling = [&] {
         if (!vbrRateControl_) {
-            setU32(codecApi_.Get(), CODECAPI_AVEncCommonMaxBitRate, static_cast<UINT32>(bitrate));
+            QR_SET(CODECAPI_AVEncCommonMaxBitRate, static_cast<UINT32>(bitrate));
         }
         if (vbvFrames_ > 0) {
-            setU32(codecApi_.Get(), CODECAPI_AVEncCommonBufferSize,
+            QR_SET(CODECAPI_AVEncCommonBufferSize,
                    static_cast<UINT32>(std::max<int64_t>(1, static_cast<int64_t>(bitrate) * vbvFrames_ / std::max(1, fps_))));
         }
     };
@@ -593,7 +610,10 @@ bool Encoder::drainOutput(const Packet& callback, std::string* err) {
     UINT32 cleanPoint = 0;
     sample->GetUINT32(MFSampleExtension_CleanPoint, &cleanPoint);
 
-    callback(EncodedPacket{ptr, curLen, outPts, cleanPoint != 0});
+    EncodedPacket packet{ptr, curLen, outPts, cleanPoint != 0};
+    UINT64 qp = 0; // QuicRemote: the frame's QP, from encoders that say (H.264: the low 16 bits)
+    if (SUCCEEDED(sample->GetUINT64(MFSampleExtension_VideoEncodeQP, &qp))) packet.qp = static_cast<int>(qp & 0xffff);
+    callback(packet);
     contig->Unlock();
     return true;
 }
@@ -769,6 +789,12 @@ bool Encoder::submitSample(IMFSample* sample, int64_t pts, bool key, const Packe
             effectiveBitrate = static_cast<int>(std::clamp<int64_t>(scaled, targetBitrate_, cap));
         }
     }
+    // QuicRemote (EncoderTuning::keyBudgetFrames): a keyframe may spend that many frames' worth
+    // of bits instead of being squeezed into one frame's (blocky until the refinements caught
+    // up). The buffer size alone doesn't do it: AMD's first keyframe followed the bitrate and
+    // ignored the buffer. The next frame's applyBitrate puts the rate back, as after a settle.
+    if (key && keyBudgetFrames_ > 1 && effectiveBitrate > 0)
+        effectiveBitrate = static_cast<int>(std::min<int64_t>(static_cast<int64_t>(effectiveBitrate) * keyBudgetFrames_, 100000000LL));
     ptsRing_[ptsWrite_++ & 63u] = {mfTime, pts, true};
     if (!requireHr(sample->SetSampleTime(mfTime), "SetSampleTime", err)) return false;
     if (!requireHr(sample->SetSampleDuration(sampleDur), "SetSampleDuration", err)) return false;
@@ -791,7 +817,7 @@ bool Encoder::submitSample(IMFSample* sample, int64_t pts, bool key, const Packe
         }
         pendingNeedInput_ = false;
         if (effectiveBitrate && effectiveBitrate != requestedBitrate_) applyBitrate(effectiveBitrate);
-        if (key) setU32(codecApi_.Get(), CODECAPI_AVEncVideoForceKeyFrame, 1);
+        if (key) QR_SET(CODECAPI_AVEncVideoForceKeyFrame, 1);
         HRESULT inHr = mft_->ProcessInput(inStreamId_, sample, 0);
         if (inHr == MF_E_NOTACCEPTING) {
             // It asked for input and then turned it down (seen mid-session on an Intel Quick Sync
@@ -843,7 +869,7 @@ bool Encoder::submitSample(IMFSample* sample, int64_t pts, bool key, const Packe
         }
     } else {
         if (effectiveBitrate && effectiveBitrate != requestedBitrate_) applyBitrate(effectiveBitrate);
-        if (key) setU32(codecApi_.Get(), CODECAPI_AVEncVideoForceKeyFrame, 1);
+        if (key) QR_SET(CODECAPI_AVEncVideoForceKeyFrame, 1);
         if (!requireHr(mft_->ProcessInput(inStreamId_, sample, 0), "ProcessInput (sync)", err)) return false;
         for (;;) {
             bool got = false;

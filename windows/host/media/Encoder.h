@@ -24,6 +24,7 @@ struct EncodedPacket {
     size_t size = 0;
     int64_t pts = 0;
     bool key = false;
+    int qp = -1; // QuicRemote: MFSampleExtension_VideoEncodeQP where the encoder sets it, else -1
 };
 
 class Encoder {
@@ -128,6 +129,9 @@ private:
     int requestedBitrate_ = 0;          // the last bitrate applyBitrate was given
     unsigned waitMs_ = 0;               // async waits give up after this (0: never)
     ComPtr<IMFAsyncCallback> waiter_; // waitEvent's BeginGetEvent callback
+    bool setProp(const GUID& prop, UINT32 val, const char* name);
+    std::vector<const char*> refused_;  // properties this encoder refused (setProp says so once)
+    int keyBudgetFrames_ = 0;           // EncoderTuning::keyBudgetFrames
 };
 
 // QuicRemote: tuning taken from RustDesk's hwcodec, for encoders opened after this call. Every
@@ -138,6 +142,7 @@ struct EncoderTuning {
     unsigned waitMs = 0;          // an async encoder that answers nothing for this long has failed (0: wait for ever)
     bool directInput = false;     // inputTarget(): the source draws into the encoder's own textures
     H264Profile h264Profile = H264Profile::Baseline; // what the host's callers ask selectEncoder for
+    int keyBudgetFrames = 0;      // a forced keyframe may use this many frames' worth of bits (0 or 1: one frame's)
 };
 void setEncoderTuning(const EncoderTuning& tuning);
 EncoderTuning encoderTuning();

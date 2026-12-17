@@ -19,6 +19,13 @@ extern "C" {
  */
 size_t qr_h264_strip_filler(uint8_t *au, size_t n);
 
+/*
+ * 1 when the access unit holds an IDR slice (NAL type 5), else 0. Encoders mark output as a
+ * clean point by their own rules; only an IDR guarantees a decoder can start there, so the host
+ * flags a frame as a keyframe only when this says so.
+ */
+int qr_h264_has_idr(const uint8_t *au, size_t n);
+
 #ifdef __cplusplus
 }
 #endif

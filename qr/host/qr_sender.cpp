@@ -135,6 +135,8 @@ struct PtsEntry {
     uint64_t captureUs = 0;
     bool repeat = false;
 };
+// A keyframe asked of an encoder that hasn't come out after this many frames: it won't.
+constexpr int kIdrPatience = 3;
 // What an encoder was opened for: the device a picture's texture lives on, or the CPU. A
 // texture from another device (upstream's GDI fallback drops its own device mid-capture) or CPU
 // bytes need the encoder reopened, not a failed encode counted against it.
@@ -148,8 +150,10 @@ const void *InputOf(const SourceFrame &f) {
 
 } // namespace
 
-VideoSender::VideoSender(Session &s, uint64_t displayId, OpenSource open, const SenderConfig &cfg)
-    : s_(s), displayId_(displayId), open_(std::move(open)), cfg_(cfg), showCursor_(cfg.showCursor) {
+VideoSender::VideoSender(Session &s, uint64_t displayId, OpenSource open, const SenderConfig &cfg, std::shared_ptr<FrameLine> line)
+    : s_(s), displayId_(displayId), open_(std::move(open)), cfg_(cfg), showCursor_(cfg.showCursor),
+      line_(line ? std::move(line) : std::make_shared<FrameLine>()) {
+    line_->Claim(this);
     bitrate_ = std::clamp(cfg_.bitrate, cfg_.minBitrate, cfg_.maxBitrate);
     fps_ = std::max(1, cfg_.fps);
     stats_.bitrate = bitrate_;
@@ -196,11 +200,15 @@ SenderStats VideoSender::Stats() {
         stats_.ackMsP95 = pct(ackMs_, 0.95);
         stats_.fps = (double)windowFrames_ / secs;
         stats_.mbps = (double)windowBytes_ * 8 / secs / 1e6;
+        stats_.qp = qpCount_ ? qpSum_ / (double)qpCount_ : -1;
+        qpSum_ = 0;
+        qpCount_ = 0;
         encodeMs_.clear();
         ackMs_.clear();
         windowFrames_ = windowBytes_ = 0;
         windowStartUs_ = now;
     }
+    stats_.keyAsks = keyAsks_;
     return stats_;
 }
 
@@ -427,7 +435,13 @@ void VideoSender::run() {
     size_t ringWrite = 0;
     int64_t lastPts = 0;
     std::vector<uint8_t> au; // the access unit as sent, without filler
-    uint64_t seq = 0, lastSentUs = 0, contentUs = 0, nextCaptureUs = 0;
+    uint64_t lastSentUs = 0, contentUs = 0, nextCaptureUs = 0;
+    // A keyframe asked of the encoder must come out as an IDR (the viewer restarts only at one):
+    // the pts it was asked at, frames out since without one, and the reopen that follows.
+    int64_t idrOwedPts = -1;
+    int idrMisses = 0, idrReopensInRow = 0;
+    bool idrMissed = false;
+    uint64_t idrReopenUs = 0;
     int settle = 0, refine = 0, errors = 0;
     bool valid = false, dirty = false;
     SourceFrame frame;
@@ -484,6 +498,7 @@ void VideoSender::run() {
             failed.clear();
             valid = dirty = false;
             keyPending_ = true;
+            idrOwedPts = -1;
             std::lock_guard lock(mu_);
             stats_.source = shownSource = src->Name();
             stats_.width = src->Width();
@@ -635,29 +650,55 @@ void VideoSender::run() {
         int64_t pts = std::max(lastPts + 1, (int64_t)(now * 9 / 100));
         lastPts = pts;
         ring[ringWrite++ & 63u] = {pts, contentUs, !dirty};
+        if (key && idrOwedPts < 0) {
+            idrOwedPts = pts;
+            idrMisses = 0;
+        }
         const int w = src->Width(), h = src->Height();
         auto onPacket = [&](const tv::EncodedPacket &p) {
             PtsEntry e;
             for (const auto &x : ring)
                 if (x.pts == p.pts) e = x;
-            qr_frame_header hdr{};
-            hdr.display_id = displayId_;
-            hdr.seq = seq++;
-            hdr.capture_us = e.pts >= 0 ? e.captureUs : contentUs;
-            hdr.codec = QR_CODEC_H264;
-            hdr.flags = (p.key ? QR_FRAME_KEY : 0u) | (e.repeat ? QR_FRAME_REPEAT : 0u);
-            hdr.width = (uint64_t)w;
-            hdr.height = (uint64_t)h;
             // CBR encoders pad with filler NAL units: never worth sending (see qr_h264.h).
             au.assign(p.data, p.data + p.size);
             au.resize(qr_h264_strip_filler(au.data(), au.size()));
+            // A keyframe is a frame the viewer can start at: an IDR, whatever the encoder calls it.
+            const bool idr = qr_h264_has_idr(au.data(), au.size()) != 0;
+            if (idr) {
+                idrOwedPts = -1;
+                idrReopensInRow = 0;
+            } else if (idrOwedPts >= 0 && p.pts >= idrOwedPts && ++idrMisses >= kIdrPatience) {
+                idrMissed = true;
+            }
+            uint64_t seq;
+            if (!line_->Take(this, seq)) { // a newer sender has the display: this one is done
+                stop_ = true;
+                return;
+            }
+            qr_frame_header hdr{};
+            hdr.display_id = displayId_;
+            hdr.seq = seq;
+            hdr.capture_us = e.pts >= 0 ? e.captureUs : contentUs;
+            hdr.codec = QR_CODEC_H264;
+            hdr.flags = (idr ? QR_FRAME_KEY : 0u) | (e.repeat ? QR_FRAME_REPEAT : 0u);
+            hdr.width = (uint64_t)w;
+            hdr.height = (uint64_t)h;
             bool sent = s_.SendFrame(hdr, au.data(), au.size());
+            // A frame that didn't go is a hole in the numbers: the viewer skips to the next
+            // keyframe after it, so make the next frame one.
+            if (!sent) keyPending_ = true;
             uint64_t t = NowUs();
             std::lock_guard lock(mu_);
+            if (p.key && !idr) stats_.noIdr++;
+            if (!sent) stats_.sendFailures++;
+            if (sent && !e.repeat && p.qp >= 0) {
+                qpSum_ += p.qp;
+                qpCount_++;
+            }
             if (sent) {
                 stats_.encoded++;
                 stats_.bytes += au.size();
-                if (p.key) stats_.keyframes++;
+                if (idr) stats_.keyframes++;
                 if (e.repeat) stats_.repeats++;
                 else if (e.pts >= 0) encodeMs_.push_back((double)(t - e.captureUs) / 1000.0);
                 if (!e.repeat) {
@@ -685,6 +726,28 @@ void VideoSender::run() {
             continue;
         }
         encodeFailures = 0;
+        if (idrMissed) {
+            // RustDesk never forces a keyframe: it opens a new encoder, whose first frame is one.
+            // Do the same when a keyframe asked for didn't come; after three such reopens with
+            // no IDR in between, this encoder is ruled out.
+            idrMissed = false;
+            idrOwedPts = -1;
+            if (now - idrReopenUs > 2000000) {
+                idrReopenUs = now;
+                std::fprintf(stderr, "encoder %s: no IDR %d frames after a keyframe was asked for; reopening\n", impl.c_str(), kIdrPatience);
+                if (++idrReopensInRow >= 3) {
+                    failed.push_back(impl);
+                    idrReopensInRow = 0;
+                }
+                {
+                    std::lock_guard lock(mu_);
+                    stats_.idrReopens++;
+                }
+                enc.reset();
+                keyPending_ = true;
+                continue;
+            }
+        }
         if (!firstSent) {
             firstSent = true;
             std::fprintf(stderr, "first picture sent %llu ms after it was captured\n", (unsigned long long)((NowUs() - contentUs) / 1000));
