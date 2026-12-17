@@ -1,0 +1,120 @@
+name: FFmpeg
+
+# Builds the minimal LGPL FFmpeg QuicRemote loads (qr/deps/ffmpeg/build.sh): x64 with the H.264 and
+# HEVC decoders (d3d11va) and the NVENC / AMF / QSV / Media Foundation encoders, arm64 with the
+# decoders only. A push only builds. "Run workflow" with publish ticked also makes the release
+# ffmpeg-<tag>-qr<rev> (zips, SHA256SUMS and FFmpeg's source), which qr/CMakeLists.txt fetches by
+# SHA-256. A published release is never replaced: bump QR_FFMPEG_REV in versions.env instead.
+# Nothing is signed here: the DLLs are signed with the rest of a kit on our own machines.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'qr/deps/ffmpeg/**'
+      - '.github/workflows/ffmpeg.yml'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the build as release ffmpeg-<tag>-qr<rev>
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: ${{ matrix.arch }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            vcvars: x64
+          - arch: arm64
+            vcvars: x64_arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: MSYS2
+        id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MSYS
+          path-type: inherit
+          update: false
+          install: make nasm pkgconf diffutils git
+
+      - name: Build
+        shell: pwsh
+        run: |
+          $msys = '${{ steps.msys2.outputs.msys2-location }}'
+          # MSYS2's coreutils link.exe would shadow MSVC's linker.
+          $coreutilsLink = Join-Path $msys 'usr\bin\link.exe'
+          if (Test-Path $coreutilsLink) { Rename-Item $coreutilsLink 'link-coreutils.exe' }
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvarsall.bat'
+          $env:MSYS2_PATH_TYPE = 'inherit'
+          $env:CHERE_INVOKING = '1'
+          $env:WORK_DIR = Join-Path $env:RUNNER_TEMP 'ffmpeg-work'
+          $bash = Join-Path $msys 'usr\bin\bash.exe'
+          cmd /c "`"$vcvars`" ${{ matrix.vcvars }} && `"$bash`" -lc `"qr/deps/ffmpeg/build.sh ${{ matrix.arch }} dist/${{ matrix.arch }}`""
+          if ($LASTEXITCODE -ne 0) { throw "FFmpeg build failed ($LASTEXITCODE)" }
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $v = @{}
+          Get-Content qr/deps/ffmpeg/versions.env | Where-Object { $_ -match '^([A-Z_]+)=(.*)$' } | ForEach-Object { $v[$matches[1]] = $matches[2] }
+          $name = "ffmpeg-$($v.FFMPEG_TAG)-qr$($v.QR_FFMPEG_REV)-${{ matrix.arch }}"
+          Compress-Archive -Path "dist/${{ matrix.arch }}/*" -DestinationPath "$name.zip"
+          $hash = (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $name.zip" | Out-File -Encoding ascii "$name.zip.sha256"
+          Get-Content "$name.zip.sha256"
+          Get-Content "dist/${{ matrix.arch }}/BUILD.txt"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-${{ matrix.arch }}
+          path: |
+            ffmpeg-*.zip
+            ffmpeg-*.zip.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          . qr/deps/ffmpeg/versions.env
+          tag="ffmpeg-$FFMPEG_TAG-qr$QR_FFMPEG_REV"
+          # FFmpeg's own source for this build, beside the binaries (LGPL).
+          git init -q src
+          git -C src fetch -q --depth 1 https://github.com/FFmpeg/FFmpeg "$FFMPEG_COMMIT"
+          git -C src archive --format=tar --prefix="ffmpeg-$FFMPEG_TAG/" FETCH_HEAD | xz -9 > "dist/ffmpeg-$FFMPEG_TAG-source.tar.xz"
+          (cd dist && sha256sum ffmpeg-*.zip "ffmpeg-$FFMPEG_TAG-source.tar.xz" > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          gh release create "$tag" dist/*.zip "dist/ffmpeg-$FFMPEG_TAG-source.tar.xz" dist/SHA256SUMS.txt \
+            --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "FFmpeg $FFMPEG_TAG for QuicRemote (build $QR_FFMPEG_REV)" \
+            --notes "A minimal LGPL build of FFmpeg $FFMPEG_TAG (commit $FFMPEG_COMMIT), made by qr/deps/ffmpeg/build.sh at $GITHUB_SHA. x64: H.264/HEVC decoders with d3d11va, NVENC/AMF/QSV/Media Foundation encoders. arm64: the decoders only. Each zip's BUILD.txt has the configure line; FFmpeg's source is attached. Not a QuicRemote release."
