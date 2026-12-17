@@ -73,6 +73,8 @@
 // window and prints a report when it ends (the benchmark mode). --same-clock: the host runs
 // on this PC, so delays are measured on one clock. --stamp: also read the timestamp barcode
 // (the host's synthetic source draws it). --csv: a line per picture, for plotting.
+// --psnr DIR: compare each decoded picture with the host's --dump-y DIR copy of it (same PC)
+// and report how faithful the pictures were (qr_ycmp.h).
 // --reconnect: a headless run reconnects after a lost connection as a window does (tests).
 //
 // Through a relay, the viewer also looks for a direct connection when the PC allows it
@@ -159,6 +161,7 @@ bool LogToFileIfNoConsole() {
 
 struct Args {
     std::string connect, relay, token, pin, name = "QuicRemote viewer", csv, secret;
+    std::string psnrDir; // --psnr DIR (tests)
     std::string grantFile; // the platform's session token: raw bytes or hex
     std::string link, trustKey, registerLinks; // --link, --trust-key, --register-links
     bool unregisterLinks = false;
@@ -299,6 +302,7 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--pin") a.pin = v;
         else if (k == "--name") a.name = v;
         else if (k == "--csv") a.csv = v;
+        else if (k == "--psnr") a.psnrDir = v;
         else if (k == "--display") a.display = strtoull(v.c_str(), nullptr, 10);
         else if (k == "--layout") a.layout = v, a.layoutGiven = true;
         else if (k == "--scale") a.scale = v, a.scaleGiven = true;
@@ -1432,7 +1436,7 @@ int main(int argc, char **argv) {
                              "       [--headless --seconds N] [--same-clock] [--stamp] [--software-decode] [--decoder-copy | --no-decoder-copy]\n"
                              "       [--no-direct] [--relay-tcp] [--reconnect]\n"
                              "       [--bbr] [--name TEXT]\n"
-                             "       [--csv FILE] [--secret HEX | --grant-file FILE] [--remote-cursor] [--no-clipboard]\n"
+                             "       [--csv FILE] [--psnr DIR] [--secret HEX | --grant-file FILE] [--remote-cursor] [--no-clipboard]\n"
                              "       [--input-test [--test-interval MS] [--send PATH]... [--get FOLDER] [--clip-picture]]\n"
                              "       [--device KEY] [--no-remember] [--send-at S] [--status-log] [--no-bulk-pacing]\n"
                              "       [--sound] [--sound-to-speaker] [--privacy] [--privacy-at S] [--privacy-off-at S] [--luma]\n"
@@ -1574,6 +1578,7 @@ int main(int argc, char **argv) {
     vo.sameClock = a.sameClock;
     vo.readStamp = a.stamp;
     vo.csvPath = a.csv;
+    vo.psnrDir = a.psnrDir;
     vo.grant = secret;
     vo.showRemoteCursor = a.remoteCursor;
     vo.notify = hwnd;

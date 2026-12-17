@@ -4,6 +4,7 @@
 #include "media/DesktopSync.h"
 #include "media/Encoder.h"
 #include "qr_h264.h"
+#include "qr_ycmp.h"
 
 #include <windows.h>
 #include <dxgi.h>
@@ -20,6 +21,62 @@
 namespace qr {
 
 namespace {
+// --dump-y: one picture's luma, as the encoder gets it, to dir\<captureUs>.y (written under
+// another name and renamed, so the viewer never reads half a file). GPU pictures come back
+// through a staging copy on the capture device; that stalls this thread, which is fine in a test.
+class YDump {
+public:
+    void Write(ID3D11Device *dev, const SourceFrame &f, int w, int h, uint64_t captureUs, const std::string &dir) {
+        if (w <= 0 || h <= 0 || dir.empty()) return;
+        buf_.resize(QR_YDUMP_HEADER + (size_t)w * (size_t)h);
+        qr_ydump_header(buf_.data(), w, h);
+        uint8_t *out = buf_.data() + QR_YDUMP_HEADER;
+        if (f.nv12Data) {
+            memcpy(out, f.nv12Data, (size_t)w * (size_t)h);
+        } else if (f.nv12 && dev) {
+            D3D11_TEXTURE2D_DESC sd{};
+            f.nv12->GetDesc(&sd);
+            if (sd.Format != DXGI_FORMAT_NV12 || (int)sd.Width < w || (int)sd.Height < h) return;
+            D3D11_TEXTURE2D_DESC have{};
+            if (stage_) stage_->GetDesc(&have);
+            if (!stage_ || dev != stageDev_ || have.Width != sd.Width || have.Height != sd.Height) {
+                stage_.Reset();
+                D3D11_TEXTURE2D_DESC td{};
+                td.Width = sd.Width;
+                td.Height = sd.Height;
+                td.MipLevels = td.ArraySize = td.SampleDesc.Count = 1;
+                td.Format = DXGI_FORMAT_NV12;
+                td.Usage = D3D11_USAGE_STAGING;
+                td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                if (FAILED(dev->CreateTexture2D(&td, nullptr, &stage_))) return;
+                stageDev_ = dev;
+            }
+            Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx;
+            dev->GetImmediateContext(&ctx);
+            ctx->CopySubresourceRegion(stage_.Get(), 0, 0, 0, 0, f.nv12, 0, nullptr);
+            D3D11_MAPPED_SUBRESOURCE m{};
+            if (FAILED(ctx->Map(stage_.Get(), 0, D3D11_MAP_READ, 0, &m))) return;
+            for (int y = 0; y < h; y++) memcpy(out + (size_t)y * (size_t)w, (const uint8_t *)m.pData + (size_t)y * m.RowPitch, (size_t)w);
+            ctx->Unmap(stage_.Get(), 0);
+        } else {
+            return;
+        }
+        char name[64];
+        snprintf(name, sizeof name, "\\%llu.y", (unsigned long long)captureUs);
+        const std::string path = dir + name, tmp = path + ".part";
+        FILE *fp = nullptr;
+        if (fopen_s(&fp, tmp.c_str(), "wb") != 0 || !fp) return;
+        const bool ok = fwrite(buf_.data(), 1, buf_.size(), fp) == buf_.size();
+        fclose(fp);
+        if (!ok || !MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) DeleteFileA(tmp.c_str());
+    }
+
+private:
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> stage_;
+    ID3D11Device *stageDev_ = nullptr;
+    std::vector<uint8_t> buf_;
+};
+
 double pct(std::vector<double> v, double p) {
     if (v.empty()) return 0;
     std::sort(v.begin(), v.end());
@@ -374,6 +431,8 @@ void VideoSender::run() {
     int settle = 0, refine = 0, errors = 0;
     bool valid = false, dirty = false;
     SourceFrame frame;
+    YDump ydump;
+    uint64_t dumpCount = 0; // new pictures seen by --dump-y
     std::string cursorShape; // as last sent to the viewer
     int cursorVisible = -1;
     auto setError = [&](const std::string &e) {
@@ -566,6 +625,8 @@ void VideoSender::run() {
             stats_.error.clear();
         }
         keyPending_ = false;
+        if (dirty && cfg_.dumpYEvery > 0 && dumpCount++ % (uint64_t)cfg_.dumpYEvery == 0)
+            ydump.Write(src->Device(), frame, src->Width(), src->Height(), contentUs, cfg_.dumpYDir);
 
         // pts: 90 kHz, strictly increasing (the encoder maps it through); the ring maps it back
         // to the picture's capture time.

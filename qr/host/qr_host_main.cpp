@@ -11,6 +11,7 @@
 //           [--files-to DIR] [--no-bulk-pacing] [--displays-change S:N] [--audio-tone] [--no-encoder-warmup]
 //           [--no-notice] [--no-direct] [--no-scenario] [--quality-vs-speed N] [--no-direct-input]
 //           [--encoder-wait-ms N] [--hw-boost] [--still-refines N] [--no-encoder-probe]
+//           [--dump-y N DIR]
 //   qr_host --install-service ARGS | --uninstall-service      (see qr_service.h)
 //
 // --control: let a viewer drive the mouse and keyboard, paste keystrokes, share the clipboard
@@ -52,6 +53,8 @@
 // encoders.txt beside the log. --no-encoder-probe picks in this process, as upstream.
 // After a change, a still picture is resent 6 times quickly, then --still-refines times every
 // 250 ms (default 8; -1 = for as long as nothing changes, as upstream), then every 2 s.
+// --dump-y N DIR (tests): the luma of every Nth new picture, as the encoder gets it, to
+// DIR\<capture_us>.y, for the viewer's --psnr DIR on the same PC (qr_ycmp.h).
 //
 // Sound: a viewer with the secret may turn on the PC's sound (AUDIO); it is off at the start of
 // every session and nothing is captured until then (qr_audio_sender.h). --audio-tone sends a
@@ -190,6 +193,8 @@ struct Args {
     bool scenario = true, directInput = true, hwBoost = false; // encoder tuning (see the header)
     bool encoderProbe = true;  // --no-encoder-probe: pick encoders in this process (qr_encoder_probe.h)
     int qualityVsSpeed = 0, encoderWaitMs = 1000, stillRefines = 8;
+    int dumpYEvery = 0;        // --dump-y N DIR (tests)
+    std::string dumpYDir;
     uintptr_t controlHandle = 0; // from the service: its end of the control pipe (qr_ctl.h)
     std::string controlPipe;   // tests: serve the control protocol on this pipe name
     std::string platformFile;  // from the service: the platform's keys, device id and brand (qr_ctl.h)
@@ -257,6 +262,10 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--quality-vs-speed") a.qualityVsSpeed = atoi(v.c_str());
         else if (k == "--encoder-wait-ms") a.encoderWaitMs = atoi(v.c_str());
         else if (k == "--still-refines") a.stillRefines = atoi(v.c_str());
+        else if (k == "--dump-y") {
+            a.dumpYEvery = atoi(v.c_str());
+            if (a.dumpYEvery < 1 || !val(a.dumpYDir)) return false;
+        }
         else if (k == "--size") {
             if (sscanf_s(v.c_str(), "%dx%d", &a.width, &a.height) != 2) return false;
         } else return false;
@@ -1398,6 +1407,8 @@ struct Host : SessionHandler {
             cfg.gpuThreadPriority = a.gpuPriority == "normal" ? 0 : 7;
             cfg.stillRefines = a.stillRefines;
             cfg.boostLowRates = a.hwBoost;
+            cfg.dumpYEvery = a.dumpYEvery;
+            cfg.dumpYDir = a.dumpYDir;
             {
                 std::lock_guard lock(mu);
                 for (auto &e : sessions)

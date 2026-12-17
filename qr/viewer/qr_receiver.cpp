@@ -1,6 +1,8 @@
 // The QuicRemote viewer's session. SPDX-License-Identifier: AGPL-3.0-or-later
 #include "qr_receiver.h"
 
+#include "qr_ycmp.h"
+
 #include <objbase.h>
 
 #include <algorithm>
@@ -44,8 +46,12 @@ struct Receiver::Stream {
     };
     Meta meta[64]; // recent frames' headers by seq
     Renderer offscreen;
-    ComPtr<ID3D11Texture2D> offTarget, stampStage, lumaStage;
+    ComPtr<ID3D11Texture2D> offTarget, stampStage, lumaStage, psnrStage;
     uint64_t lastLumaUs = 0;
+    // --psnr: the host's copy of the picture compared last (its capture time, luma, size).
+    uint64_t refCaptureUs = 0;
+    std::vector<uint8_t> ref;
+    int refW = 0, refH = 0;
     qr_stamp_loc stampLoc{0, 0, 0, 0};
 };
 
@@ -750,6 +756,10 @@ void Receiver::requestKeyframe(Stream &st) {
     uint64_t now = NowUs();
     if (!session_ || now - st.lastKeyReqUs < 300000) return;
     st.lastKeyReqUs = now;
+    {
+        std::lock_guard lock(smu_);
+        keyRequests_++;
+    }
     qr_msg m;
     memset(&m, 0, sizeof m);
     m.type = QR_MSG_KEYFRAME_REQUEST;
@@ -779,6 +789,8 @@ void Receiver::streamThread(std::shared_ptr<Stream> st) {
         }
         st->offTarget.Reset();
         st->stampStage.Reset();
+        st->lumaStage.Reset();
+        st->psnrStage.Reset();
     }
     if (SUCCEEDED(co)) CoUninitialize();
 }
@@ -899,6 +911,7 @@ void Receiver::handle(Stream &st, H264Decoder &decoder, Pending &f) {
         }
         const bool fresh = p.known && !(p.flags & QR_FRAME_REPEAT);
         if (o_.readStamp && fresh) readStamp(st, d.tex.Get(), d.slice, w, h, (uint64_t)off, m.arrivalUs >= firstUs_ + 1000000);
+        if (!o_.psnrDir.empty() && p.known) checkPsnr(st, d.tex.Get(), d.slice, w, h, p);
         if (sink_) {
             sink_->OnPicture(p);
         } else {
@@ -1015,6 +1028,87 @@ void Receiver::readLuma(Stream &st, ID3D11Texture2D *tex, UINT slice, int w, int
     std::printf("luma: display %llu at %.1f s: mean %.0f, %.0f%% near black\n", (unsigned long long)st.id,
                 firstUs_ ? (double)(NowUs() - firstUs_) / 1e6 : 0.0, (double)sum / (double)n, 100.0 * (double)dark / (double)n);
     std::fflush(stdout);
+}
+
+// --psnr: compares the decoded picture with the host's copy of it (DIR\<capture_us>.y, written by
+// its --dump-y on this PC). A copy is read once and deleted; still resends of that picture are
+// compared with it from memory. The first 10 pictures under 30 dB keep both planes in DIR
+// (bad-<capture_us>-<seq>.ref.y and .dec.y, same format) for a look.
+void Receiver::checkPsnr(Stream &st, ID3D11Texture2D *tex, UINT slice, int w, int h, const Picture &p) {
+    if (p.captureUs != st.refCaptureUs) {
+        char name[64];
+        snprintf(name, sizeof name, "\\%llu.y", (unsigned long long)p.captureUs);
+        const std::string path = o_.psnrDir + name;
+        FILE *fp = nullptr;
+        if (fopen_s(&fp, path.c_str(), "rb") != 0 || !fp) return; // not a picture the host kept
+        uint8_t hdr[QR_YDUMP_HEADER];
+        int rw = 0, rh = 0;
+        bool ok = fread(hdr, 1, sizeof hdr, fp) == sizeof hdr && qr_ydump_parse(hdr, &rw, &rh);
+        if (ok) {
+            st.ref.resize((size_t)rw * (size_t)rh);
+            ok = fread(st.ref.data(), 1, st.ref.size(), fp) == st.ref.size();
+        }
+        fclose(fp);
+        DeleteFileA(path.c_str());
+        if (!ok) return;
+        st.refCaptureUs = p.captureUs;
+        st.refW = rw;
+        st.refH = rh;
+    }
+    D3D11_TEXTURE2D_DESC sd{};
+    tex->GetDesc(&sd);
+    if (st.refW != w || st.refH != h || sd.Format != DXGI_FORMAT_NV12 || (int)sd.Width < w || (int)sd.Height < h) {
+        std::lock_guard lock(smu_);
+        psnrSizeMismatch_++;
+        return;
+    }
+    D3D11_TEXTURE2D_DESC have{};
+    if (st.psnrStage) st.psnrStage->GetDesc(&have);
+    if (!st.psnrStage || have.Width != sd.Width || have.Height != sd.Height) {
+        st.psnrStage.Reset();
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = sd.Width;
+        td.Height = sd.Height;
+        td.MipLevels = td.ArraySize = td.SampleDesc.Count = 1;
+        td.Format = DXGI_FORMAT_NV12;
+        td.Usage = D3D11_USAGE_STAGING;
+        td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (FAILED(dev_->CreateTexture2D(&td, nullptr, &st.psnrStage))) return;
+    }
+    ctx_->CopySubresourceRegion(st.psnrStage.Get(), 0, 0, 0, 0, tex, D3D11CalcSubresource(0, slice, sd.MipLevels), nullptr);
+    D3D11_MAPPED_SUBRESOURCE m{};
+    if (FAILED(ctx_->Map(st.psnrStage.Get(), 0, D3D11_MAP_READ, 0, &m))) return;
+    const uint8_t *dec = (const uint8_t *)m.pData;
+    const double db = qr_psnr_y(st.ref.data(), (size_t)w, dec, m.RowPitch, w, h);
+    const bool repeat = (p.flags & QR_FRAME_REPEAT) != 0;
+    bool keep = false;
+    {
+        std::lock_guard lock(smu_);
+        (repeat ? psnrRepeat_ : psnrNew_).push_back(db);
+        if (db < 30.0 && psnrKept_ < 10) {
+            psnrKept_++;
+            keep = true;
+        }
+    }
+    if (keep) {
+        auto save = [&](const char *kind, const uint8_t *plane, size_t pitch) {
+            char name[96];
+            snprintf(name, sizeof name, "\\bad-%llu-%llu.%s.y", (unsigned long long)p.captureUs, (unsigned long long)p.seq, kind);
+            FILE *fp = nullptr;
+            if (fopen_s(&fp, (o_.psnrDir + name).c_str(), "wb") != 0 || !fp) return;
+            uint8_t hdr[QR_YDUMP_HEADER];
+            qr_ydump_header(hdr, w, h);
+            fwrite(hdr, 1, sizeof hdr, fp);
+            for (int y = 0; y < h; y++) fwrite(plane + (size_t)y * pitch, 1, (size_t)w, fp);
+            fclose(fp);
+        };
+        save("ref", st.ref.data(), (size_t)w);
+        save("dec", dec, m.RowPitch);
+        std::printf("psnr: display %llu seq %llu%s%s: %.1f dB (kept for a look)\n", (unsigned long long)st.id, (unsigned long long)p.seq,
+                    (p.flags & QR_FRAME_KEY) ? " keyframe" : "", repeat ? " still resend" : "", db);
+        std::fflush(stdout);
+    }
+    ctx_->Unmap(st.psnrStage.Get(), 0);
 }
 
 // Reads the timestamp barcode from the bottom-left of the decoded picture (where the synthetic
@@ -1149,9 +1243,26 @@ std::string Receiver::Report() {
     snprintf(buf, sizeof buf, "decoder lag %llu frames gave no picture at once, %llu pictures came out after a later frame\n",
              (unsigned long long)held_, (unsigned long long)lagged_);
     r += buf;
-    snprintf(buf, sizeof buf, "problems    %llu decode errors, %llu draw errors, %llu gaps skipped%s%s\n", (unsigned long long)decodeErrors_,
-             (unsigned long long)drawErrors_, (unsigned long long)gaps_, lastError_.empty() ? "" : ", last: ", lastError_.c_str());
+    snprintf(buf, sizeof buf, "problems    %llu decode errors, %llu draw errors, %llu gaps skipped, %llu keyframes asked for%s%s\n",
+             (unsigned long long)decodeErrors_, (unsigned long long)drawErrors_, (unsigned long long)gaps_, (unsigned long long)keyRequests_,
+             lastError_.empty() ? "" : ", last: ", lastError_.c_str());
     r += buf;
+    if (!o_.psnrDir.empty()) {
+        auto fidelity = [&](const char *name, std::vector<double> v) {
+            std::sort(v.begin(), v.end());
+            auto at = [&](double q) { return v.empty() ? 0.0 : v[std::min(v.size() - 1, (size_t)(q * (double)(v.size() - 1) + 0.5))]; };
+            const size_t low = (size_t)(std::lower_bound(v.begin(), v.end(), 30.0) - v.begin());
+            snprintf(buf, sizeof buf, "%-11s p5 %5.1f dB  p50 %5.1f dB  min %5.1f dB  %zu under 30 dB  (%zu)\n", name, at(0.05), at(0.5),
+                     at(0.0), low, v.size());
+            r += buf;
+        };
+        fidelity("psnr new", psnrNew_);
+        fidelity("psnr still", psnrRepeat_);
+        if (psnrSizeMismatch_) {
+            snprintf(buf, sizeof buf, "psnr skip   %llu pictures were another size than the host's copy\n", (unsigned long long)psnrSizeMismatch_);
+            r += buf;
+        }
+    }
     r += sound;
     return r;
 }

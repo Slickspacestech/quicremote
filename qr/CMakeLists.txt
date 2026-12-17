@@ -57,7 +57,7 @@ target_include_directories(qr_protocol PUBLIC protocol)
 qr_strict(qr_protocol)
 
 # ---- timestamp barcode for latency measurement (portable C) ----
-add_library(qr_bench STATIC bench/qr_stamp.c)
+add_library(qr_bench STATIC bench/qr_stamp.c bench/qr_ycmp.c)
 target_include_directories(qr_bench PUBLIC bench)
 qr_strict(qr_bench)
 
@@ -283,6 +283,11 @@ if(QR_BUILD_TESTS)
   target_link_libraries(test_stamp PRIVATE qr_bench)
   qr_strict(test_stamp)
   add_test(NAME test_stamp COMMAND test_stamp)
+
+  add_executable(test_ycmp tests/test_ycmp.c)
+  target_link_libraries(test_ycmp PRIVATE qr_bench)
+  qr_strict(test_ycmp)
+  add_test(NAME test_ycmp COMMAND test_ycmp)
 
   add_executable(fuzz_protocol_smoke tests/fuzz_protocol.c)
   target_compile_definitions(fuzz_protocol_smoke PRIVATE QR_FUZZ_STANDALONE)

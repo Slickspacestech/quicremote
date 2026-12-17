@@ -40,6 +40,10 @@ struct SenderConfig {
     // to RustDesk's hwcodec curve (2x below 2 Mbit/s). Closed loop: see VideoSender::boost_. Off:
     // on AMD's encoder busy pictures already fill their budget, and the loop chased easy ones.
     bool boostLowRates = false;
+    // Tests (--dump-y N DIR): the luma of every Nth new picture, as the encoder gets it, written
+    // to DIR\<capture_us>.y for the viewer's --psnr on the same PC (qr_ycmp.h). 0 = off.
+    int dumpYEvery = 0;
+    std::string dumpYDir;
 };
 
 struct SenderStats {

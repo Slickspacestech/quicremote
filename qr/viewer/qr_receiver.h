@@ -44,6 +44,7 @@ struct ViewerOptions {
     bool sameClock = false;
     bool readStamp = false;
     std::string csvPath;   // one line per picture: when it arrived, decoded and was drawn
+    std::string psnrDir;   // tests: compare pictures with the host's --dump-y copies here (qr_ycmp.h)
     std::vector<uint8_t> grant;    // sent in HELLO; for now the host's control secret
     bool showRemoteCursor = false; // ask the host to draw its pointer into the picture
     HWND notify = nullptr;         // gets kMsgCursor / kMsgPermissions when those change
@@ -196,6 +197,7 @@ private:
     void handle(Stream &st, H264Decoder &decoder, Pending &f);
     void readStamp(Stream &st, ID3D11Texture2D *tex, UINT slice, int w, int h, uint64_t offsetHostUs, bool count);
     void readLuma(Stream &st, ID3D11Texture2D *tex, UINT slice, int w, int h);
+    void checkPsnr(Stream &st, ID3D11Texture2D *tex, UINT slice, int w, int h, const Picture &p);
     void csvLine(const Picture &p, int64_t captureOurClockUs, uint64_t shownUs);
     void requestKeyframe(Stream &st);
     void note(const std::string &s, uint64_t forUs); // a status line for the title
@@ -228,7 +230,10 @@ private:
     std::vector<uint64_t> rtts_;
     std::vector<int64_t> arrive_, decoded_, shown_, stamp_; // microseconds
     uint64_t held_ = 0, lagged_ = 0, frames_ = 0, repeats_ = 0, keys_ = 0, bytes_ = 0, decodeErrors_ = 0, gaps_ = 0, stampMisses_ = 0;
-    uint64_t replaced_ = 0;
+    uint64_t replaced_ = 0, keyRequests_ = 0;
+    // --psnr: each compared picture's PSNR (dB), new pictures and still resends apart.
+    std::vector<double> psnrNew_, psnrRepeat_;
+    uint64_t psnrSizeMismatch_ = 0, psnrKept_ = 0;
     std::map<uint64_t, uint64_t> framesBy_; // per display
     uint64_t firstUs_ = 0, lastUs_ = 0;
     int64_t firstPictureUs_ = 0;
