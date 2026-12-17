@@ -372,11 +372,110 @@ the warm-up thread was the process's only MTA thread: leaving it tore the MTA do
 unloads every DLL COM loaded, so the next open loaded Intel's encoder DLLs again (~0.7 s). The
 host now holds the MTA (`CoIncrementMTAUsage`) and Media Foundation for its lifetime.
 
+## Picture fidelity (build 30)
+
+Builds 28 and 29 showed more blocks, smears and soft text than RustDesk on Wi-Fi and thin
+links. [references.md](references.md) has the comparison and the changes. Delay alone can't
+show a garbled picture, so build 30 first added a fidelity measurement:
+
+- The host's `--dump-y N DIR` writes the luma of every Nth picture as the encoder gets it.
+- The viewer's `--psnr DIR` (same PC) compares what it decoded with it.
+- **p5 PSNR** is the 5% worst pictures; **min** is the single worst.
+- Under ~30 dB a picture looks visibly blocky or smeared.
+
+`qr/tools/bench_loopback.py` ran both builds, interleaved, 5 runs per row, 20 s each.
+
+**Setup.**
+
+- Laptop with a Ryzen 5 5600H (AMD's H.264 Media Foundation encoder), 2026-12-17.
+- Synthetic 1080p60 office scene, with the barcode.
+- Every 10th picture compared.
+
+**Links** (`qr_impair`):
+
+| Link | Shape |
+|---|---|
+| direct | plain loopback |
+| loss1 | 40 ms RTT, 1% loss |
+| cap5 | 5 Mbit/s, 40 ms RTT |
+| cap2 | 2 Mbit/s, 60 ms RTT |
+| steps | 20 ↔ 2 Mbit/s every 5 s |
+| spike | 250 ms stalls every 3 s |
+| wifi | 60 ± 10 ms, 1% loss, 8 Mbit/s |
+
+Medians:
+
+| Link | Build | Mbit/s | drawn p50 / p95 (ms) | keyframes asked | PSNR p5 / min (dB) | pictures < 30 dB |
+|---|---|---|---|---|---|---|
+| direct | 29 | 12.6 | 18.0 / 22.4 | 1 | 57.6 / 27.3 | 1 |
+| | 30 | 8.2 | 17.8 / 22.8 | 0 | 61.3 / 55.4 | 0 |
+| loss1 | 29 | 2.0 | 37.0 / 123.2 | 2 | 34.9 / 25.7 | 2 |
+| | 30 | 7.0 | 37.7 / 96.6 | 0 | 55.6 / 51.2 | 0 |
+| cap5 | 29 | 3.2 | 80.0 / 213.8 | 2 | 32.9 / 24.8 | 3 |
+| | 30 | 2.5 | 65.1 / 97.3 | 0 | 48.3 / 25.9 | 1 |
+| cap2 | 29 | 1.1 | 107.4 / 386.3 | 3 | 32.3 / 27.3 | 2 |
+| | 30 | 1.5 | 95.2 / 282.7 | 0 | 42.3 / 32.8 | 0 |
+| steps | 29 | 2.5 | 45.3 / 484.8 | 4.5 | 29.2 / 25.6 | 3 |
+| | 30 | 3.0 | 40.9 / 623.1 | 0 | 40.8 / 31.3 | 0 |
+| spike | 29 | 9.0 | 39.8 / 288.7 | 2 | 44.5 / 24.8 | 2 |
+| | 30 | 7.2 | 40.2 / 288.0 | 0 | 56.5 / 48.8 | 0 |
+| wifi | 29 | 2.4 | 64.3 / 217.5 | 2 | 35.8 / 25.5 | 2 |
+| | 30 | 4.3 | 74.1 / 167.6 | 0 | 50.6 / 44.5 | 0 |
+
+(One build 29 `steps` run never connected, because the bench reused a port that was still
+taken. It is left out of that row, and the bench now retries such a run.)
+
+What the table says:
+
+- **Build 29's worst pictures were 24–27 dB on every link, even direct.**
+  - Those were the starved keyframes it asked for after giving up on a frame, plus the
+    pictures built on them.
+  - Build 30 asks for none. Every link's worst 5% is 12–21 dB better, except where the cap
+    leaves no room (2 Mbit/s: +10 dB).
+- **Under loss and on Wi-Fi, build 30 also uses the link.**
+  - Build 29's keyframe requests kept knocking the rate controller down: 2.0 and 2.4 Mbit/s.
+  - Build 30 settles at 7.0 and 4.3.
+- **Direct uses fewer bits** for a better picture: 8.2 vs 12.6 Mbit/s. That is High profile
+  and `QualityVsSpeed` 50.
+- **The cost is the tail after a sudden drop.**
+  - On `steps`, drawn p95 is 623 ms against 485 ms.
+  - Build 29 skipped a frame that was late by 500 ms. Build 30 waits for it, as RustDesk
+    does, and catches up with a keyframe only when it is more than a second behind.
+  - Under random loss and on Wi-Fi, the tail is shorter than before.
+- **The first keyframe** gets 4 frames' worth of bits (`--key-budget`). In 2 runs before the
+  rest of build 30, it went from 29.8 to 54 dB on a direct link, and from 29.9 to 46.5 dB at
+  5 Mbit/s.
+  - AMD's encoder sizes a keyframe by the bitrate, not by the buffer size: raising
+    `CODECAPI_AVEncCommonBufferSize` alone changed nothing.
+
+### Flags measured along the way (fewer runs)
+
+- **`--max-qp 38`**: no measurable effect on these links.
+- **`--ladder full`** (75% / 50% picture size):
+  - On `cap2` in one run, drawn p50 went from 106 to 66 ms.
+  - It also stepped down on `cap5`, where the picture didn't need it. The rate controller
+    climbs only while the encoder fills its budget, and it sat near 2 Mbit/s on the 5 Mbit/s
+    link even while busy.
+  - It stays off by default (`--ladder fps`) until real links show which is better.
+- **Still refinement.**
+  - Setup: build 30 only, 5 runs per row, 30 s, `--no-stamp --steady-caret`, so the scene's
+    idle 4.8 s are truly still. Every picture compared.
+  - Fixed 8 resends (build 29), adaptive (up to 30, stop under ~2 KB) and endless (`-1`)
+    differed by under 1 dB: still pictures p50 44.0 / 44.5 / 44.5 dB on `direct`, 43.0 /
+    42.5 / 43.6 on `cap2`.
+  - AMD's resends never came out under 2 KB, so the adaptive stop never fired, and adaptive
+    behaved like "30 resends". The encoder's still picture is about as good as it gets after
+    the first few.
+  - Check the stop on Intel before relying on it.
+
 ## Open items
 
-- **Thin links.** The frame rate now steps down (item 11). Dropping to 720p is still open, and
-  so is recovering from a lost frame more gently than with a full keyframe (intra refresh, or a
-  longer wait while the frame is still in flight rather than a reset).
+- **Thin links.** The frame rate now steps down (item 11), and build 30 waits for a frame in
+  flight instead of resetting. A smaller picture is built but off (`--ladder full`). Recovering
+  with intra refresh instead of a full keyframe needs the FFmpeg encoders.
+- **Rate control on capped links.** It climbs only while the encoder fills its budget, so on a
+  5 Mbit/s link it sits near 2–3 Mbit/s even while busy. That under-use also stops the
+  picture-size ladder from being trusted.
 - **Hybrid laptops.** Capture and encoding run on the integrated GPU. Encoding on the discrete
   GPU would need a cross-adapter copy each frame. On Intel UHD it might save ~10 ms of encode
   time while a browser scrolls. Try it only if such laptops turn out to matter as hosts.

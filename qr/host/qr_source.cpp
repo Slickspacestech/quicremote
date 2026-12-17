@@ -556,7 +556,7 @@ public:
         }
         s.scroll = (int)((k + sc) * 360.0 * scale());
         s.typed = std::min((int)(sizeof kTyped / sizeof *kTyped) - 1, (int)(std::min(ph, 6.0) * 14.0));
-        s.caret = ph < 6.0 || std::fmod(ph, 1.06) < 0.53;
+        s.caret = ph < 6.0 || !o.blink || std::fmod(ph, 1.06) < 0.53;
         s.toast = std::fmod(t, 20.0) >= 14.0 && std::fmod(t, 20.0) < 18.0;
         return s;
     }

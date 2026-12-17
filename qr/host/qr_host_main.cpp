@@ -99,6 +99,8 @@
 // --source-fps: how often the synthetic scene is redrawn (default --fps), to stand in for a
 // screen that refreshes faster than the host sends. --displays N: the synthetic source offers N
 // displays side by side (default 1), for testing a viewer that shows several at once.
+// --steady-caret: the synthetic scene's caret doesn't blink, so its idle seconds (with
+// --no-stamp) are a still screen, for testing still refinement.
 //
 // A viewer may stream several displays at once (WELCOME's QR_FEATURE_DISPLAYS, SUBSCRIBE ADD):
 // each gets its own capture, encoder and rate control.
@@ -205,6 +207,7 @@ struct Args {
     std::string log;                  // append stdout and stderr here
     std::string stopEvent, sasEvent;  // from the service: when to exit; how to ask for Ctrl+Alt+Del
     uintptr_t certHandle = 0;         // from the service: the pipe with the certificate
+    bool steadyCaret = false;
     bool fixed = false, stamp = true, once = false, bbr = false, logAdapt = false, control = false, logInput = false;
     bool audioTone = false;
     bool encoderWarmup = true; // pick each display's encoder at start, not when the first viewer comes
@@ -237,6 +240,7 @@ bool parse(int argc, char **argv, Args &a) {
         std::string v;
         if (k == "--fixed-bitrate") a.fixed = true;
         else if (k == "--no-stamp") a.stamp = false;
+        else if (k == "--steady-caret") a.steadyCaret = true;
         else if (k == "--once") a.once = true;
         else if (k == "--bbr") a.bbr = true;
         else if (k == "--log-adapt") a.logAdapt = true;
@@ -1420,6 +1424,7 @@ struct Host : SessionHandler {
                 so.height = a.height;
                 so.fps = a.sourceFps ? a.sourceFps : a.fps;
                 so.stamp = a.stamp;
+                so.blink = !a.steadyCaret;
                 open = [so](std::string &err, int scalePct) {
                     SyntheticOptions o = so;
                     o.scalePct = scalePct;
@@ -1953,7 +1958,7 @@ int main(int argc, char **argv) {
     Args a;
     if (!parse(argc, argv, a)) {
         std::fprintf(stderr, "usage: qr_host [--source desktop|synthetic] [--port N | --relay H:P --token HEX] [--fps 60]\n"
-                             "               [--bitrate 6000000] [--fixed-bitrate] [--size 1920x1080] [--no-stamp] [--once]\n"
+                             "               [--bitrate 6000000] [--fixed-bitrate] [--size 1920x1080] [--no-stamp] [--steady-caret] [--once]\n"
                              "               [--seconds N] [--bbr] [--log-adapt] [--max-bitrate 20000000]\n"
                              "               [--vbv-frames 1] [--capture-min-ms MS] [--source-fps N]\n"
                              "               [--gpu-priority normal|high|realtime] [--control | --secret HEX] [--log-input]\n"

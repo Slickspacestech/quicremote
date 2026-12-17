@@ -75,6 +75,7 @@ struct SyntheticOptions {
     int scalePct = 100;              // pictures at this percent of it, scaled as the desktop's are
     int fps = 60;          // how often the scene is redrawn
     bool stamp = true;     // timestamp barcode bottom-left (it changes every frame)
+    bool blink = true;     // the caret blinks while idle (false: the idle seconds are still)
     int stampCell = 12;
 };
 std::unique_ptr<FrameSource> OpenSyntheticSource(const SyntheticOptions &o, std::string &err);

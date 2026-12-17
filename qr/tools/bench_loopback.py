@@ -36,7 +36,7 @@ LINKS = {
 
 FIELDS = ["link", "side", "run", "mbps", "pics_per_s", "drawn_p50", "drawn_p95", "stamp_p50", "stamp_p95",
           "frames", "keyframes", "keys_asked", "gaps", "jumps", "sheds", "concealed", "reduced", "reduced_min", "decode_errors", "psnr_p5", "psnr_p50", "psnr_min",
-          "psnr_under30", "psnr_n", "still_p5", "still_min", "still_under30"]
+          "psnr_under30", "psnr_n", "stills", "still_p5", "still_p50", "still_min", "still_under30"]
 
 
 def parse_report(text):
@@ -51,7 +51,7 @@ def parse_report(text):
     grab(r"^rate\s+([\d.]+) new pictures/s, ([\d.]+) Mbit/s", ["pics_per_s", "mbps"])
     grab(r"^(?:drawn|on screen)\s+p50\s+([\d.]+) ms\s+p95\s+([\d.]+) ms", ["drawn_p50", "drawn_p95"])
     grab(r"^stamp\s+p50\s+([\d.]+) ms\s+p95\s+([\d.]+) ms", ["stamp_p50", "stamp_p95"])
-    grab(r"^frames\s+(\d+) \(\d+ new pictures, \d+ still resends, (\d+) keyframes\)", ["frames", "keyframes"], int)
+    grab(r"^frames\s+(\d+) \(\d+ new pictures, (\d+) still resends, (\d+) keyframes\)", ["frames", "stills", "keyframes"], int)
     # Build 29 and older: "N gaps skipped" (a frame missing 500 ms was given up on).
     grab(r"^problems\s+(\d+) decode errors, \d+ draw errors, (\d+) gaps skipped(?:, (\d+) keyframes asked for)?",
          ["decode_errors", "gaps", "keys_asked"], lambda v: int(v) if v else 0)
@@ -63,8 +63,8 @@ def parse_report(text):
     grab(r"^psnr new\s+p5\s+([\d.]+) dB\s+p50\s+([\d.]+) dB\s+min\s+([\d.]+) dB\s+(\d+) under 30 dB\s+\((\d+)\)",
          ["psnr_p5", "psnr_p50", "psnr_min", "psnr_under30", "psnr_n"])
     if not re.search(r"^psnr still.*\(0\)\s*$", text, re.M):  # no still pictures: leave the columns empty
-        grab(r"^psnr still\s+p5\s+([\d.]+) dB\s+p50\s+[\d.]+ dB\s+min\s+([\d.]+) dB\s+(\d+) under 30 dB",
-             ["still_p5", "still_min", "still_under30"])
+        grab(r"^psnr still\s+p5\s+([\d.]+) dB\s+p50\s+([\d.]+) dB\s+min\s+([\d.]+) dB\s+(\d+) under 30 dB",
+             ["still_p5", "still_p50", "still_min", "still_under30"])
     return r
 
 
@@ -130,7 +130,7 @@ def one_run(side, link, run, args, port):
         text = out.stdout + out.stderr
         open(os.path.join(args.work, f"{tag}.viewer.txt"), "w", encoding="utf-8").write(text)
         r = parse_report(text)
-        if "mbps" not in r:
+        if "mbps" not in r or not r.get("frames"):
             print(f"  {tag}: no report (exit {out.returncode})")
             return None
         r.update(link=link, side=side["name"], run=run)
@@ -181,6 +181,9 @@ def main():
                 for side in sides:
                     port += 4
                     r = one_run(side, link, run, args, port)
+                    if not r:  # e.g. the port was still taken: once more on another
+                        port += 4
+                        r = one_run(side, link, run, args, port)
                     if r:
                         rows.append(r)
                         w.writerow(r)
@@ -193,7 +196,7 @@ def main():
 
     print("\nmedians")
     keys = ["mbps", "drawn_p50", "drawn_p95", "keyframes", "keys_asked", "gaps", "jumps", "reduced", "psnr_p5", "psnr_min", "psnr_under30",
-            "still_p5"]
+            "stills", "still_p5", "still_p50"]
     print(f"{'link':8} {'side':5} " + " ".join(f"{k:>12}" for k in keys))
     for link in links:
         for side in sides:
