@@ -35,7 +35,7 @@ LINKS = {
 }
 
 FIELDS = ["link", "side", "run", "mbps", "pics_per_s", "drawn_p50", "drawn_p95", "stamp_p50", "stamp_p95",
-          "frames", "keyframes", "keys_asked", "gaps", "decode_errors", "psnr_p5", "psnr_p50", "psnr_min",
+          "frames", "keyframes", "keys_asked", "gaps", "jumps", "sheds", "concealed", "decode_errors", "psnr_p5", "psnr_p50", "psnr_min",
           "psnr_under30", "psnr_n", "still_p5", "still_min", "still_under30"]
 
 
@@ -52,12 +52,18 @@ def parse_report(text):
     grab(r"^(?:drawn|on screen)\s+p50\s+([\d.]+) ms\s+p95\s+([\d.]+) ms", ["drawn_p50", "drawn_p95"])
     grab(r"^stamp\s+p50\s+([\d.]+) ms\s+p95\s+([\d.]+) ms", ["stamp_p50", "stamp_p95"])
     grab(r"^frames\s+(\d+) \(\d+ new pictures, \d+ still resends, (\d+) keyframes\)", ["frames", "keyframes"], int)
+    # Build 29 and older: "N gaps skipped" (a frame missing 500 ms was given up on).
     grab(r"^problems\s+(\d+) decode errors, \d+ draw errors, (\d+) gaps skipped(?:, (\d+) keyframes asked for)?",
          ["decode_errors", "gaps", "keys_asked"], lambda v: int(v) if v else 0)
+    # Build 30: concealed pictures, and the frame queue's recovery line.
+    grab(r"^problems\s+(\d+) decode errors, \d+ draw errors, (\d+) concealed pictures, (\d+) keyframes asked for",
+         ["decode_errors", "concealed", "keys_asked"], int)
+    grab(r"^recovery\s+(\d+) jumps to a keyframe, (\d+) times a second behind", ["jumps", "sheds"], int)
     grab(r"^psnr new\s+p5\s+([\d.]+) dB\s+p50\s+([\d.]+) dB\s+min\s+([\d.]+) dB\s+(\d+) under 30 dB\s+\((\d+)\)",
          ["psnr_p5", "psnr_p50", "psnr_min", "psnr_under30", "psnr_n"])
-    grab(r"^psnr still\s+p5\s+([\d.]+) dB\s+p50\s+[\d.]+ dB\s+min\s+([\d.]+) dB\s+(\d+) under 30 dB",
-         ["still_p5", "still_min", "still_under30"])
+    if not re.search(r"^psnr still.*\(0\)\s*$", text, re.M):  # no still pictures: leave the columns empty
+        grab(r"^psnr still\s+p5\s+([\d.]+) dB\s+p50\s+[\d.]+ dB\s+min\s+([\d.]+) dB\s+(\d+) under 30 dB",
+             ["still_p5", "still_min", "still_under30"])
     return r
 
 
@@ -180,12 +186,12 @@ def main():
                         f.flush()
                         print(f"  {link} {side['name']} #{run}: {r.get('mbps', 0):.2f} Mbit/s, drawn p50/p95 "
                               f"{r.get('drawn_p50', 0):.1f}/{r.get('drawn_p95', 0):.1f} ms, keys {r.get('keyframes', 0)} "
-                              f"(asked {r.get('keys_asked', 0)}), gaps {r.get('gaps', 0)}, psnr p5/min "
+                              f"(asked {r.get('keys_asked', 0)}), gaps {r.get('gaps', 0)}, jumps {r.get('jumps', 0)}, psnr p5/min "
                               f"{r.get('psnr_p5', 0):.1f}/{r.get('psnr_min', 0):.1f} dB, <30 dB {r.get('psnr_under30', 0)}",
                               flush=True)
 
     print("\nmedians")
-    keys = ["mbps", "drawn_p50", "drawn_p95", "keyframes", "keys_asked", "gaps", "psnr_p5", "psnr_min", "psnr_under30",
+    keys = ["mbps", "drawn_p50", "drawn_p95", "keyframes", "keys_asked", "gaps", "jumps", "psnr_p5", "psnr_min", "psnr_under30",
             "still_p5"]
     print(f"{'link':8} {'side':5} " + " ".join(f"{k:>12}" for k in keys))
     for link in links:

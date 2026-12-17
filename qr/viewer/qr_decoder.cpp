@@ -160,6 +160,8 @@ bool H264Decoder::drain(std::vector<DecodedFrame> &out, std::string &err) {
         if (!s) continue;
         LONGLONG t = 0;
         s->GetSampleTime(&t);
+        UINT32 corrupt = 0;
+        if (FAILED(s->GetUINT32(MFSampleExtension_FrameCorruption, &corrupt))) corrupt = 0;
         if (hardware_) {
             ComPtr<IMFMediaBuffer> b;
             ComPtr<IMFDXGIBuffer> db;
@@ -169,10 +171,13 @@ bool H264Decoder::drain(std::vector<DecodedFrame> &out, std::string &err) {
                 return fail(err, "read a decoded surface", hr);
             f.sample = s;
             f.ts = t;
+            f.corrupt = corrupt != 0;
             if (copyOut_ && !copyOut(f, err)) return false;
             out.push_back(std::move(f));
         } else if (!upload(s.Get(), t, out, err)) {
             return false;
+        } else {
+            out.back().corrupt = corrupt != 0;
         }
     }
 }

@@ -1,6 +1,7 @@
 // The QuicRemote viewer's session. SPDX-License-Identifier: AGPL-3.0-or-later
 #include "qr_receiver.h"
 
+#include "qr_frame_queue.h"
 #include "qr_ycmp.h"
 
 #include <objbase.h>
@@ -35,11 +36,11 @@ struct Receiver::Stream {
 
     std::mutex qmu;
     std::condition_variable qcv;
-    std::map<uint64_t, Pending> queue; // by seq
-    int64_t expected = -1;              // next seq to decode; -1 = waiting for a keyframe
+    FrameQueue<Pending> queue; // put back in order; where decoding starts again (qr_frame_queue.h)
+    uint64_t arrivals = 0;     // frames queued so far: the decode thread waits for the next one
 
     // The decode thread's own.
-    uint64_t lastKeyReqUs = 0, gapSinceUs = 0;
+    FrameQueue<Pending>::Counters counted; // the queue's counters already in the receiver's totals
     struct Meta {
         uint64_t seq = 0, arrivalUs = 0, captureUs = 0, flags = 0, bytes = 0;
         bool valid = false;
@@ -303,7 +304,6 @@ bool Receiver::showLocked(std::vector<uint64_t> ids, std::vector<qr_msg> &msgs, 
                     st->displayW = d.width;
                     st->displayH = d.height;
                 }
-            st->lastKeyReqUs = NowUs(); // its stream starts with a keyframe anyway
             st->thread = std::thread(&Receiver::streamThread, this, st);
         }
         next.push_back(st);
@@ -659,13 +659,8 @@ void Receiver::OnFrame(Session &, const qr_frame_header &h, const uint8_t *paylo
     p.arrivalUs = NowUs();
     {
         std::lock_guard lock(st->qmu);
-        if (st->expected >= 0 && (int64_t)h.seq < st->expected) {
-            // Far behind with a keyframe: the host started this display over (a new sender).
-            if (!(h.flags & QR_FRAME_KEY) || (int64_t)h.seq + 64 >= st->expected) return; // already skipped past it
-            st->queue.clear();
-            st->expected = -1;
-        }
-        st->queue[h.seq] = std::move(p);
+        st->queue.Push(h.seq, (h.flags & QR_FRAME_KEY) != 0, p.arrivalUs, std::move(p));
+        st->arrivals++;
     }
     st->qcv.notify_one();
 }
@@ -752,10 +747,9 @@ void Receiver::SendPing() {
     session_->SendControl(m);
 }
 
+// When the queue says so (it spaces the requests: qr_frame_queue.h).
 void Receiver::requestKeyframe(Stream &st) {
-    uint64_t now = NowUs();
-    if (!session_ || now - st.lastKeyReqUs < 300000) return;
-    st.lastKeyReqUs = now;
+    if (!session_) return;
     {
         std::lock_guard lock(smu_);
         keyRequests_++;
@@ -795,8 +789,9 @@ void Receiver::streamThread(std::shared_ptr<Stream> st) {
     if (SUCCEEDED(co)) CoUninitialize();
 }
 
-// Decode in sequence order. A frame missing for 500 ms means its stream was lost for good
-// (the host reset it, or it never came): skip to the next keyframe, asking for one if needed.
+// Decode in sequence order; the queue says when to jump to a keyframe and when to ask for one.
+// Between frames the thread sleeps until one arrives or the queue's next deadline, never
+// spinning on a hole.
 void Receiver::decodeLoop(Stream &st, H264Decoder &decoder) {
     if (!sink_) {
         std::string err;
@@ -808,43 +803,33 @@ void Receiver::decodeLoop(Stream &st, H264Decoder &decoder) {
     }
     while (!st.stop) {
         Pending f;
-        bool have = false;
+        uint64_t seq = 0;
+        FrameQueue<Pending>::Result r;
+        FrameQueue<Pending>::Counters now;
         {
             std::unique_lock lock(st.qmu);
-            st.qcv.wait_for(lock, std::chrono::milliseconds(50), [&] { return st.stop || !st.queue.empty(); });
-            if (st.stop) break;
-            uint64_t now = NowUs();
-            if (st.expected < 0) {
-                // Start (or restart) at a keyframe; anything before one can't be decoded.
-                for (auto it = st.queue.begin(); it != st.queue.end();) {
-                    if (it->second.h.flags & QR_FRAME_KEY) {
-                        st.expected = (int64_t)it->first;
-                        break;
-                    }
-                    it = st.queue.erase(it);
-                }
-                if (st.expected < 0 && session_) requestKeyframe(st);
-            }
-            if (st.expected >= 0) {
-                auto it = st.queue.find((uint64_t)st.expected);
-                if (it != st.queue.end()) {
-                    f = std::move(it->second);
-                    st.queue.erase(it);
-                    st.expected++;
-                    st.gapSinceUs = 0;
-                    have = true;
-                } else if (!st.queue.empty()) {
-                    if (!st.gapSinceUs) st.gapSinceUs = now;
-                    if (now - st.gapSinceUs > 500000) {
-                        std::lock_guard s(smu_);
-                        gaps_++;
-                        st.expected = -1; // resync at the next keyframe
-                        st.gapSinceUs = 0;
-                    }
-                }
+            const uint64_t seen = st.arrivals;
+            r = st.queue.Next(NowUs(), seq, f);
+            now = st.queue.Count();
+            if (r.step != FrameQueue<Pending>::Step::Decode && !r.askKeyframe) {
+                const uint64_t t = NowUs();
+                uint64_t waitUs = 50000; // also how soon a stop is seen
+                if (r.wakeUs) waitUs = r.wakeUs > t ? std::min<uint64_t>(waitUs, r.wakeUs - t) : 0;
+                if (waitUs) st.qcv.wait_for(lock, std::chrono::microseconds(waitUs), [&] { return st.stop || st.arrivals != seen; });
             }
         }
-        if (have) handle(st, decoder, f);
+        auto &c = st.counted;
+        if (now.jumps != c.jumps || now.sheds != c.sheds || now.skipped != c.skipped || now.stale != c.stale || now.restarts != c.restarts) {
+            std::lock_guard lock(smu_);
+            jumps_ += now.jumps - c.jumps;
+            sheds_ += now.sheds - c.sheds;
+            skipped_ += now.skipped - c.skipped;
+            stale_ += now.stale - c.stale;
+            restarts_ += now.restarts - c.restarts;
+            c = now;
+        }
+        if (r.askKeyframe) requestKeyframe(st);
+        if (r.step == FrameQueue<Pending>::Step::Decode) handle(st, decoder, f);
     }
 }
 
@@ -887,13 +872,21 @@ void Receiver::handle(Stream &st, H264Decoder &decoder, Pending &f) {
             lastError_ = err;
         }
         std::lock_guard lock(st.qmu);
-        st.expected = -1;
+        st.queue.Resync();
         return;
     }
     const uint64_t decodedUs = NowUs();
     const int w = (int)f.h.width, h = (int)f.h.height;
     const int64_t off = offsetUs();
+    bool concealed = false;
     for (auto &d : out) {
+        // A picture the decoder patched over (a broken reference): never shown, and decoding
+        // starts again at a keyframe, as RustDesk does after a decode error. The window keeps the
+        // last good picture meanwhile.
+        if (d.corrupt && o_.corruptionCheck) {
+            concealed = true;
+            continue;
+        }
         const Stream::Meta &m = st.meta[(uint64_t)d.ts & 63u];
         Picture p;
         p.displayId = st.id;
@@ -938,6 +931,14 @@ void Receiver::handle(Stream &st, H264Decoder &decoder, Pending &f) {
             std::lock_guard lock(smu_);
             lagged_++;
         }
+    }
+    if (concealed) {
+        {
+            std::lock_guard lock(st.qmu);
+            st.queue.Resync();
+        }
+        std::lock_guard lock(smu_);
+        concealed_++;
     }
     if (!out.empty()) st.hasPicture = true;
     std::lock_guard lock(smu_);
@@ -1243,9 +1244,15 @@ std::string Receiver::Report() {
     snprintf(buf, sizeof buf, "decoder lag %llu frames gave no picture at once, %llu pictures came out after a later frame\n",
              (unsigned long long)held_, (unsigned long long)lagged_);
     r += buf;
-    snprintf(buf, sizeof buf, "problems    %llu decode errors, %llu draw errors, %llu gaps skipped, %llu keyframes asked for%s%s\n",
-             (unsigned long long)decodeErrors_, (unsigned long long)drawErrors_, (unsigned long long)gaps_, (unsigned long long)keyRequests_,
-             lastError_.empty() ? "" : ", last: ", lastError_.c_str());
+    snprintf(buf, sizeof buf, "problems    %llu decode errors, %llu draw errors, %llu concealed pictures, %llu keyframes asked for%s%s\n",
+             (unsigned long long)decodeErrors_, (unsigned long long)drawErrors_, (unsigned long long)concealed_,
+             (unsigned long long)keyRequests_, lastError_.empty() ? "" : ", last: ", lastError_.c_str());
+    r += buf;
+    snprintf(buf, sizeof buf,
+             "recovery    %llu jumps to a keyframe, %llu times a second behind, %llu frames skipped, %llu late frames dropped, "
+             "%llu restarts\n",
+             (unsigned long long)jumps_, (unsigned long long)sheds_, (unsigned long long)skipped_, (unsigned long long)stale_,
+             (unsigned long long)restarts_);
     r += buf;
     if (!o_.psnrDir.empty()) {
         auto fidelity = [&](const char *name, std::vector<double> v) {

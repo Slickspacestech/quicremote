@@ -19,6 +19,7 @@ struct DecodedFrame {
     ComPtr<ID3D11Texture2D> tex; // NV12, on the decoder's device
     UINT slice = 0;              // array slice of tex
     int64_t ts = 0;              // the ts given to Decode
+    bool corrupt = false;        // MFSampleExtension_FrameCorruption: the decoder concealed damage
 };
 
 class H264Decoder {

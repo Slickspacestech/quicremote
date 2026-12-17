@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
 // Frames arrive on their own QUIC streams, so a later one can finish first; each display's
-// decode thread puts them back in order. Several displays can stream at once (the host's
+// decode thread puts them back in order (qr_frame_queue.h, which also says where to restart). Several displays can stream at once (the host's
 // QR_FEATURE_DISPLAYS), each with its own decoder and thread. Delay is measured against the
 // frame's capture time on the host: directly when both run on one PC (sameClock), otherwise
 // through the clock offset estimated from PING/PONG (the least-delayed exchange wins, so the
@@ -53,6 +53,7 @@ struct ViewerOptions {
     bool soundToSpeaker = true;    // false: decode and count, play nothing (headless tests)
     bool privacy = false;          // ask for privacy mode at WELCOME (a reconnect keeps the choice)
     bool luma = false;             // headless: print each display's picture brightness about once a second (tests)
+    bool corruptionCheck = true;   // drop pictures the decoder concealed damage in, and resync at a keyframe
     uint64_t caps = 0;             // HELLO caps (QR_CAP_PATH: a direct path of a session this viewer is in)
     bool parked = false;           // start as the standby: WELCOME starts nothing until Resume
 };
@@ -229,7 +230,9 @@ private:
     uint64_t offsetRtt_ = ~0ull;
     std::vector<uint64_t> rtts_;
     std::vector<int64_t> arrive_, decoded_, shown_, stamp_; // microseconds
-    uint64_t held_ = 0, lagged_ = 0, frames_ = 0, repeats_ = 0, keys_ = 0, bytes_ = 0, decodeErrors_ = 0, gaps_ = 0, stampMisses_ = 0;
+    uint64_t held_ = 0, lagged_ = 0, frames_ = 0, repeats_ = 0, keys_ = 0, bytes_ = 0, decodeErrors_ = 0, stampMisses_ = 0;
+    uint64_t concealed_ = 0;                                                // pictures the decoder flagged
+    uint64_t jumps_ = 0, sheds_ = 0, skipped_ = 0, stale_ = 0, restarts_ = 0; // every display's FrameQueue
     uint64_t replaced_ = 0, keyRequests_ = 0;
     // --psnr: each compared picture's PSNR (dB), new pictures and still resends apart.
     std::vector<double> psnrNew_, psnrRepeat_;

@@ -289,6 +289,11 @@ if(QR_BUILD_TESTS)
   qr_strict(test_ycmp)
   add_test(NAME test_ycmp COMMAND test_ycmp)
 
+  add_executable(test_frame_queue tests/test_frame_queue.cpp)
+  target_include_directories(test_frame_queue PRIVATE viewer)
+  qr_strict(test_frame_queue)
+  add_test(NAME test_frame_queue COMMAND test_frame_queue)
+
   add_executable(fuzz_protocol_smoke tests/fuzz_protocol.c)
   target_compile_definitions(fuzz_protocol_smoke PRIVATE QR_FUZZ_STANDALONE)
   target_link_libraries(fuzz_protocol_smoke PRIVATE qr_protocol)
