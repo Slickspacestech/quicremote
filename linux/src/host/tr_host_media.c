@@ -100,12 +100,6 @@ static void on_capture_frame(const tr_frame_t *frame, void *userdata) {
     pthread_mutex_unlock(&s->media_mu);
 }
 
-static void on_capture_cursor(const tr_cursor_t *cursor, void *userdata) {
-    (void)cursor;
-    (void)userdata;
-    /* Wayland cursor shape updates can be mapped to CSS cursor-shape JSON messages as needed. */
-}
-
 static void on_audio_packet(const uint8_t *opus_data, size_t opus_len,
                             int64_t pts_us, void *userdata) {
     tr_session_t *s = (tr_session_t *)userdata;
@@ -323,7 +317,7 @@ tailrtc_t *tr_host_create_rtc(tr_session_t *s) {
 }
 
 tr_capture_t *tr_host_create_capture(tr_session_t *s) {
-    tr_capture_t *new_cap = tr_capture_create(s->display_id, s->fps, on_capture_frame, on_capture_cursor, s);
+    tr_capture_t *new_cap = tr_capture_create(s->display_id, s->fps, on_capture_frame, s);
     if (new_cap) tr_capture_set_show_cursor(new_cap, s->show_cursor);
     return new_cap;
 }

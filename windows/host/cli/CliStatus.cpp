@@ -1,6 +1,7 @@
 #include "CliInternal.h"
 #include "DirectNetwork.h"
 #include "Tailnet.h"
+#include "media/VirtualDisplayPolicy.h"
 #include <windows.h>
 #include <algorithm>
 #include <cmath>
@@ -132,7 +133,12 @@ int emitStatus(const JsonDoc& statusDoc, bool includePeers) {
         });
         if (codecs.empty()) codecs = "none";
         const char* service = status.boolean("remoteUnlock", false) ? "installed" : "none";
-        const char* vdd = status.boolean("virtualDisplayDriverInstalled", false) ? "installed" : "none";
+        const bool vddInstalled = status.boolean("virtualDisplayDriverInstalled", false);
+        const bool vddDisabled = status.boolean("virtualDisplayDriverDisabled", false);
+        const char* vdd = vdd::policy::cliVddStatusLabel(vddInstalled, vddDisabled);
+        if (vddDisabled) {
+            hints.push_back("Virtual Display Driver is disabled in Device Manager. Enable it under Display adapters to add a virtual display.");
+        }
 #if defined(_M_ARM64) || defined(__aarch64__)
         const char* arch = "arm64";
 #elif defined(_M_X64) || defined(__x86_64__)

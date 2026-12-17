@@ -154,7 +154,8 @@ export function inputSender(channel, mouseChannel) {
     const uy = toU16(event.y);
     const mods = (event.modifiers || 0) & 0xff;
     const isReliable = target === channel;
-    if (ux === lastSentX && uy === lastSentY && mods === lastSentMods && (!isReliable || lastSentOnReliable)) return;
+    const atEdge = ux === 0 || ux === 65535 || uy === 0 || uy === 65535;
+    if (!atEdge && ux === lastSentX && uy === lastSentY && mods === lastSentMods && (!isReliable || lastSentOnReliable)) return;
     const jumped = target === mouseChannel && isLargeJump(event);
     sendMoveRaw(target, event);
     const now = performance.now();

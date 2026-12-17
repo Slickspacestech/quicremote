@@ -117,7 +117,10 @@ void testScanCodeMapping() {
     assertScanKey(input, sink, "Period", 0x34, false);
     assertScanKey(input, sink, "Slash", 0x35, false);
     assertScanKey(input, sink, "IntlBackslash", 0x56, false);
+    assertScanKey(input, sink, "KanaMode", 0x70, false);
     assertScanKey(input, sink, "IntlRo", 0x73, false);
+    assertScanKey(input, sink, "Convert", 0x79, false);
+    assertScanKey(input, sink, "NonConvert", 0x7B, false);
     assertScanKey(input, sink, "IntlYen", 0x7D, false);
     assertScanKey(input, sink, "NumpadEqual", 0x59, false);
     assertScanKey(input, sink, "NumpadComma", 0x7E, false);
@@ -149,6 +152,13 @@ void testScanCodeMapping() {
     assertScanKey(input, sink, "MetaLeft", 0x5B, true);
     assertScanKey(input, sink, "MetaRight", 0x5C, true);
     assertScanKey(input, sink, "ContextMenu", 0x5D, true);
+    assertScanKey(input, sink, "AudioVolumeMute", 0x20, true);
+    assertScanKey(input, sink, "AudioVolumeDown", 0x2E, true);
+    assertScanKey(input, sink, "AudioVolumeUp", 0x30, true);
+    assertScanKey(input, sink, "MediaTrackPrevious", 0x10, true);
+    assertScanKey(input, sink, "MediaTrackNext", 0x19, true);
+    assertScanKey(input, sink, "MediaPlayPause", 0x22, true);
+    assertScanKey(input, sink, "MediaStop", 0x24, true);
 
     // Pause uses VK_PAUSE without KEYEVENTF_SCANCODE
     sink.clear();
@@ -157,6 +167,26 @@ void testScanCodeMapping() {
     CHECK(sink.events.size() == 2);
     CHECK(sink.events[0].ki.wVk == VK_PAUSE && sink.events[0].ki.wScan == 0 && sink.events[0].ki.dwFlags == 0);
     CHECK(sink.events[1].ki.wVk == VK_PAUSE && sink.events[1].ki.wScan == 0 && sink.events[1].ki.dwFlags == KEYEVENTF_KEYUP);
+
+    // Lang1 (VK_HANGUL) and Lang2 (VK_HANJA) dispatch by VK without KEYEVENTF_SCANCODE on both binary and JSON paths
+    struct VkCase { std::string_view code; WORD vk; };
+    for (const VkCase c : {VkCase{"Lang1", VK_HANGUL}, VkCase{"Lang2", VK_HANJA}}) {
+        sink.clear();
+        auto langDown = makeBinaryKey(true, c.code);
+        auto langUp = makeBinaryKey(false, c.code);
+        input.receiveBinary(langDown.data(), langDown.size());
+        input.receiveBinary(langUp.data(), langUp.size());
+        CHECK(sink.events.size() == 2);
+        CHECK(sink.events[0].type == INPUT_KEYBOARD && sink.events[0].ki.wVk == c.vk && sink.events[0].ki.wScan == 0 && sink.events[0].ki.dwFlags == 0);
+        CHECK(sink.events[1].type == INPUT_KEYBOARD && sink.events[1].ki.wVk == c.vk && sink.events[1].ki.wScan == 0 && sink.events[1].ki.dwFlags == KEYEVENTF_KEYUP);
+
+        sink.clear();
+        input.receive(makeJsonKey(true, c.code));
+        input.receive(makeJsonKey(false, c.code));
+        CHECK(sink.events.size() == 2);
+        CHECK(sink.events[0].type == INPUT_KEYBOARD && sink.events[0].ki.wVk == c.vk && sink.events[0].ki.wScan == 0 && sink.events[0].ki.dwFlags == 0);
+        CHECK(sink.events[1].type == INPUT_KEYBOARD && sink.events[1].ki.wVk == c.vk && sink.events[1].ki.wScan == 0 && sink.events[1].ki.dwFlags == KEYEVENTF_KEYUP);
+    }
 }
 
 void testHeldKeysRepeatReleaseAndMalformed() {
@@ -189,26 +219,36 @@ void testHeldKeysRepeatReleaseAndMalformed() {
     input.receive(makeJsonKey(false, "Enter")); // duplicate up -> suppressed
     CHECK(sink.events.size() == 4);
 
-    // Hold AltRight (extended), IntlBackslash (non-extended), Pause (VK_PAUSE) and call release()
+    // Hold AltRight (extended), IntlBackslash (non-extended), Pause (VK_PAUSE), Lang1 (VK_HANGUL), Lang2 (VK_HANJA) and call release()
     sink.clear();
     auto altDown = makeBinaryKey(true, "AltRight");
     auto isoDown = makeBinaryKey(true, "IntlBackslash");
+    auto langDown = makeBinaryKey(true, "Lang1");
+    auto hanjaDown = makeBinaryKey(true, "Lang2");
     input.receiveBinary(altDown.data(), altDown.size());
     input.receiveBinary(isoDown.data(), isoDown.size());
+    input.receiveBinary(langDown.data(), langDown.size());
+    input.receiveBinary(hanjaDown.data(), hanjaDown.size());
     input.receive(makeJsonKey(true, "Pause"));
-    CHECK(sink.events.size() == 3);
+    CHECK(sink.events.size() == 5);
 
     sink.clear();
     input.release();
-    // Should release NumpadEnter (0x9C), AltRight (0xB8), IntlBackslash (0x56), Pause (0x45)
-    CHECK(sink.events.size() == 4);
-    bool sawNumpadEnter = false, sawAltRight = false, sawIso = false, sawPause = false;
+    // Should release NumpadEnter (0x9C), AltRight (0xB8), IntlBackslash (0x56), Pause (0x45), Lang1 (0x7F), Lang2 (0xFF)
+    CHECK(sink.events.size() == 6);
+    bool sawNumpadEnter = false, sawAltRight = false, sawIso = false, sawPause = false, sawHangul = false, sawHanja = false;
     for (const auto& ev : sink.events) {
         CHECK(ev.type == INPUT_KEYBOARD);
         CHECK((ev.ki.dwFlags & KEYEVENTF_KEYUP) != 0);
         if (ev.ki.wVk == VK_PAUSE) {
             CHECK(ev.ki.wScan == 0 && ev.ki.dwFlags == KEYEVENTF_KEYUP);
             sawPause = true;
+        } else if (ev.ki.wVk == VK_HANGUL) {
+            CHECK(ev.ki.wScan == 0 && ev.ki.dwFlags == KEYEVENTF_KEYUP);
+            sawHangul = true;
+        } else if (ev.ki.wVk == VK_HANJA) {
+            CHECK(ev.ki.wScan == 0 && ev.ki.dwFlags == KEYEVENTF_KEYUP);
+            sawHanja = true;
         } else if (ev.ki.wScan == 0x1C && (ev.ki.dwFlags & KEYEVENTF_EXTENDEDKEY)) {
             sawNumpadEnter = true;
         } else if (ev.ki.wScan == 0x38 && (ev.ki.dwFlags & KEYEVENTF_EXTENDEDKEY)) {
@@ -217,7 +257,7 @@ void testHeldKeysRepeatReleaseAndMalformed() {
             sawIso = true;
         }
     }
-    CHECK(sawNumpadEnter && sawAltRight && sawIso && sawPause);
+    CHECK(sawNumpadEnter && sawAltRight && sawIso && sawPause && sawHangul && sawHanja);
 
     // Second release is a no-op
     sink.clear();

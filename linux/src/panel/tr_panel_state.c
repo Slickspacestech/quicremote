@@ -38,6 +38,15 @@ static void update_qr_cache(tr_panel_state_t *st) {
     }
 }
 
+static bool is_short_direct_token(const char *tok) {
+    static const char alphabet[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    if (!tok || strlen(tok) != 6) return false;
+    for (int i = 0; i < 6; ++i) {
+        if (!strchr(alphabet, tok[i])) return false;
+    }
+    return true;
+}
+
 void tr_panel_update_direct_url_and_qr(tr_panel_state_t *st) {
     if (st->direct_port == 0) st->direct_port = 7444;
 
@@ -50,16 +59,26 @@ void tr_panel_update_direct_url_and_qr(tr_panel_state_t *st) {
     if (st->direct_addr_index >= st->direct_addr_count) {
         st->direct_addr_index = 0;
     }
-    snprintf(st->direct_url, sizeof(st->direct_url), "http://%s:%u/?token=%s",
-             st->direct_addrs[st->direct_addr_index], (unsigned)st->direct_port, st->direct_token);
+    const char *addr = st->direct_addrs[st->direct_addr_index];
+    char qr_target[300];
+    if (is_short_direct_token(st->direct_token)) {
+        snprintf(st->direct_url, sizeof(st->direct_url), "http://%s:%u/t/%s",
+                 addr, (unsigned)st->direct_port, st->direct_token);
+        snprintf(qr_target, sizeof(qr_target), "HTTP://%s:%u/T/%s",
+                 addr, (unsigned)st->direct_port, st->direct_token);
+    } else {
+        snprintf(st->direct_url, sizeof(st->direct_url), "http://%s:%u/?token=%s",
+                 addr, (unsigned)st->direct_port, st->direct_token);
+        snprintf(qr_target, sizeof(qr_target), "%s", st->direct_url);
+    }
 
-    if (st->direct_qr_valid && strcmp(st->direct_qr_url, st->direct_url) == 0) {
+    if (st->direct_qr_valid && strcmp(st->direct_qr_url, qr_target) == 0) {
         return;
     }
-    size_t len = strlen(st->direct_url);
-    st->direct_qr_valid = miniqr_encode((const uint8_t *)st->direct_url, len, st->direct_qr_buf);
+    size_t len = strlen(qr_target);
+    st->direct_qr_valid = miniqr_encode((const uint8_t *)qr_target, len, st->direct_qr_buf);
     if (st->direct_qr_valid) {
-        snprintf(st->direct_qr_url, sizeof(st->direct_qr_url), "%s", st->direct_url);
+        snprintf(st->direct_qr_url, sizeof(st->direct_qr_url), "%s", qr_target);
     } else {
         st->direct_qr_url[0] = '\0';
     }
@@ -278,6 +297,24 @@ static bool fetch_local_status_port(uint16_t port, tr_panel_state_t *st) {
     const tr_jv_t *upd = tr_jv_get(root, "update");
     const char *ver = tr_jv_str(tr_jv_get(upd, "current"), NULL);
     if (ver && ver[0]) snprintf(st->version, sizeof(st->version), "%s", ver);
+    const char *ustate = tr_jv_str(tr_jv_get(upd, "state"), NULL);
+    const char *ulatest = tr_jv_str(tr_jv_get(upd, "latest"), NULL);
+    if (ustate && strcmp(ustate, "available") == 0 && ulatest && ulatest[0]) {
+        st->update_available = true;
+        snprintf(st->update_latest, sizeof(st->update_latest), "%s", ulatest);
+        const char *unotes = tr_jv_str(tr_jv_get(upd, "notes"), NULL);
+        snprintf(st->update_notes, sizeof(st->update_notes), "%s", unotes ? unotes : "");
+        const char *urel = tr_jv_str(tr_jv_get(upd, "releaseUrl"), NULL);
+        snprintf(st->update_release_url, sizeof(st->update_release_url), "%s", urel ? urel : "");
+        const char *upkg = tr_jv_str(tr_jv_get(upd, "pkgUrl"), NULL);
+        snprintf(st->update_pkg_url, sizeof(st->update_pkg_url), "%s", upkg ? upkg : "");
+    } else {
+        st->update_available = false;
+        st->update_latest[0] = '\0';
+        st->update_notes[0] = '\0';
+        st->update_release_url[0] = '\0';
+        st->update_pkg_url[0] = '\0';
+    }
 
     const tr_jv_t *disps = tr_jv_get(root, "displays");
     if (tr_jv_is_arr(disps)) {
@@ -422,6 +459,14 @@ void tr_panel_populate_preview_state(tr_panel_state_t *st) {
     st->active_sessions = 0;
     st->display_count = 1;
     st->launch_at_login = true;
+
+    const char *preview_upd = getenv("TAILREMOTE_PREVIEW_UPDATE");
+    if (preview_upd && preview_upd[0]) {
+        st->update_available = true;
+        snprintf(st->update_latest, sizeof(st->update_latest), "%s", preview_upd);
+        snprintf(st->update_release_url, sizeof(st->update_release_url),
+                 "https://github.com/LewisOrton/tailremote/releases/tag/v%s", preview_upd);
+    }
 
     st->share_tab = TR_TAB_TAILSCALE;
     st->direct_enabled = false;

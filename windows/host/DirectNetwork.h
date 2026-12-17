@@ -22,6 +22,9 @@ struct DirectInterface {
 
 bool isValidDirectPort(int port);
 std::string generateDirectToken(std::string* err = nullptr);
+bool isShortDirectToken(std::string_view token);
+std::string normalizeShortDirectCandidate(std::string_view candidate);
+bool directTokenMatches(std::string_view candidate, std::string_view expected);
 bool constantTimeEqual(std::string_view a, std::string_view b);
 
 DirectConfig loadDirectConfig();
@@ -34,6 +37,7 @@ std::vector<DirectInterface> listDirectInterfaces();
 std::string resolveDirectHostIP(const std::string& hostHeader, const std::string& clientIP);
 std::string directBaseURL(const std::string& ip, uint16_t port);
 std::string directShareURL(const std::string& ip, uint16_t port, const std::string& token);
+std::string directQRURL(const std::string& ip, uint16_t port, const std::string& token);
 void writeDirectStatus(MutJsonVal out, const DirectConfig& cfg, const std::string& error, bool includeToken);
 MutJsonDoc directStatusDoc(const DirectConfig& cfg, const std::string& error, bool includeToken);
 

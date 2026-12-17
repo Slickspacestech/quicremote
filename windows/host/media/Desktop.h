@@ -68,6 +68,8 @@ public:
     void setConvertTarget(ID3D11Texture2D* target);
     const uint8_t* nv12Data() const { return softwareGdiFallback_ ? nv12Buffer_.data() : nullptr; }
     bool isSoftwareCapture() const { return softwareGdiFallback_; }
+    uint32_t probedBridgePid() const { return probedBridgePid_; }
+    void setSoftwareBridgeRecoveryPolicy(uint64_t probeDelayMs, uint32_t suppressedPid);
     int width() const { return width_; }
     int height() const { return height_; }
     bool cursorEmbedded() const { return cursorEmbedded_; }
@@ -99,7 +101,7 @@ private:
     bool tryEnableSecureGdiFallback(bool allowed, const DesktopSyncState& sync,
                                     HRESULT fallbackHr, const char* fallbackOp, std::string* err);
     CaptureResult captureSecureGdi(unsigned timeout, bool showCursor, std::string* err);
-    bool initSoftwareGdiFallback(std::string* err);
+    bool initSoftwareGdiFallback(std::string* err, bool recoverable);
     bool ensureSoftwareGdiSurface(UINT width, UINT height);
     void releaseSoftwareGdi();
     CaptureResult captureSoftwareGdi(unsigned timeout, bool showCursor, std::string* err);
@@ -119,6 +121,10 @@ private:
     bool usingFallbackAdapter_ = false;
     bool gdiSecureFallback_ = false;
     bool softwareGdiFallback_ = false;
+    bool softwareGdiRecoverable_ = false;
+    uint32_t probedBridgePid_ = 0;
+    uint32_t suppressedBridgePid_ = 0;
+    uint64_t softwareBridgeProbeDelayMs_ = 2000;
     HDC memDc_{};
     HBITMAP dibSection_{};
     HGDIOBJ oldBitmap_{};

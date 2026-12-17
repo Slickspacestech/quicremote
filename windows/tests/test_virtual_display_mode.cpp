@@ -2,6 +2,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <initializer_list>
 
 using namespace tv::vdd::policy;
@@ -76,11 +77,33 @@ static void testSanitizeXmlRefreshRate() {
     CHECK(sanitizeXmlRefreshRate(999) == 60);
 }
 
+static void testDriverStatePolicy() {
+    CHECK(isDevNodeDisabled(kDnHasProblem, kCmProbDisabled, true));
+    CHECK(isDevNodeDisabled(kDnHasProblem | 0x00000001u, kCmProbDisabled, true));
+    CHECK(!isDevNodeDisabled(kDnHasProblem, 0u, true));
+    CHECK(!isDevNodeDisabled(kDnHasProblem, 10u, true));
+    CHECK(!isDevNodeDisabled(0u, kCmProbDisabled, true));
+    CHECK(!isDevNodeDisabled(kDnHasProblem, kCmProbDisabled, false));
+
+    CHECK(mergeDriverNodeState(DriverState::NotInstalled, false) == DriverState::Installed);
+    CHECK(mergeDriverNodeState(DriverState::NotInstalled, true) == DriverState::Disabled);
+    CHECK(mergeDriverNodeState(DriverState::Disabled, true) == DriverState::Disabled);
+    CHECK(mergeDriverNodeState(DriverState::Disabled, false) == DriverState::Installed);
+    CHECK(mergeDriverNodeState(DriverState::Installed, true) == DriverState::Installed);
+    CHECK(mergeDriverNodeState(DriverState::Installed, false) == DriverState::Installed);
+
+    CHECK(std::strcmp(cliVddStatusLabel(false, false), "none") == 0);
+    CHECK(std::strcmp(cliVddStatusLabel(true, false), "installed") == 0);
+    CHECK(std::strcmp(cliVddStatusLabel(true, true), "disabled") == 0);
+    CHECK(std::strcmp(cliVddStatusLabel(false, true), "disabled") == 0);
+}
+
 int main() {
     testPreferredRefreshRatePreservation();
     testDefaultInitialCreationSelection();
     testCurrentModeSatisfactory();
     testSanitizeXmlRefreshRate();
+    testDriverStatePolicy();
     std::printf("test_virtual_display_mode: %d checks passed\n", g_checks);
     return 0;
 }

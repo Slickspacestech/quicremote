@@ -217,6 +217,7 @@ typedef enum {
     TR_HIT_DIRECT_ROTATE,
     TR_HIT_DIRECT_QR,
     TR_HIT_FOOTER_VERSION,
+    TR_HIT_FOOTER_UPDATE,
     TR_HIT_LAUNCH_LOGIN,
     TR_HIT_PEER_ACTION, /* peer_index >= 0 */
     TR_HIT_PEER_NAME,   /* peer_index >= 0 */

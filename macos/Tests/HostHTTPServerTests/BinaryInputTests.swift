@@ -678,4 +678,102 @@ final class BinaryInputTests: XCTestCase {
             XCTAssertEqual(state.buttons, 0)
         }
     }
+
+    @MainActor
+    func testResolvePointerMoveEdgeSnappingAndDeltas() {
+        let bounds = CGRect(x: 100, y: 50, width: 1440, height: 900)
+
+        let interior = PlatformInputSession.resolvePointerMove(
+            point: CGPoint(x: 520, y: 310),
+            normalizedX: (520 - bounds.minX) / (bounds.width - 1),
+            normalizedY: (310 - bounds.minY) / (bounds.height - 1),
+            previous: CGPoint(x: 500, y: 300),
+            bounds: bounds
+        )
+        XCTAssertEqual(interior.point, CGPoint(x: 520, y: 310))
+        XCTAssertEqual(interior.deltaX, 20)
+        XCTAssertEqual(interior.deltaY, 10)
+
+        let bottom = PlatformInputSession.resolvePointerMove(
+            point: CGPoint(x: 520, y: bounds.maxY - 1),
+            normalizedX: 0.5,
+            normalizedY: 1.0,
+            previous: CGPoint(x: 520, y: bounds.maxY - 1),
+            bounds: bounds
+        )
+        XCTAssertEqual(bottom.point, CGPoint(x: 520, y: bounds.maxY - 1))
+        XCTAssertEqual(bottom.deltaX, 0)
+        XCTAssertEqual(bottom.deltaY, 4)
+
+        let left = PlatformInputSession.resolvePointerMove(
+            point: CGPoint(x: bounds.minX, y: 400),
+            normalizedX: 0.0,
+            normalizedY: 0.5,
+            previous: CGPoint(x: bounds.minX, y: 400),
+            bounds: bounds
+        )
+        XCTAssertEqual(left.point, CGPoint(x: bounds.minX, y: 400))
+        XCTAssertEqual(left.deltaX, -4)
+        XCTAssertEqual(left.deltaY, 0)
+
+        let right = PlatformInputSession.resolvePointerMove(
+            point: CGPoint(x: bounds.maxX - 1, y: 400),
+            normalizedX: 1.0,
+            normalizedY: 0.5,
+            previous: CGPoint(x: bounds.maxX - 1, y: 400),
+            bounds: bounds
+        )
+        XCTAssertEqual(right.point, CGPoint(x: bounds.maxX - 1, y: 400))
+        XCTAssertEqual(right.deltaX, 4)
+        XCTAssertEqual(right.deltaY, 0)
+
+        let inwardFromLeft = PlatformInputSession.resolvePointerMove(
+            point: CGPoint(x: bounds.minX + 1.4, y: 400),
+            normalizedX: 1.4 / (bounds.width - 1),
+            normalizedY: 0.5,
+            previous: CGPoint(x: bounds.minX, y: 400),
+            bounds: bounds
+        )
+        XCTAssertEqual(inwardFromLeft.point, CGPoint(x: bounds.minX + 1.4, y: 400))
+        XCTAssertEqual(inwardFromLeft.deltaX, 1)
+        XCTAssertEqual(inwardFromLeft.deltaY, 0)
+
+        let inwardFromBottom = PlatformInputSession.resolvePointerMove(
+            point: CGPoint(x: 520, y: bounds.maxY - 2),
+            normalizedX: 0.5,
+            normalizedY: (bounds.height - 2) / (bounds.height - 1),
+            previous: CGPoint(x: 520, y: bounds.maxY - 1),
+            bounds: bounds
+        )
+        XCTAssertEqual(inwardFromBottom.point, CGPoint(x: 520, y: bounds.maxY - 2))
+        XCTAssertEqual(inwardFromBottom.deltaX, 0)
+        XCTAssertEqual(inwardFromBottom.deltaY, -1)
+
+        var posted: [CGEvent] = []
+        let session = PlatformInputSession(bounds: bounds) { posted.append($0) }
+        session.handleDirect(Self.makeMoveFrame(x: 0x8000, y: 0xFFFF, seq: 1))
+        session.handleDirect(Self.makeMoveFrame(x: 0x8000, y: 0xFFFF, seq: 2))
+        XCTAssertEqual(posted.count, 2)
+        XCTAssertEqual(posted[1].type, .mouseMoved)
+        XCTAssertEqual(posted[1].location.y, bounds.maxY - 1, accuracy: 0.01)
+        XCTAssertEqual(posted[1].getIntegerValueField(.mouseEventDeltaY), 4)
+    }
+
+    @MainActor
+    func testContextMenuAndIntlHashKeyCodeMapping() {
+        var posted: [CGEvent] = []
+        let session = PlatformInputSession(bounds: CGRect(x: 0, y: 0, width: 1001, height: 1001)) {
+            posted.append($0)
+        }
+        for (code, expected) in [("ContextMenu", Int64(0x6E)), ("IntlHash", Int64(0x2A)), ("Backslash", Int64(0x2A))] {
+            posted.removeAll()
+            session.handleDirect(Self.makeKeyFrame(down: true, code: code))
+            session.handleDirect(Self.makeKeyFrame(down: false, code: code))
+            XCTAssertEqual(posted.count, 2)
+            XCTAssertEqual(posted[0].type, .keyDown)
+            XCTAssertEqual(posted[1].type, .keyUp)
+            XCTAssertEqual(posted[0].getIntegerValueField(.keyboardEventKeycode), expected)
+            XCTAssertEqual(posted[1].getIntegerValueField(.keyboardEventKeycode), expected)
+        }
+    }
 }

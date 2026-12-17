@@ -1,4 +1,5 @@
 #include "tr_panel_peer_actions.h"
+#include "tr_panel_browser.h"
 #include "tr_proc.h"
 
 static bool is_valid_http_url(const char *url) {
@@ -28,6 +29,16 @@ static bool is_valid_http_url(const char *url) {
     return true;
 }
 
+static bool find_bin_in_path_cb(const char *cmd, void *ctx) {
+    (void)ctx;
+    return tr_proc_find_in_path(cmd);
+}
+
+static bool has_flatpak_app_cb(const char *app_id, void *ctx) {
+    (void)ctx;
+    return tr_panel_flatpak_app_installed(app_id);
+}
+
 static void launch_peer_url(const char *url) {
     if (!is_valid_http_url(url)) return;
     char url_buf[300];
@@ -39,20 +50,33 @@ static void launch_peer_url(const char *url) {
         return;
     }
 
-    static const char *const kBrowsers[] = {
-        "google-chrome-stable",
-        "google-chrome",
-        "chromium",
-        "brave",
-    };
-    char app_arg[320];
-    snprintf(app_arg, sizeof(app_arg), "--app=%s", url_buf);
-    for (size_t i = 0; i < sizeof(kBrowsers) / sizeof(kBrowsers[0]); ++i) {
-        if (tr_proc_find_in_path(kBrowsers[i])) {
-            const char *argv[] = { kBrowsers[i], app_arg, NULL };
-            (void)tr_proc_spawn_detached(argv, NULL);
-            return;
+    char *default_desktop = NULL;
+    if (tr_proc_find_in_path("xdg-settings")) {
+        const char *xdg_argv[] = { "xdg-settings", "get", "default-web-browser", NULL };
+        int exit_code = -1;
+        if (tr_proc_capture(xdg_argv, 500, 256, false, &default_desktop, NULL, &exit_code) != 0 ||
+            exit_code != 0) {
+            free(default_desktop);
+            default_desktop = NULL;
         }
+    }
+
+    tr_panel_browser_choice_t choice =
+        tr_panel_select_app_mode_browser(default_desktop, find_bin_in_path_cb, has_flatpak_app_cb, NULL);
+    free(default_desktop);
+    if (choice.kind == TR_PANEL_BROWSER_FLATPAK && choice.target) {
+        char app_arg[320];
+        snprintf(app_arg, sizeof(app_arg), "--app=%s", url_buf);
+        const char *argv[] = { "flatpak", "run", choice.target, app_arg, NULL };
+        (void)tr_proc_spawn_detached(argv, NULL);
+        return;
+    }
+    if (choice.kind == TR_PANEL_BROWSER_NATIVE && choice.target) {
+        char app_arg[320];
+        snprintf(app_arg, sizeof(app_arg), "--app=%s", url_buf);
+        const char *argv[] = { choice.target, app_arg, NULL };
+        (void)tr_proc_spawn_detached(argv, NULL);
+        return;
     }
 
     const char *argv[] = { "xdg-open", url_buf, NULL };

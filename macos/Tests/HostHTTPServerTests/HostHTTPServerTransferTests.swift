@@ -173,6 +173,7 @@ extension HostHTTPServerTests {
 
             let dlStart = DispatchTime.now().uptimeNanoseconds
             let (dlFile, dlResp) = try await session.download(from: URL(string: "\(benchOrigin)/api/files/download?token=bench")!)
+            defer { try? FileManager.default.removeItem(at: dlFile) }
             let dlSec = Double(DispatchTime.now().uptimeNanoseconds - dlStart) / 1_000_000_000.0
             XCTAssertEqual((dlResp as? HTTPURLResponse)?.statusCode, 200)
             XCTAssertEqual(digest(try Data(contentsOf: dlFile)), baselineDigest)
@@ -217,6 +218,7 @@ extension HostHTTPServerTests {
             async let yieldUpload: (Data, URLResponse) = session.upload(for: frozenYieldUpReq, fromFile: yieldUploadSource)
 
             let (yDlFile, yDlResp) = try await yieldDownload
+            defer { try? FileManager.default.removeItem(at: yDlFile) }
             let (yUlData, yUlResp) = try await yieldUpload
             let yieldSec = Double(DispatchTime.now().uptimeNanoseconds - yieldStart) / 1_000_000_000.0
 
@@ -242,6 +244,7 @@ extension HostHTTPServerTests {
             try recoveryData.write(to: downloadURL)
             let recStart = DispatchTime.now().uptimeNanoseconds
             let (recFile, recResp) = try await session.download(from: URL(string: "\(benchOrigin)/api/files/download?token=bench")!)
+            defer { try? FileManager.default.removeItem(at: recFile) }
             let recSec = Double(DispatchTime.now().uptimeNanoseconds - recStart) / 1_000_000_000.0
             XCTAssertEqual((recResp as? HTTPURLResponse)?.statusCode, 200)
             XCTAssertEqual(digest(try Data(contentsOf: recFile)), digest(recoveryData))
@@ -302,6 +305,7 @@ extension HostHTTPServerTests {
                             return chunkSize
                         } else {
                             let (file, resp) = try await session.download(from: URL(string: "\(stressOrigin)/api/files/download?token=stress")!)
+                            defer { try? FileManager.default.removeItem(at: file) }
                             XCTAssertEqual((resp as? HTTPURLResponse)?.statusCode, 200)
                             let downloaded = try Data(contentsOf: file)
                             XCTAssertEqual(downloaded.count, chunkSize)

@@ -88,7 +88,7 @@ final class HubViewController: NSViewController {
     private func buildHierarchy() {
         rootView.onRefreshShortcut = { [weak self] in
             guard let self else { return }
-            Task { await self.model.refreshPeers() }
+            self.model.refreshPeers()
         }
 
         // 1. Titlebar (44 pt total: 8 pt top padding + 36 pt bar)
@@ -239,21 +239,21 @@ final class HubViewController: NSViewController {
         directCard.onCopyLink = { [weak self] in self?.model.copyDirectURL() }
         directCard.onRotateToken = { [weak self] in self?.model.rotateDirectToken() }
         directCard.onCopyErrorForAI = { [weak self] in self?.model.copyTroubleshootingForAI(.direct) }
-        directCard.onSetPort = { [weak self] port in
-            guard let self else { return nil }
-            return await self.model.setDirectPort(port)
+        directCard.onSetPort = { [weak self] port, done in
+            guard let self else { done(nil); return }
+            self.model.setDirectPort(port, completion: done)
         }
 
         model.onChange = { [weak self] state in self?.render(state) }
 
         let langObs = NotificationCenter.default.addObserver(forName: AppLanguage.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 guard let self else { return }
                 self.render(self.model.makeState())
             }
         }
         let updObs = NotificationCenter.default.addObserver(forName: AppUpdater.didChangeNotification, object: model.updater, queue: .main) { [weak self] _ in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 guard let self else { return }
                 self.render(self.model.makeState())
             }
@@ -294,12 +294,14 @@ final class HubViewController: NSViewController {
         permissionsBanner.view.isHidden = permissionsReady
         shareCard.isHidden = !permissionsReady
         if !permissionsReady {
+            directCard.closePortPopover()
             permissionsBanner.update(state: state, lang: lang)
         } else {
             let showTailscale = state.shareTab == .tailscale
             tailscaleCard.view.isHidden = !showTailscale
             directCard.view.isHidden = showTailscale
             if showTailscale {
+                directCard.closePortPopover()
                 tailscaleCard.update(state: state, lang: lang)
             } else {
                 directCard.update(state: state, lang: lang)
@@ -317,9 +319,12 @@ final class HubViewController: NSViewController {
             peersCard.isHidden = true
             clearPeerRowsIfNeeded()
             let showAI = !AITroubleshoot.isSimpleTailscalePrerequisite(error)
+            let tunRequired = error == TSAccess.AccessError.tunRequired.errorDescription
             emptyIconView.image = HubTheme.symbolImage("wifi.exclamationmark", size: 22, weight: .regular)
             emptyTitleLabel.stringValue = lang.t("devices.errorTitle")
-            emptySubtitleLabel.stringValue = showAI ? lang.t("ai.tailscaleFailed") : error
+            emptySubtitleLabel.stringValue = tunRequired
+                ? lang.t("tailscale.tunRequired")
+                : (showAI ? lang.t("ai.tailscaleFailed") : error)
             emptyAICopyButton.isHidden = !showAI
             if showAI {
                 configureAICopyButton(emptyAICopyButton, copied: state.aiCopiedTarget == .discovery, lang: lang)
@@ -455,7 +460,7 @@ final class HubViewController: NSViewController {
             btn.hoverLabel = versionLabel
             btn.toolTip = lang.t("menu.checkUpdates")
             btn.customAccessibilityLabel = "v\(state.appVersion), \(lang.t("menu.checkUpdates"))"
-            btn.onClick = { Task { await updater.checkForUpdates(manual: true) } }
+            btn.onClick = { updater.checkForUpdates(manual: true) }
             next = btn
         }
 

@@ -70,7 +70,6 @@ struct tr_capture {
     char         display_id[64];
     int          target_fps;
     tr_frame_cb  on_frame;
-    tr_cursor_cb on_cursor;
     void        *userdata;
 
     pthread_t    thread;

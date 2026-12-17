@@ -1,4 +1,5 @@
 #include "tr_panel_peer_actions.h"
+#include "host/tr_update.h"
 enum {
     TR_CLIP_OP_NONE = 0,
     TR_CLIP_OP_SHARE_URL = 1,
@@ -403,6 +404,101 @@ static void action_toggle_launch_at_login(tr_wl_panel_t *p) {
     }
 }
 
+typedef struct {
+    tr_wl_panel_t *panel;
+    char latest[64];
+    char pkg_url[320];
+} tr_update_launch_job_t;
+
+static void *update_launch_worker(void *arg) {
+    tr_update_launch_job_t *job = (tr_update_launch_job_t *)arg;
+    tr_wl_panel_t *p = job->panel;
+
+    char toast[96] = { 0 };
+    if (tr_update_launch_terminal(job->latest, job->pkg_url)) {
+        snprintf(toast, sizeof(toast), "Opening terminal to update...");
+    } else {
+        char cmd[512];
+        if (!tr_update_format_command(job->latest, job->pkg_url, cmd, sizeof(cmd))) {
+            snprintf(toast, sizeof(toast), "No update command available");
+        } else if (tr_omarchy_copy_text(cmd)) {
+            snprintf(toast, sizeof(toast), "Copied update command");
+        } else {
+            snprintf(toast, sizeof(toast), "Install wl-clipboard to copy");
+        }
+    }
+
+    if (p->update_mu_init) {
+        pthread_mutex_lock(&p->update_mu);
+        snprintf(p->update_toast, sizeof(p->update_toast), "%s", toast);
+        p->update_done = true;
+        pthread_mutex_unlock(&p->update_mu);
+    }
+    if (p->wake_evfd >= 0) {
+        uint64_t one = 1;
+        ssize_t wr = write(p->wake_evfd, &one, sizeof(one));
+        (void)wr;
+    }
+    free(job);
+    return NULL;
+}
+
+void tr_panel_poll_update_result(tr_wl_panel_t *p) {
+    if (!p || !p->update_thread_active || !p->update_mu_init) return;
+    bool done = false;
+    char toast[96] = { 0 };
+    pthread_mutex_lock(&p->update_mu);
+    if (p->update_done) {
+        done = true;
+        snprintf(toast, sizeof(toast), "%s", p->update_toast);
+        p->update_done = false;
+        p->update_toast[0] = '\0';
+    }
+    pthread_mutex_unlock(&p->update_mu);
+    if (!done) return;
+
+    pthread_join(p->update_thread, NULL);
+    p->update_thread_active = false;
+    if (toast[0]) {
+        tr_panel_show_toast(p, toast, 2000);
+    }
+}
+
+void tr_panel_cleanup_update(tr_wl_panel_t *p) {
+    if (!p) return;
+    if (p->update_thread_active) {
+        pthread_join(p->update_thread, NULL);
+        p->update_thread_active = false;
+    }
+    if (p->update_mu_init) {
+        pthread_mutex_destroy(&p->update_mu);
+        p->update_mu_init = false;
+    }
+}
+
+static void action_run_update(tr_wl_panel_t *p) {
+    if (!p->state.update_available || !p->state.update_latest[0]) return;
+    if (p->update_thread_active || !p->update_mu_init) return;
+
+    tr_update_launch_job_t *job = (tr_update_launch_job_t *)calloc(1, sizeof(*job));
+    if (!job) return;
+    job->panel = p;
+    snprintf(job->latest, sizeof(job->latest), "%s", p->state.update_latest);
+    snprintf(job->pkg_url, sizeof(job->pkg_url), "%s", p->state.update_pkg_url);
+
+    pthread_mutex_lock(&p->update_mu);
+    p->update_done = false;
+    p->update_toast[0] = '\0';
+    pthread_mutex_unlock(&p->update_mu);
+
+    if (pthread_create(&p->update_thread, NULL, update_launch_worker, job) == 0) {
+        p->update_thread_active = true;
+    } else {
+        free(job);
+        tr_panel_show_toast(p, "Failed to launch update", 2000);
+    }
+}
+
 static void action_peer_copy_url(tr_wl_panel_t *p, int idx) {
     if (idx < 0 || (size_t)idx >= p->state.peer_count) return;
     tr_panel_peer_t *peer = &p->state.peers[idx];
@@ -461,6 +557,9 @@ void tr_panel_handle_click(tr_wl_panel_t *p, tr_hit_t hit) {
         break;
     case TR_HIT_DIRECT_ROTATE:
         action_rotate_direct_token(p);
+        break;
+    case TR_HIT_FOOTER_UPDATE:
+        action_run_update(p);
         break;
     case TR_HIT_FOOTER_VERSION: {
         char msg[96];

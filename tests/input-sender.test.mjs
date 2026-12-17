@@ -417,3 +417,35 @@ test('inputSender flushes queued hover move to reliable channel when mouseChanne
   assert.equal(view.getUint16(2, true), Math.round(0.6 * 65535));
   assert.equal(view.getUint16(4, true), Math.round(0.6 * 65535));
 });
+
+test('inputSender forwards repeated edge-pinned moves while deduplicating interior moves', async () => {
+  const frames = [];
+  const channel = {
+    readyState: 'open',
+    bufferedAmount: 0,
+    send(d) {
+      frames.push(new Uint8Array(d.slice ? d.slice(0) : d));
+    },
+  };
+  const send = inputSender(channel);
+
+  send({ type: 'pointer', action: 'move', button: 0, buttons: 0, x: 0.5, y: 0.5, modifiers: 0 });
+  await new Promise((resolve) => setTimeout(resolve, 6));
+  send({ type: 'pointer', action: 'move', button: 0, buttons: 0, x: 0.5, y: 0.5, modifiers: 0 });
+  assert.equal(frames.length, 1);
+
+  for (const [x, y] of [
+    [0.5, 1],
+    [0, 0.5],
+    [1, 0.5],
+    [0.5, 0],
+  ]) {
+    const before = frames.length;
+    await new Promise((resolve) => setTimeout(resolve, 6));
+    send({ type: 'pointer', action: 'move', button: 0, buttons: 0, x, y, modifiers: 0 });
+    await new Promise((resolve) => setTimeout(resolve, 6));
+    send({ type: 'pointer', action: 'move', button: 0, buttons: 0, x, y, modifiers: 0 });
+    assert.equal(frames.length, before + 2);
+  }
+  send.cancelPending();
+});

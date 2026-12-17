@@ -412,7 +412,7 @@ enum PrivilegedInputDaemon {
                 let displayID = CGDirectDisplayID(rawDisplay.uint32Value)
                 let sessionKey = (obj["session"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "display-\(displayID)"
                 DispatchQueue.main.sync {
-                    PlatformPower.wakeDisplay()
+                    PlatformPower.wakeDisplay(minInterval: 1.0)
                     let session = sessions[sessionKey] ?? {
                         let created = PlatformInputSession(display: displayID)
                         sessions[sessionKey] = created

@@ -256,10 +256,56 @@ static void testOverflowAndErrorHandling() {
     CHECK(!miniqr_getModule(qr, 0, 0));
 }
 
+static void testAlphanumericMode() {
+    uint8_t qr[MINIQR_BUF_LEN]{};
+
+    // Short LAN QR URLs must fit in Version 2 (25x25).
+    const char *lanUrl = "HTTP://192.168.100.100:7444/T/A3K9M7";
+    CHECK(miniqr_encode(reinterpret_cast<const uint8_t *>(lanUrl), std::strlen(lanUrl), qr));
+    verifyMatrixInvariants(qr, 25);
+
+    const char *lanMaxPort = "HTTP://192.168.100.100:65535/T/0Z9A8B";
+    CHECK(miniqr_encode(reinterpret_cast<const uint8_t *>(lanMaxPort), std::strlen(lanMaxPort), qr));
+    verifyMatrixInvariants(qr, 25);
+
+    // Full 45-char ISO/IEC 18004 Alphanumeric table fits in Version 2 (cap 47).
+    const char *allAlnum = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:";
+    CHECK(std::strlen(allAlnum) == 45);
+    CHECK(miniqr_encode(reinterpret_cast<const uint8_t *>(allAlnum), 45, qr));
+    verifyMatrixInvariants(qr, 25);
+
+    // Alphanumeric ECC-L max capacities for Versions 1..10:
+    // V1:25, V2:47, V3:77, V4:114, V5:154, V6:195, V7:224, V8:279, V9:335, V10:395
+    static const struct { int version; size_t maxChars; } kAlnumCaps[10] = {
+        {1, 25},  {2, 47},  {3, 77},  {4, 114}, {5, 154},
+        {6, 195}, {7, 224}, {8, 279}, {9, 335}, {10, 395},
+    };
+    uint8_t alnumBuf[MINIQR_MAX_ALNUM_LEN + 2];
+    for (size_t i = 0; i < sizeof(alnumBuf); ++i) {
+        alnumBuf[i] = static_cast<uint8_t>(allAlnum[i % 45]);
+    }
+    for (int idx = 0; idx < 10; ++idx) {
+        const int expectedSize = kAlnumCaps[idx].version * 4 + 17;
+        CHECK(miniqr_encode(alnumBuf, kAlnumCaps[idx].maxChars, qr));
+        verifyMatrixInvariants(qr, expectedSize);
+        if (idx + 1 < 10) {
+            const int nextSize = kAlnumCaps[idx + 1].version * 4 + 17;
+            CHECK(miniqr_encode(alnumBuf, kAlnumCaps[idx].maxChars + 1, qr));
+            verifyMatrixInvariants(qr, nextSize);
+        }
+    }
+
+    // Exceeding V10 Alphanumeric capacity (395) must fail cleanly.
+    std::memset(qr, 0xAA, sizeof(qr));
+    CHECK(!miniqr_encode(alnumBuf, MINIQR_MAX_ALNUM_LEN + 1, qr));
+    CHECK(miniqr_getSize(qr) == 0);
+}
+
 int main() {
     static_assert(MINIQR_BUF_LEN == 408, "V10 packed QR buffer must be 408 bytes");
     testGoldenMatrices();
     testVersionCapacityBoundaries();
+    testAlphanumericMode();
     testQuicRemoteUrlsAndUtf8();
     testOverflowAndErrorHandling();
     std::printf("PASS test_miniqr (%d checks)\n", g_checks);

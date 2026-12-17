@@ -278,6 +278,10 @@ void tailrtc_rtp_sender_init(tailrtc_rtp_sender_t *sender,
 void tailrtc_rtp_sender_set_playout_delay(tailrtc_rtp_sender_t *sender,
                                           uint8_t ext_id);
 
+void tailrtc_rtp_sender_set_playout_delay_bounds(tailrtc_rtp_sender_t *sender,
+                                                 unsigned min_10ms,
+                                                 unsigned max_10ms);
+
 void tailrtc_rtp_sender_update_playout_delay(tailrtc_rtp_sender_t *sender,
                                              double rtt_ms);
 
@@ -519,6 +523,9 @@ struct tailrtc_s {
     int tx_mid_frame;
     uint32_t tx_mid_frame_ts;
     uint64_t socket_stall_since_ms;
+    uint64_t last_impairment_us;
+    uint64_t last_slab_flush_ms;
+    int playout_elevated;
     tailrtc_bwe_t bwe;
     tailrtc_rtp_hist_entry_t rtp_history[TAILRTC_HISTORY_SLOTS];
 
@@ -562,7 +569,6 @@ struct tailrtc_s {
     uint32_t available_outgoing_bitrate_bps;
     uint32_t target_bitrate_bps;
     tailrtc_video_codec_t negotiated_codec;
-    uint8_t negotiated_h264_pt;
     uint8_t negotiated_video_pt;
     uint8_t negotiated_rtx_pt;
     uint8_t negotiated_twcc_ext_id;
@@ -600,6 +606,7 @@ int tailrtc_transport_start_io(tailrtc_t *rtc);
 
 /* Media TX/RX, pacer, NACK/RTX, RTCP (tailrtc_media.c) */
 int tailrtc_maybe_send_rtcp_sr(tailrtc_t *rtc);
+void tailrtc_update_playout_delay(tailrtc_t *rtc, double rtt_ms);
 void tailrtc_handle_rtcp_packet(tailrtc_t *rtc, uint8_t *rx_buf, size_t len);
 void tailrtc_drain_audio_ring(tailrtc_t *rtc);
 int tailrtc_drain_tx_slab(tailrtc_t *rtc);

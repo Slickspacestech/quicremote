@@ -1,6 +1,7 @@
 #include "InstallerInternal.h"
 #include "Firewall.h"
 #include "I18n.h"
+#include "SetupError.h"
 #include "SmallContainers.h"
 #include "WinFs.h"
 #include <windows.h>
@@ -93,12 +94,12 @@ static bool isRegisteredInstallDir(const std::wstring &candidate) {
 
 bool isSafeInstallDir(const std::wstring &dir, std::wstring &errOut) {
     if (dir.empty() || !fs::isAbsolute(dir)) {
-        errOut = L"Please choose a valid absolute install folder.";
+        errOut = L"Please choose a valid install folder.";
         return false;
     }
     auto norm = fs::normalize(dir);
     if (fs::isRootPath(norm)) {
-        errOut = L"Cannot install directly into a drive root.";
+        errOut = L"Choose a folder inside the drive.";
         return false;
     }
     if (!fs::exists(norm)) return true;
@@ -112,17 +113,26 @@ bool isSafeInstallDir(const std::wstring &dir, std::wstring &errOut) {
     return false;
 }
 
-static bool runHidden(const std::wstring &exe, const std::wstring &cmdLine, DWORD timeoutMs = 45000, DWORD *exitOut = nullptr) {
+static bool runHidden(const std::wstring &exe, const std::wstring &cmdLine, DWORD timeoutMs = 45000,
+                      DWORD *exitOut = nullptr, DWORD *launchErrOut = nullptr, bool *timedOutOut = nullptr) {
+    if (launchErrOut) *launchErrOut = 0;
+    if (timedOutOut) *timedOutOut = false;
     std::wstring cmd = cmdLine;
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
     if (!CreateProcessW(exe.empty() ? nullptr : exe.c_str(), cmd.data(), nullptr, nullptr, FALSE,
-                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
+                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        if (launchErrOut) *launchErrOut = GetLastError();
         return false;
+    }
     DWORD wait = WaitForSingleObject(pi.hProcess, timeoutMs);
     DWORD code = 1;
-    GetExitCodeProcess(pi.hProcess, &code);
+    if (wait == WAIT_OBJECT_0) {
+        GetExitCodeProcess(pi.hProcess, &code);
+    } else if (wait == WAIT_TIMEOUT && timedOutOut) {
+        *timedOutOut = true;
+    }
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     if (exitOut) *exitOut = code;
@@ -278,7 +288,8 @@ static void enableProcessPrivilege(const wchar_t *privName) {
     CloseHandle(tok);
 }
 
-bool hardenInstallDirAcl(const std::wstring &targetDir, std::wstring &errOut) {
+bool hardenInstallDirAcl(const std::wstring &targetDir, std::wstring &errOut, DWORD *winErrOut) {
+    if (winErrOut) *winErrOut = 0;
     enableProcessPrivilege(SE_TAKE_OWNERSHIP_NAME);
     enableProcessPrivilege(SE_RESTORE_NAME);
 
@@ -289,8 +300,9 @@ bool hardenInstallDirAcl(const std::wstring &targetDir, std::wstring &errOut) {
     PSECURITY_DESCRIPTOR sd = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
             L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)", SDDL_REVISION_1, &sd, nullptr)) {
-        errOut = L"Could not build security descriptor for install directory (err " +
-                 std::to_wstring(GetLastError()) + L").";
+        DWORD err = GetLastError();
+        if (winErrOut) *winErrOut = err;
+        errOut = L"Could not set up the install folder.";
         return false;
     }
 
@@ -311,7 +323,8 @@ bool hardenInstallDirAcl(const std::wstring &targetDir, std::wstring &errOut) {
     }
     LocalFree(sd);
     if (!ok) {
-        errOut = L"Could not secure install directory permissions (err " + std::to_wstring(secErr) + L").";
+        if (winErrOut) *winErrOut = secErr;
+        errOut = L"Could not set up the install folder.";
         return false;
     }
     return true;
@@ -354,17 +367,28 @@ static bool hasReparsePoint(const std::wstring &p) {
     return fs::isReparsePoint(p);
 }
 
-bool performInstall(const std::wstring &targetDirStr, bool installService, bool desktopShortcut, std::wstring &errOut) {
+bool performInstall(const std::wstring &targetDirStr, bool installService, bool desktopShortcut,
+                    std::wstring &errOut, uint32_t *codeOut) {
+    if (codeOut) *codeOut = 0;
+    auto failCode = [&](uint32_t code) {
+        if (codeOut) *codeOut = code;
+        return false;
+    };
+    auto failStage = [&](tv::SetupStage stage, uint32_t winErr = 0) {
+        return failCode(tv::packSetupError(stage, winErr));
+    };
+
     std::wstring targetDir = fs::stripTrailingSeparators(fs::normalize(targetDirStr));
     if (!isSafeInstallDir(targetDir, errOut)) {
-        return false;
+        return failStage(tv::SetupStage::InvalidInstallDir);
     }
 
     std::wstring ownedStageDir;
     std::wstring sourceRoot;
     if (!gSetupExe.empty()) {
-        if (!extractProtectedPayloadFromSetupExe(gSetupExe, ownedStageDir, errOut)) {
-            return false;
+        DWORD extractErr = 0;
+        if (!extractProtectedPayloadFromSetupExe(gSetupExe, ownedStageDir, errOut, &extractErr)) {
+            return failStage(tv::SetupStage::ExtractPayload, extractErr);
         }
         sourceRoot = ownedStageDir;
     } else {
@@ -378,29 +402,31 @@ bool performInstall(const std::wstring &targetDirStr, bool installService, bool 
 
     if (hasReparsePoint(sourceRoot)) {
         cleanupOwned();
-        errOut = L"Refusing to install from a symlinked staging directory.";
-        return false;
+        errOut = L"Could not unpack the installer files.";
+        return failStage(tv::SetupStage::ExtractPayload);
     }
     if (fs::exists(fs::join(fs::join(sourceRoot, L"QuicRemote"), L"QuicRemote.exe")))
         sourceRoot = fs::join(sourceRoot, L"QuicRemote");
     if (hasReparsePoint(sourceRoot) || !fs::exists(fs::join(sourceRoot, L"QuicRemote.exe"))) {
         cleanupOwned();
-        errOut = L"Installer payload directory does not contain QuicRemote.exe.";
-        return false;
+        errOut = L"The installer files are incomplete.";
+        return failStage(tv::SetupStage::ExtractPayload, ERROR_FILE_NOT_FOUND);
     }
 
     stopRunningInstances();
 
     if (!fs::createDirectories(targetDir) || hasReparsePoint(targetDir)) {
+        DWORD dirErr = GetLastError();
         cleanupOwned();
-        errOut = L"Could not create install directory.";
-        return false;
+        errOut = L"Could not prepare the install folder.";
+        return failStage(tv::SetupStage::PrepareInstallDir, dirErr);
     }
 
     // Apply protected DACL and Administrators ownership to the install directory.
-    if (!hardenInstallDirAcl(targetDir, errOut)) {
+    DWORD aclErr = 0;
+    if (!hardenInstallDirAcl(targetDir, errOut, &aclErr)) {
         cleanupOwned();
-        return false;
+        return failStage(tv::SetupStage::HardenPermissions, aclErr);
     }
 
     // Read previous install manifest (if upgrading) so retired files can be cleaned up after copy
@@ -412,9 +438,11 @@ bool performInstall(const std::wstring &targetDirStr, bool installService, bool 
 
     std::vector<std::wstring> installedRelPaths;
     bool copyOk = true;
+    DWORD copyFailErr = 0;
+    DWORD enumFailErr = 0;
     const bool enumOk = fs::forEachRecursive(sourceRoot, [&](const fs::DirEntry &entry) {
         if (entry.isReparsePoint()) {
-            errOut = L"Refusing to copy symlink/reparse point from payload.";
+            errOut = L"Could not unpack the installer files.";
             copyOk = false;
             return false;
         }
@@ -425,22 +453,26 @@ bool performInstall(const std::wstring &targetDirStr, bool installService, bool 
         }
         fs::createDirectories(fs::parentPath(dst));
         bool copied = false;
+        DWORD lastCopyErr = 0;
         for (int attempt = 0; attempt < 12; ++attempt) {
             if (CopyFileW(entry.path.c_str(), dst.c_str(), FALSE)) { copied = true; break; }
+            lastCopyErr = GetLastError();
             Sleep(250);
         }
         if (!copied) {
-            errOut = L"Could not copy " + entry.relPath + L" (file in use).";
+            copyFailErr = lastCopyErr;
+            errOut = L"Could not copy all files. Close QuicRemote and try again.";
             copyOk = false;
             return false;
         }
         installedRelPaths.push_back(entry.relPath);
         return true;
-    });
+    }, &enumFailErr);
     if (!copyOk || !enumOk) {
-        if (errOut.empty()) errOut = L"Could not enumerate payload directory.";
+        DWORD enumErr = copyFailErr ? copyFailErr : enumFailErr;
+        if (errOut.empty()) errOut = L"Could not read the installer files.";
         cleanupOwned();
-        return false;
+        return failStage(tv::SetupStage::CopyFiles, enumErr);
     }
     cleanupOwned();
 
@@ -528,24 +560,45 @@ bool performInstall(const std::wstring &targetDirStr, bool installService, bool 
     setRegDw(HKEY_LOCAL_MACHINE, kUninstKey, L"NoRepair", 1);
 
     if (installService) {
-        DWORD svcCode = 1;
-        if (!runHidden(hostExe, L"\"" + hostExe + L"\" --install-service", 20000, &svcCode) ||
-            svcCode != 0) {
-            errOut = L"Could not install or start the Remote Unlock service (code " + std::to_wstring(svcCode) + L").";
-            return false;
+        DWORD svcCode = 1, launchErr = 0;
+        bool timedOut = false;
+        if (!runHidden(hostExe, L"\"" + hostExe + L"\" --install-service", 20000, &svcCode, &launchErr, &timedOut)) {
+            uint32_t packed = timedOut
+                ? tv::packSetupError(tv::SetupStage::ServiceStart, ERROR_TIMEOUT)
+                : tv::packSetupError(tv::SetupStage::ServiceLaunch, launchErr);
+            errOut = tv::formatSetupError(packed);
+            return failCode(packed);
+        }
+        if (svcCode != 0) {
+            uint32_t packed = tv::isPackedSetupError(svcCode)
+                ? svcCode
+                : tv::packSetupError(tv::SetupStage::ServiceLaunch, svcCode);
+            errOut = tv::formatSetupError(packed);
+            return failCode(packed);
         }
     } else if (isServiceInstalled()) {
-        DWORD svcCode = 1;
-        if (!runHidden(hostExe, L"\"" + hostExe + L"\" --uninstall-service", 15000, &svcCode) ||
-            svcCode != 0) {
-            errOut = L"Could not remove the existing Remote Unlock service (code " + std::to_wstring(svcCode) + L").";
-            return false;
+        DWORD svcCode = 1, launchErr = 0;
+        bool timedOut = false;
+        if (!runHidden(hostExe, L"\"" + hostExe + L"\" --uninstall-service", 15000, &svcCode, &launchErr, &timedOut)) {
+            uint32_t packed = timedOut
+                ? tv::packSetupError(tv::SetupStage::ServiceRemove, ERROR_TIMEOUT)
+                : tv::packSetupError(tv::SetupStage::ServiceRemove, launchErr);
+            errOut = tv::formatSetupError(packed);
+            return failCode(packed);
+        }
+        if (svcCode != 0) {
+            uint32_t packed = tv::isPackedSetupError(svcCode)
+                ? svcCode
+                : tv::packSetupError(tv::SetupStage::ServiceRemove, svcCode);
+            errOut = tv::formatSetupError(packed);
+            return failCode(packed);
         }
     }
     return true;
 }
 
-bool performUninstall(std::wstring &errOut) {
+bool performUninstall(std::wstring &errOut, uint32_t *codeOut) {
+    if (codeOut) *codeOut = 0;
     std::wstring targetDir = fs::stripTrailingSeparators(fs::normalize(defaultInstallDir()));
     auto hostExe = fs::join(targetDir, L"QuicRemote.exe");
     if (fs::exists(hostExe)) {

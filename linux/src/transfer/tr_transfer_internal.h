@@ -7,7 +7,6 @@
 #include <time.h>
 
 #define TR_MAX_PROBED_FOLDERS   64
-#define TR_MAX_DOWNLOADS        64
 
 typedef struct {
     bool in_use;
@@ -16,18 +15,9 @@ typedef struct {
     uint64_t expires_at_ms;
 } probed_folder_t;
 
-typedef struct {
-    bool in_use;
-    char token[64];
-    char path[PATH_MAX];
-    char name[256];
-    uint64_t expires_at_ms;
-} download_entry_t;
-
 struct tr_transfer {
     pthread_mutex_t mu;
     probed_folder_t probed[TR_MAX_PROBED_FOLDERS];
-    download_entry_t downloads[TR_MAX_DOWNLOADS];
     char clipboard_dir[PATH_MAX];
 };
 

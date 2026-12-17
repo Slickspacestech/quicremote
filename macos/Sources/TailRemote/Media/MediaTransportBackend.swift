@@ -15,7 +15,6 @@ struct MediaTransportOfferOptions {
     let audio: Bool
     let hostIPs: [String]
     let direct: Bool
-    let traceEventLogPath: String?
     let fixedBenchmarkBitrateBps: Int?
 
     init(
@@ -28,7 +27,6 @@ struct MediaTransportOfferOptions {
         audio: Bool = false,
         hostIPs: [String],
         direct: Bool = false,
-        traceEventLogPath: String? = nil,
         fixedBenchmarkBitrateBps: Int? = nil
     ) {
         self.sdp = sdp
@@ -40,7 +38,6 @@ struct MediaTransportOfferOptions {
         self.audio = audio
         self.hostIPs = hostIPs
         self.direct = direct
-        self.traceEventLogPath = traceEventLogPath
         self.fixedBenchmarkBitrateBps = fixedBenchmarkBitrateBps
     }
 }

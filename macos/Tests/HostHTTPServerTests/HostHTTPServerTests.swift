@@ -307,6 +307,7 @@ final class HostHTTPServerTests: XCTestCase {
         let session = URLSession(configuration: .ephemeral)
         defer { session.invalidateAndCancel() }
         let (file, response) = try await session.download(from: URL(string: "\(origin)/api/files/download?token=known")!)
+        defer { try? FileManager.default.removeItem(at: file) }
         let http = try XCTUnwrap(response as? HTTPURLResponse)
         XCTAssertEqual(http.statusCode, 200)
         XCTAssertEqual(http.value(forHTTPHeaderField: "Content-Type"), "application/octet-stream")

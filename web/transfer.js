@@ -98,10 +98,12 @@ async function collectDroppedItems(entries, fallbackFiles) {
   return { items, topLevelNames };
 }
 
-export function installTransfer({ stage, zoom, getCurrent, getDisplay, getHostName }) {
+export function installTransfer({ stage, zoom, getCurrent, getDisplay, getHostName, restoreStageFocus }) {
   let toastTimer = null;
   let toastHideTimer = null;
   let stageInteractionSeq = 0;
+  let surfaceOpen = false;
+  let surfaceCleanup = null;
 
   const noteStageInteraction = () => {
     stageInteractionSeq++;
@@ -110,20 +112,38 @@ export function installTransfer({ stage, zoom, getCurrent, getDisplay, getHostNa
   stage?.addEventListener?.('keydown', noteStageInteraction, { capture: true, passive: true });
   stage?.addEventListener?.('wheel', noteStageInteraction, { capture: true, passive: true });
 
-  function hideTransferToast() {
+  function clearClipboardSurface() {
+    if (surfaceCleanup) {
+      const cleanup = surfaceCleanup;
+      surfaceCleanup = null;
+      cleanup();
+    }
+    surfaceOpen = false;
+    $('transferToast')?.classList?.remove('clipboard-surface');
+  }
+
+  const restoreToastFocus = () => restoreStageFocus?.($('transferToast'));
+
+  function hideTransferToast({ restoreFocus = false } = {}) {
+    const active = document.activeElement;
+    const toast = $('transferToast');
+    const hadToastFocus = Boolean(restoreFocus && active && toast?.contains?.(active));
+    clearClipboardSurface();
     clearTimeout(toastTimer);
     clearTimeout(toastHideTimer);
-    const toast = $('transferToast');
-    if (toast.hidden) return;
-    toast.classList.remove('visible');
-    toastHideTimer = setTimeout(() => {
-      toast.hidden = true;
-      $('transferToastAction').hidden = true;
-      $('transferToastAction').onclick = null;
-    }, 230);
+    if (!toast.hidden) {
+      toast.classList.remove('visible');
+      toastHideTimer = setTimeout(() => {
+        toast.hidden = true;
+        $('transferToastAction').hidden = true;
+        $('transferToastAction').onclick = null;
+      }, 230);
+    }
+    if (hadToastFocus) restoreToastFocus();
   }
 
   function showTransferToast(text, { actionLabel, onAction, autoHideMs } = {}) {
+    clearClipboardSurface();
     clearTimeout(toastTimer);
     clearTimeout(toastHideTimer);
     $('transferToastText').textContent = text;
@@ -149,9 +169,106 @@ export function installTransfer({ stage, zoom, getCurrent, getDisplay, getHostNa
     }
   }
 
-  $('transferToastDismiss').onclick = () => hideTransferToast();
+  function showClipboardSurface({ mode, label, text = '', placeholder = '', onCopied, onPaste, onClose } = {}) {
+    clearClipboardSurface();
+    clearTimeout(toastTimer);
+    clearTimeout(toastHideTimer);
+    const toast = $('transferToast');
+    const dismiss = $('transferToastDismiss');
+    $('transferToastText').textContent = label || '';
+    const action = $('transferToastAction');
+    action.hidden = true;
+    action.onclick = null;
 
-  const clipboard = installClipboard({ getCurrent, getHostName, showTransferToast, hideTransferToast });
+    const isCopy = mode === 'copy';
+    const field = document.createElement(isCopy ? 'textarea' : 'div');
+    const onKey = (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        hideTransferToast();
+        onClose?.();
+      }
+    };
+    if (isCopy) {
+      field.className = 'toastClipField';
+      field.rows = 2;
+      field.readOnly = true;
+      field.setAttribute?.('readonly', '');
+      field.value = text;
+      const onCopy = (e) => {
+        const start = typeof field.selectionStart === 'number' ? field.selectionStart : 0;
+        const end = typeof field.selectionEnd === 'number' ? field.selectionEnd : field.value.length;
+        const selectedText = end > start ? field.value.slice(start, end) : field.value;
+        if (e?.clipboardData?.setData) {
+          e.clipboardData.setData('text/plain', selectedText);
+          e.preventDefault?.();
+          onCopied?.();
+        } else {
+          setTimeout(() => onCopied?.(), 0);
+        }
+      };
+      field.addEventListener?.('copy', onCopy);
+      field.addEventListener?.('keydown', onKey);
+      surfaceCleanup = () => {
+        field.removeEventListener?.('copy', onCopy);
+        field.removeEventListener?.('keydown', onKey);
+        field.value = '';
+        field.remove?.();
+      };
+    } else {
+      field.className = 'toastClipField toastPasteField';
+      field.contentEditable = 'true';
+      field.setAttribute?.('contenteditable', 'true');
+      field.setAttribute?.('role', 'textbox');
+      if (placeholder) field.dataset.placeholder = placeholder;
+      const onPasteEvent = (e) => {
+        e.preventDefault();
+        const dt = e.clipboardData;
+        field.textContent = '';
+        onPaste?.(dt);
+      };
+      field.addEventListener?.('paste', onPasteEvent);
+      field.addEventListener?.('keydown', onKey);
+      surfaceCleanup = () => {
+        field.removeEventListener?.('paste', onPasteEvent);
+        field.removeEventListener?.('keydown', onKey);
+        field.textContent = '';
+        field.remove?.();
+      };
+    }
+
+    if (typeof toast.insertBefore === 'function' && dismiss) {
+      toast.insertBefore(field, dismiss);
+    } else {
+      toast.append(field);
+    }
+    surfaceOpen = true;
+    toast.classList.add('clipboard-surface');
+    if (toast.hidden) {
+      toast.hidden = false;
+      void toast.offsetWidth;
+    }
+    toast.classList.add('visible');
+    field.focus?.({ preventScroll: true });
+    if (isCopy) {
+      field.select?.();
+      field.setSelectionRange?.(0, text.length);
+    }
+  }
+
+  $('transferToastDismiss').onclick = () => {
+    hideTransferToast({ restoreFocus: true });
+    restoreToastFocus();
+  };
+
+  const clipboard = installClipboard({
+    getCurrent,
+    getHostName,
+    showTransferToast,
+    hideTransferToast,
+    showClipboardSurface,
+    restoreStageFocus: restoreToastFocus,
+  });
   const enqueueDropJob = createTransferQueue(showTransferToast, (files, autoPaste) =>
     clipboard.commitDroppedFiles(files, autoPaste, stageInteractionSeq));
 
@@ -535,7 +652,8 @@ export function installTransfer({ stage, zoom, getCurrent, getDisplay, getHostNa
     showToast: (text, opts) =>
       showTransferToast(text, typeof opts === 'number' ? { autoHideMs: opts } : (opts || {})),
     hideToast: hideTransferToast,
-    hasActionToast: () => !$('transferToast').hidden && !$('transferToastAction').hidden,
+    resetSession: clipboard.resetSession,
+    hasActionToast: () => !$('transferToast').hidden && (!$('transferToastAction').hidden || surfaceOpen),
     syncClipboardBeforePaste: clipboard.syncClipboardBeforePaste,
     noteRemoteClipboardAction: clipboard.noteRemoteClipboardAction,
     handleRemoteMessage: clipboard.handleRemoteMessage,

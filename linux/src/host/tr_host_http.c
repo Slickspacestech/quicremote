@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define TR_AUTH_MAX_FAILS            10
+#define TR_AUTH_MAX_FAILS            5
 #define TR_AUTH_WINDOW_MS            60000ULL
 
 static bool is_loopback_ip(const char *ip) {
@@ -64,27 +64,63 @@ static bool is_tailnet_ip(const char *ip) {
     return false;
 }
 
-static bool auth_is_rate_limited(tr_host_t *host, const char *ip) {
+static void prune_global_auth_fails_locked(tr_host_t *host, uint64_t now) {
+    int keep = 0;
+    for (int i = 0; i < host->global_auth_fail_count; ++i) {
+        if (now - host->global_auth_fails[i] < TR_AUTH_WINDOW_MS) {
+            host->global_auth_fails[keep++] = host->global_auth_fails[i];
+        }
+    }
+    host->global_auth_fail_count = keep;
+}
+
+static int auth_rate_limit_retry_after(tr_host_t *host, const char *ip) {
     uint64_t now = tr_host_now_ms();
-    bool limited = false;
+    int retry_after = 0;
     pthread_mutex_lock(&host->mu);
+    prune_global_auth_fails_locked(host, now);
+    if (host->global_auth_fail_count >= TR_AUTH_MAX_FAILS) {
+        uint64_t elapsed = now - host->global_auth_fails[0];
+        uint64_t rem = (elapsed < TR_AUTH_WINDOW_MS) ? (TR_AUTH_WINDOW_MS - elapsed) : 1000ULL;
+        retry_after = (int)((rem + 999ULL) / 1000ULL);
+    }
     for (int i = 0; i < TR_MAX_AUTH_TRACK; ++i) {
         if (host->auth_fails[i].ip[0] && strcmp(host->auth_fails[i].ip, ip) == 0) {
-            if (now - host->auth_fails[i].window_start_ms > TR_AUTH_WINDOW_MS) {
+            if (now - host->auth_fails[i].window_start_ms >= TR_AUTH_WINDOW_MS) {
                 host->auth_fails[i].fails = 0;
             } else if (host->auth_fails[i].fails >= TR_AUTH_MAX_FAILS) {
-                limited = true;
+                uint64_t elapsed = now - host->auth_fails[i].window_start_ms;
+                uint64_t rem = (elapsed < TR_AUTH_WINDOW_MS) ? (TR_AUTH_WINDOW_MS - elapsed) : 1000ULL;
+                int peer_retry = (int)((rem + 999ULL) / 1000ULL);
+                if (peer_retry > retry_after) retry_after = peer_retry;
             }
             break;
         }
     }
     pthread_mutex_unlock(&host->mu);
-    return limited;
+    if (retry_after > 60) retry_after = 60;
+    return retry_after;
+}
+
+#define TR_CLEAR_AUTH_COOKIE_HDR "Set-Cookie: tr_auth=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0\r\n"
+
+static void auth_send_rate_limited(tailhttp_conn_t *conn, int retry_after, bool clear_cookie) {
+    if (retry_after < 1) retry_after = 1;
+    char extra[160];
+    snprintf(extra, sizeof(extra), "Retry-After: %d\r\n%s",
+             retry_after, clear_cookie ? TR_CLEAR_AUTH_COOKIE_HDR : "");
+    static const char body[] =
+        "{\"error\":\"Too many failed attempts. Try again in a minute.\",\"authRequired\":true}";
+    tailhttp_send_json(conn, 429, body, sizeof(body) - 1, extra);
 }
 
 static void auth_record_failure(tr_host_t *host, const char *ip) {
     uint64_t now = tr_host_now_ms();
     pthread_mutex_lock(&host->mu);
+    prune_global_auth_fails_locked(host, now);
+    if (host->global_auth_fail_count < (int)(sizeof(host->global_auth_fails) / sizeof(host->global_auth_fails[0]))) {
+        host->global_auth_fails[host->global_auth_fail_count++] = now;
+    }
     int slot = -1;
     for (int i = 0; i < TR_MAX_AUTH_TRACK; ++i) {
         if (host->auth_fails[i].ip[0] && strcmp(host->auth_fails[i].ip, ip) == 0) {
@@ -95,7 +131,7 @@ static void auth_record_failure(tr_host_t *host, const char *ip) {
     }
     if (slot < 0) slot = 0;
     auth_fail_entry_t *e = &host->auth_fails[slot];
-    if (strcmp(e->ip, ip) != 0 || now - e->window_start_ms > TR_AUTH_WINDOW_MS) {
+    if (strcmp(e->ip, ip) != 0 || now - e->window_start_ms >= TR_AUTH_WINDOW_MS) {
         snprintf(e->ip, sizeof(e->ip), "%s", ip);
         e->fails = 1;
         e->window_start_ms = now;
@@ -107,6 +143,7 @@ static void auth_record_failure(tr_host_t *host, const char *ip) {
 
 static void auth_clear_failures(tr_host_t *host, const char *ip) {
     pthread_mutex_lock(&host->mu);
+    host->global_auth_fail_count = 0;
     for (int i = 0; i < TR_MAX_AUTH_TRACK; ++i) {
         if (host->auth_fails[i].ip[0] && strcmp(host->auth_fails[i].ip, ip) == 0) {
             host->auth_fails[i].ip[0] = '\0';
@@ -117,18 +154,9 @@ static void auth_clear_failures(tr_host_t *host, const char *ip) {
     pthread_mutex_unlock(&host->mu);
 }
 
-static bool is_direct_cookie_valid(tr_host_t *host, const tailhttp_req_t *req, uint64_t *auth_gen_out) {
-    char cookie[128] = {0};
-    if (!tailhttp_cookie(req, "tr_auth", cookie, sizeof(cookie))) return false;
-    char token_copy[65] = {0};
-    uint64_t gen = 0;
-    pthread_mutex_lock(&host->mu);
-    snprintf(token_copy, sizeof(token_copy), "%s", host->direct_token);
-    gen = host->direct_auth_gen;
-    pthread_mutex_unlock(&host->mu);
-    if (!tailhttp_const_time_eq(cookie, token_copy)) return false;
-    if (auth_gen_out) *auth_gen_out = gen;
-    return true;
+static void auth_clear_all_failures_locked(tr_host_t *host) {
+    memset(host->auth_fails, 0, sizeof(host->auth_fails));
+    host->global_auth_fail_count = 0;
 }
 
 static bool host_is_streaming(const tailhttp_req_t *req, void *userdata) {
@@ -186,7 +214,11 @@ static void handle_direct_control(tr_host_t *host, tailhttp_conn_t *conn, const 
     pthread_mutex_unlock(&host->mu);
 
     if (want_rotate) {
-        tr_host_generate_random_hex(cand_tok, 16);
+        if (tr_host_generate_direct_token(cand_tok, sizeof(cand_tok)) != 0) {
+            pthread_mutex_unlock(&host->direct_ctrl_mu);
+            tailhttp_send_error(conn, 500, "Failed to generate Direct Network token.", NULL, false);
+            return;
+        }
     }
 
     uint16_t target_port = has_port ? parsed_port : prev_port;
@@ -248,6 +280,7 @@ static void handle_direct_control(tr_host_t *host, tailhttp_conn_t *conn, const 
         host->direct_error[0] = '\0';
     }
     if (want_rotate || port_changed || (has_enabled && !want_enabled)) {
+        auth_clear_all_failures_locked(host);
         host->direct_auth_gen++;
         for (int i = 0; i < TR_MAX_SESSIONS; ++i) {
             tr_session_t *s = host->sessions[i];
@@ -349,19 +382,55 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
 
     /* Direct Network authentication */
     uint64_t direct_auth_gen = 0;
+    bool direct_cookie_auth = false;
+    bool clear_stale_cookie = false;
     if (is_direct_req) {
+        if (strcmp(req->method, "GET") == 0 &&
+            (strncmp(req->path, "/T/", 3) == 0 || strncmp(req->path, "/t/", 3) == 0)) {
+            const char *ptok = req->path + 3;
+            if (ptok[0] && strchr(ptok, '/') == NULL) {
+                int retry_after = auth_rate_limit_retry_after(host, req->peer_ip);
+                if (retry_after > 0) {
+                    auth_send_rate_limited(conn, retry_after, false);
+                    return;
+                }
+                char cur_tok[65] = {0};
+                pthread_mutex_lock(&host->mu);
+                snprintf(cur_tok, sizeof(cur_tok), "%s", host->direct_token);
+                pthread_mutex_unlock(&host->mu);
+                if (tr_host_direct_token_matches(ptok, cur_tok)) {
+                    auth_clear_failures(host, req->peer_ip);
+                    char hdr[320];
+                    snprintf(hdr, sizeof(hdr),
+                             "Location: /\r\n"
+                             "Cache-Control: no-store\r\n"
+                             "Referrer-Policy: no-referrer\r\n"
+                             "X-Frame-Options: DENY\r\n"
+                             "Set-Cookie: tr_auth=%s; HttpOnly; SameSite=Lax; Path=/\r\n",
+                             cur_tok);
+                    tailhttp_send_bytes(conn, 302, "text/plain", "", 0, hdr);
+                    return;
+                }
+                auth_record_failure(host, req->peer_ip);
+                tailhttp_send_bytes(conn, 302, "text/plain", "", 0,
+                                    "Location: /\r\nCache-Control: no-store\r\nX-Frame-Options: DENY\r\n");
+                return;
+            }
+        }
+
         char qtok[128] = {0};
         if (strcmp(req->method, "GET") == 0 && strncmp(req->path, "/api/", 5) != 0 &&
             tailhttp_query_param(req, "token", qtok, sizeof(qtok)) && qtok[0]) {
-            if (auth_is_rate_limited(host, req->peer_ip)) {
-                tailhttp_send_error(conn, 429, "Too many failed attempts. Try again in a minute.", NULL, true);
+            int retry_after = auth_rate_limit_retry_after(host, req->peer_ip);
+            if (retry_after > 0) {
+                auth_send_rate_limited(conn, retry_after, false);
                 return;
             }
             char cur_tok[65] = {0};
             pthread_mutex_lock(&host->mu);
             snprintf(cur_tok, sizeof(cur_tok), "%s", host->direct_token);
             pthread_mutex_unlock(&host->mu);
-            if (tailhttp_const_time_eq(qtok, cur_tok)) {
+            if (tr_host_direct_token_matches(qtok, cur_tok)) {
                 auth_clear_failures(host, req->peer_ip);
                 char cookie_hdr[256];
                 snprintf(cookie_hdr, sizeof(cookie_hdr),
@@ -376,8 +445,9 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
         }
 
         if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/api/auth") == 0) {
-            if (auth_is_rate_limited(host, req->peer_ip)) {
-                tailhttp_send_error(conn, 429, "Too many failed attempts. Try again in a minute.", NULL, true);
+            int retry_after = auth_rate_limit_retry_after(host, req->peer_ip);
+            if (retry_after > 0) {
+                auth_send_rate_limited(conn, retry_after, false);
                 return;
             }
             tr_jv_t *body = tr_json_parse(req->body ? req->body : "", req->body_len);
@@ -386,7 +456,7 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
             pthread_mutex_lock(&host->mu);
             snprintf(cur_tok, sizeof(cur_tok), "%s", host->direct_token);
             pthread_mutex_unlock(&host->mu);
-            bool valid = tailhttp_const_time_eq(tok, cur_tok);
+            bool valid = tr_host_direct_token_matches(tok, cur_tok);
             tr_json_free(body);
             if (!valid) {
                 auth_record_failure(host, req->peer_ip);
@@ -402,8 +472,40 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
             return;
         }
 
-        if (strncmp(req->path, "/api/", 5) == 0 && !is_direct_cookie_valid(host, req, &direct_auth_gen)) {
-            tailhttp_send_error(conn, 401, "Authentication required.", NULL, true);
+        char cookie_val[128] = {0};
+        if (tailhttp_cookie(req, "tr_auth", cookie_val, sizeof(cookie_val))) {
+            int retry_after = auth_rate_limit_retry_after(host, req->peer_ip);
+            if (retry_after > 0) {
+                auth_send_rate_limited(conn, retry_after, false);
+                return;
+            }
+            char cur_tok[65] = {0};
+            uint64_t gen = 0;
+            pthread_mutex_lock(&host->mu);
+            snprintf(cur_tok, sizeof(cur_tok), "%s", host->direct_token);
+            gen = host->direct_auth_gen;
+            pthread_mutex_unlock(&host->mu);
+            if (cur_tok[0] && tailhttp_const_time_eq(cookie_val, cur_tok)) {
+                direct_cookie_auth = true;
+                direct_auth_gen = gen;
+            } else {
+                auth_record_failure(host, req->peer_ip);
+                retry_after = auth_rate_limit_retry_after(host, req->peer_ip);
+                if (retry_after > 0) {
+                    auth_send_rate_limited(conn, retry_after, true);
+                    return;
+                }
+                clear_stale_cookie = true;
+            }
+        }
+
+        if (strncmp(req->path, "/api/", 5) == 0 && !direct_cookie_auth) {
+            if (clear_stale_cookie) {
+                static const char unauth[] = "{\"error\":\"Authentication required.\",\"authRequired\":true}";
+                tailhttp_send_json(conn, 401, unauth, sizeof(unauth) - 1, TR_CLEAR_AUTH_COOKIE_HDR);
+            } else {
+                tailhttp_send_error(conn, 401, "Authentication required.", NULL, true);
+            }
             return;
         }
     }
@@ -470,7 +572,7 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
     }
 
     if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/api/files/download") == 0) {
-        tr_host_handle_download(host, conn, req);
+        tailhttp_send_error(conn, 404, "File is no longer available.", NULL, false);
         return;
     }
 
@@ -482,8 +584,11 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
     /* SPA entry points & static web/ assets */
     if (strcmp(req->path, "/") == 0 || strcmp(req->path, "/index.html") == 0 ||
         strncmp(req->path, "/display/", 9) == 0) {
-        bool allow_inline = !is_direct_req || is_direct_cookie_valid(host, req, NULL);
-        tr_host_handle_index_html(host, conn, req, is_direct_req, allow_inline, NULL);
+        bool allow_inline = !is_direct_req || direct_cookie_auth;
+        const char *extra = clear_stale_cookie
+            ? "Cache-Control: no-store\r\n" TR_CLEAR_AUTH_COOKIE_HDR
+            : NULL;
+        tr_host_handle_index_html(host, conn, req, is_direct_req, allow_inline, extra);
         return;
     }
 

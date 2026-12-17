@@ -378,8 +378,7 @@ static void wake_capture_thread(tr_capture_t *cap) {
 }
 
 tr_capture_t *tr_capture_create(const char *display_id, int target_fps,
-                                tr_frame_cb on_frame, tr_cursor_cb on_cursor,
-                                void *userdata) {
+                                tr_frame_cb on_frame, void *userdata) {
     if (!on_frame) {
         return NULL;
     }
@@ -410,7 +409,6 @@ tr_capture_t *tr_capture_create(const char *display_id, int target_fps,
     }
     cap->target_fps = target_fps > 0 ? target_fps : 60;
     cap->on_frame   = on_frame;
-    cap->on_cursor  = on_cursor;
     cap->userdata   = userdata;
     atomic_init(&cap->active, false);
     atomic_init(&cap->is_headless, is_headless_display_id(cap->display_id));

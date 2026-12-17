@@ -441,15 +441,6 @@ static bool build_ai_terminal_argv(const char *prompt, const char *argv[8],
     return true;
 }
 
-static bool launch_ai_terminal_cli(const char *prompt, char *out_cli, size_t cli_cap) {
-    const char *argv[8];
-    const char *cli = NULL;
-    if (!build_ai_terminal_argv(prompt, argv, &cli)) return false;
-    if (tr_proc_spawn_detached(argv, NULL) != 0) return false;
-    if (out_cli && cli_cap > 0) snprintf(out_cli, cli_cap, "%s", cli);
-    return true;
-}
-
 static pid_t spawn_ai_terminal_cli_async(const char *prompt, char *out_cli, size_t cli_cap) {
     const char *argv[8];
     const char *cli = NULL;
@@ -464,17 +455,6 @@ static pid_t spawn_ai_terminal_cli_async(const char *prompt, char *out_cli, size
 
     if (out_cli && cli_cap > 0) snprintf(out_cli, cli_cap, "%s", cli);
     return pid;
-}
-
-int tr_omarchy_launch_ai_fix(const char *prompt, char *out_cli, size_t cli_cap) {
-    if (out_cli && cli_cap > 0) out_cli[0] = '\0';
-    if (!prompt || !*prompt) return -1;
-
-    bool copied = tr_omarchy_copy_text(prompt);
-    if (launch_ai_terminal_cli(prompt, out_cli, cli_cap)) {
-        return 1;
-    }
-    return copied ? 0 : -1;
 }
 
 int tr_omarchy_launch_ai_fix_async(const char *prompt, char *out_cli, size_t cli_cap,

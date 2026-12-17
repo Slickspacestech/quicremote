@@ -147,6 +147,14 @@ typedef struct {
     bool wake_is_err;
     int wake_evfd;
 
+    /* Async update launcher worker */
+    pthread_t update_thread;
+    pthread_mutex_t update_mu;
+    bool update_mu_init;
+    bool update_thread_active;
+    bool update_done;
+    char update_toast[96];
+
     /* Non-blocking wl-copy / AI helper child watchers */
     struct {
         pid_t pid;
@@ -180,6 +188,8 @@ void tr_panel_poll_pending_clips(tr_wl_panel_t *p, int64_t now, bool *any_pendin
 void tr_panel_cleanup_pending_clips(tr_wl_panel_t *p);
 void tr_panel_poll_wake_result(tr_wl_panel_t *p, int64_t now);
 void tr_panel_cleanup_wake(tr_wl_panel_t *p);
+void tr_panel_poll_update_result(tr_wl_panel_t *p);
+void tr_panel_cleanup_update(tr_wl_panel_t *p);
 void tr_panel_action_copy_url(tr_wl_panel_t *p);
 void tr_panel_action_copy_direct_url(tr_wl_panel_t *p);
 void tr_panel_relayout(tr_wl_panel_t *p);

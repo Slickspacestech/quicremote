@@ -294,11 +294,12 @@ void tr_panel_compute_layout(int w, int h, const tr_panel_state_t *st, tr_layout
     if (peers_h < 72.0) peers_h = 72.0;
     l->peers_card = (tr_rect_t){ m, peers_y, cw, peers_h };
 
-    /* 5. Footer controls: Left version button | Right Launch at Login checkbox */
+    /* 5. Footer controls: Left version or update pill | Right Launch at Login checkbox */
+    bool has_update = (st && st->update_available && st->update_latest[0]);
     l->footer_version = (tr_rect_t){
-        m - 6.0,
+        has_update ? m : (m - 6.0),
         l->footer.y + ((double)TR_FOOTER_H - 24.0) * 0.5,
-        88.0, 24.0
+        has_update ? 132.0 : 88.0, 24.0
     };
     double login_w = 114.0;
     l->launch_login_hit = (tr_rect_t){
@@ -411,7 +412,9 @@ tr_hit_t tr_panel_hit_test(const tr_layout_t *l, const tr_panel_state_t *st,
     }
 
     if (rect_contains(l->footer_version, x, y)) {
-        h.kind = TR_HIT_FOOTER_VERSION;
+        h.kind = (st->update_available && st->update_latest[0])
+                     ? TR_HIT_FOOTER_UPDATE
+                     : TR_HIT_FOOTER_VERSION;
         return h;
     }
     if (rect_contains(l->launch_login_hit, x, y)) {

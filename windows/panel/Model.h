@@ -24,7 +24,7 @@ struct Peer {
     bool operator==(const Peer &) const = default;
 };
 struct DirectAddress {
-    std::wstring label, url, shareUrl;
+    std::wstring label, url, shareUrl, qrUrl;
 };
 struct Snapshot {
     std::wstring name, networkError, url;
@@ -178,6 +178,7 @@ inline Snapshot fetch(std::optional<bool> setting) {
                 wide(a.str("label")),
                 wide(a.str("url")),
                 wide(a.str("shareUrl")),
+                wide(a.str("qrUrl")),
             });
         });
     }

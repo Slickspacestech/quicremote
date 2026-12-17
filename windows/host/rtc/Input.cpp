@@ -9,6 +9,8 @@
 namespace tv {
 namespace {
 constexpr uint8_t kPauseSlot = 0x45u;
+constexpr uint8_t kHangulSlot = 0x7Fu;
+constexpr uint8_t kHanjaSlot = 0xFFu;
 
 void syncDesktop(bool force = false) {
     thread_local auto lastSync = std::chrono::steady_clock::time_point{};
@@ -23,7 +25,7 @@ void syncDesktop(bool force = false) {
 
 // Encodes an IBM PC AT Set-1 physical scan code in 1 byte (0 = unmapped):
 // bits 0..6 = scan code (0x01..0x7E), bit 7 (0x80) = extended E0 prefix.
-// Reserved slot 0x45 (unused by NumLock, which is extended 0xC5) maps to VK_PAUSE.
+// Reserved slots 0x45 (unused by NumLock, which is extended 0xC5), 0x7F, and 0xFF map to VK_PAUSE, VK_HANGUL, and VK_HANJA.
 uint8_t scanCode(std::string_view code) {
     if (code.size() == 4 && code.starts_with("Key") && code[3] >= 'A' && code[3] <= 'Z') {
         static constexpr uint8_t kLetterScans[26] = {
@@ -64,10 +66,14 @@ uint8_t scanCode(std::string_view code) {
         {"Slash", 0x35}, {"ShiftRight", 0x36}, {"NumpadMultiply", 0x37}, {"AltLeft", 0x38},
         {"Space", 0x39}, {"CapsLock", 0x3A}, {"Pause", kPauseSlot}, {"ScrollLock", 0x46},
         {"NumpadSubtract", 0x4A}, {"NumpadAdd", 0x4E}, {"NumpadDecimal", 0x53},
-        {"IntlBackslash", 0x56}, {"NumpadEqual", 0x59}, {"IntlRo", 0x73}, {"IntlYen", 0x7D},
-        {"NumpadComma", 0x7E},
+        {"IntlBackslash", 0x56}, {"NumpadEqual", 0x59}, {"KanaMode", 0x70}, {"IntlRo", 0x73},
+        {"Convert", 0x79}, {"NonConvert", 0x7B}, {"IntlYen", 0x7D}, {"NumpadComma", 0x7E},
+        {"Lang1", kHangulSlot}, {"Lang2", kHanjaSlot},
         // Extended (E0-prefixed) keys: bit 7 set
-        {"NumpadEnter", 0x9C}, {"ControlRight", 0x9D}, {"NumpadDivide", 0xB5},
+        {"MediaTrackPrevious", 0x90}, {"MediaTrackNext", 0x99}, {"NumpadEnter", 0x9C},
+        {"ControlRight", 0x9D}, {"AudioVolumeMute", 0xA0}, {"MediaPlayPause", 0xA2},
+        {"MediaStop", 0xA4}, {"AudioVolumeDown", 0xAE}, {"AudioVolumeUp", 0xB0},
+        {"NumpadDivide", 0xB5},
         {"PrintScreen", 0xB7}, {"AltRight", 0xB8}, {"NumLock", 0xC5}, {"Home", 0xC7},
         {"ArrowUp", 0xC8}, {"PageUp", 0xC9}, {"ArrowLeft", 0xCB}, {"ArrowRight", 0xCD},
         {"End", 0xCF}, {"ArrowDown", 0xD0}, {"PageDown", 0xD1}, {"Insert", 0xD2},
@@ -135,8 +141,8 @@ void Input::mouseButton(uint8_t button, bool down) {
 void Input::sendKey(uint8_t encoded, bool up) {
     INPUT e{};
     e.type = INPUT_KEYBOARD;
-    if (encoded == kPauseSlot) {
-        e.ki.wVk = VK_PAUSE;
+    if (encoded == kPauseSlot || encoded == kHangulSlot || encoded == kHanjaSlot) {
+        e.ki.wVk = encoded == kPauseSlot ? VK_PAUSE : (encoded == kHangulSlot ? VK_HANGUL : VK_HANJA);
         e.ki.dwFlags = up ? KEYEVENTF_KEYUP : 0u;
     } else {
         e.ki.wScan = static_cast<WORD>(encoded & 0x7Fu);

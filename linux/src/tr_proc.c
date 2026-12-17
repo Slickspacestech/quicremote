@@ -232,6 +232,40 @@ static int lift_fd_above_stdio(int *fd) {
     return 0;
 }
 
+static int open_cloexec_pipe(int fd[2]) {
+    if (pipe2(fd, O_CLOEXEC) != 0) {
+        return -1;
+    }
+    if (lift_fd_above_stdio(&fd[0]) != 0 || lift_fd_above_stdio(&fd[1]) != 0) {
+        close(fd[0]);
+        close(fd[1]);
+        return -1;
+    }
+    return 0;
+}
+
+static void write_err_fd(int fd, int err) {
+    ssize_t ign = write(fd, &err, sizeof(err));
+    (void)ign;
+}
+
+static ssize_t read_err_fd(int fd, int *out_err) {
+    ssize_t rn;
+    do {
+        rn = read(fd, out_err, sizeof(*out_err));
+    } while (rn < 0 && errno == EINTR);
+    return rn;
+}
+
+static void redirect_devnull(bool redir_stdout, bool redir_stderr) {
+    int dn = open("/dev/null", O_RDWR);
+    if (dn < 0) return;
+    if (dn != STDIN_FILENO) (void)dup2(dn, STDIN_FILENO);
+    if (redir_stdout && dn != STDOUT_FILENO) (void)dup2(dn, STDOUT_FILENO);
+    if (redir_stderr && dn != STDERR_FILENO) (void)dup2(dn, STDERR_FILENO);
+    if (dn > 2) close(dn);
+}
+
 void tr_proc_close_fds_from(int min_fd) {
     close_fds_from_except(min_fd, -1, 0);
 }
@@ -295,56 +329,32 @@ static void terminate_and_reap(pid_t pid) {
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
 }
 
-int tr_proc_capture(const char *const *argv,
-                    int timeout_ms,
-                    size_t max_bytes,
-                    bool merge_stderr,
-                    char **out_buf,
-                    size_t *out_len,
-                    int *out_exit_code) {
-    if (out_buf) {
-        *out_buf = NULL;
-    }
-    if (out_len) {
-        *out_len = 0;
-    }
-    if (out_exit_code) {
-        *out_exit_code = -1;
-    }
-    if (!argv || !argv[0] || !argv[0][0]) {
-        return -1;
-    }
+int tr_proc_capture_cancellable(const char *const *argv,
+                                int timeout_ms,
+                                size_t max_bytes,
+                                bool merge_stderr,
+                                const atomic_bool *stop_flag,
+                                char **out_buf,
+                                size_t *out_len,
+                                int *out_exit_code) {
+    if (out_buf) *out_buf = NULL;
+    if (out_len) *out_len = 0;
+    if (out_exit_code) *out_exit_code = -1;
+    if (!argv || !argv[0] || !argv[0][0]) return -1;
+    if (stop_flag && atomic_load(stop_flag)) return -1;
 
-    if (timeout_ms <= 0) {
-        timeout_ms = TR_PROC_DEFAULT_TIMEOUT_MS;
-    }
-    if (max_bytes == 0) {
-        max_bytes = TR_PROC_DEFAULT_MAX_BYTES;
-    }
+    if (timeout_ms <= 0) timeout_ms = TR_PROC_DEFAULT_TIMEOUT_MS;
+    if (max_bytes == 0) max_bytes = TR_PROC_DEFAULT_MAX_BYTES;
     if (max_bytes == SIZE_MAX) {
         errno = EINVAL;
         return -1;
     }
 
     int pfd[2];
-    if (pipe2(pfd, O_CLOEXEC) != 0) {
-        return -1;
-    }
-    if (lift_fd_above_stdio(&pfd[0]) != 0 || lift_fd_above_stdio(&pfd[1]) != 0) {
-        close(pfd[0]);
-        close(pfd[1]);
-        return -1;
-    }
+    if (open_cloexec_pipe(pfd) != 0) return -1;
 
     int epfd[2];
-    if (pipe2(epfd, O_CLOEXEC) != 0) {
-        close(pfd[0]);
-        close(pfd[1]);
-        return -1;
-    }
-    if (lift_fd_above_stdio(&epfd[0]) != 0 || lift_fd_above_stdio(&epfd[1]) != 0) {
-        close(epfd[0]);
-        close(epfd[1]);
+    if (open_cloexec_pipe(epfd) != 0) {
         close(pfd[0]);
         close(pfd[1]);
         return -1;
@@ -363,37 +373,15 @@ int tr_proc_capture(const char *const *argv,
 
     if (pid == 0) {
         close(epfd[0]);
-        int devnull = open("/dev/null", O_RDWR);
-        if (devnull >= 0) {
-            if (devnull != STDIN_FILENO) {
-                (void)dup2(devnull, STDIN_FILENO);
-            }
-            if (!merge_stderr && devnull != STDERR_FILENO) {
-                (void)dup2(devnull, STDERR_FILENO);
-            }
-            if (devnull > 2) {
-                close(devnull);
-            }
-        }
-        if (dup2(pfd[1], STDOUT_FILENO) < 0) {
-            int err = errno ? errno : EIO;
-            ssize_t ign = write(epfd[1], &err, sizeof(err));
-            (void)ign;
-            close(epfd[1]);
-            _exit(126);
-        }
-        if (merge_stderr && dup2(pfd[1], STDERR_FILENO) < 0) {
-            int err = errno ? errno : EIO;
-            ssize_t ign = write(epfd[1], &err, sizeof(err));
-            (void)ign;
+        redirect_devnull(false, !merge_stderr);
+        if (dup2(pfd[1], STDOUT_FILENO) < 0 || (merge_stderr && dup2(pfd[1], STDERR_FILENO) < 0)) {
+            write_err_fd(epfd[1], errno ? errno : EIO);
             close(epfd[1]);
             _exit(126);
         }
         close_fds_from_except(3, epfd[1], fd_upper);
         execvp(argv[0], (char *const *)argv);
-        int err = errno ? errno : ENOENT;
-        ssize_t ign = write(epfd[1], &err, sizeof(err));
-        (void)ign;
+        write_err_fd(epfd[1], errno ? errno : ENOENT);
         close(epfd[1]);
         _exit(127);
     }
@@ -419,13 +407,18 @@ int tr_proc_capture(const char *const *argv,
     bool abort_child = false;
 
     for (;;) {
+        if (stop_flag && atomic_load(stop_flag)) {
+            abort_child = true;
+            break;
+        }
         int64_t rem = deadline - proc_monotonic_ms();
         if (rem <= 0) {
             abort_child = true;
             break;
         }
+        int poll_ms = (stop_flag && rem > 50) ? 50 : (int)rem;
         struct pollfd pf = { .fd = pfd[0], .events = POLLIN, .revents = 0 };
-        int pr = poll(&pf, 1, (int)rem);
+        int pr = poll(&pf, 1, poll_ms);
         if (pr < 0) {
             if (errno == EINTR) {
                 continue;
@@ -434,6 +427,9 @@ int tr_proc_capture(const char *const *argv,
             break;
         }
         if (pr == 0) {
+            if (stop_flag) {
+                continue;
+            }
             abort_child = true;
             break;
         }
@@ -502,7 +498,7 @@ int tr_proc_capture(const char *const *argv,
             free(buf);
             return -1;
         }
-        if (proc_monotonic_ms() >= deadline) {
+        if ((stop_flag && atomic_load(stop_flag)) || proc_monotonic_ms() >= deadline) {
             close(epfd[0]);
             terminate_and_reap(pid);
             free(buf);
@@ -512,10 +508,7 @@ int tr_proc_capture(const char *const *argv,
     }
 
     int exec_err = 0;
-    ssize_t rn;
-    do {
-        rn = read(epfd[0], &exec_err, sizeof(exec_err));
-    } while (rn < 0 && errno == EINTR);
+    ssize_t rn = read_err_fd(epfd[0], &exec_err);
     close(epfd[0]);
 
     if (rn == (ssize_t)sizeof(exec_err)) {
@@ -542,6 +535,17 @@ int tr_proc_capture(const char *const *argv,
         *out_exit_code = WEXITSTATUS(status);
     }
     return 0;
+}
+
+int tr_proc_capture(const char *const *argv,
+                    int timeout_ms,
+                    size_t max_bytes,
+                    bool merge_stderr,
+                    char **out_buf,
+                    size_t *out_len,
+                    int *out_exit_code) {
+    return tr_proc_capture_cancellable(argv, timeout_ms, max_bytes, merge_stderr,
+                                       NULL, out_buf, out_len, out_exit_code);
 }
 
 static char **build_envp(const char *const *extra_env_kv) {
@@ -677,7 +681,9 @@ static char **collect_exec_candidates(const char *cmd, const char *path_env, siz
     return cands;
 }
 
-int tr_proc_spawn_detached(const char *const *argv, const char *const *extra_env_kv) {
+int tr_proc_spawn_detached_check(const char *const *argv,
+                                 const char *const *extra_env_kv,
+                                 int early_exit_ms) {
     if (!argv || !argv[0] || !argv[0][0]) {
         return -1;
     }
@@ -716,15 +722,7 @@ int tr_proc_spawn_detached(const char *const *argv, const char *const *extra_env
     }
 
     int epfd[2];
-    if (pipe2(epfd, O_CLOEXEC) != 0) {
-        free(sh_argv);
-        free_candidates(candidates, cand_count);
-        free(envp);
-        return -1;
-    }
-    if (lift_fd_above_stdio(&epfd[0]) != 0 || lift_fd_above_stdio(&epfd[1]) != 0) {
-        close(epfd[0]);
-        close(epfd[1]);
+    if (open_cloexec_pipe(epfd) != 0) {
         free(sh_argv);
         free_candidates(candidates, cand_count);
         free(envp);
@@ -745,34 +743,62 @@ int tr_proc_spawn_detached(const char *const *argv, const char *const *extra_env
 
     if (pid == 0) {
         close(epfd[0]);
+        int cefd[2] = { -1, -1 };
+        if (early_exit_ms > 0 && open_cloexec_pipe(cefd) != 0) {
+            write_err_fd(epfd[1], errno ? errno : EIO);
+            _exit(1);
+        }
+
         pid_t gpid = fork();
         if (gpid < 0) {
             int err = errno ? errno : ECHILD;
-            ssize_t ign = write(epfd[1], &err, sizeof(err));
-            (void)ign;
+            if (cefd[0] >= 0) close(cefd[0]);
+            if (cefd[1] >= 0) close(cefd[1]);
+            write_err_fd(epfd[1], err);
             _exit(1);
         }
         if (gpid > 0) {
+            if (early_exit_ms <= 0) _exit(0);
+            close(cefd[1]);
+            int exec_err = 0;
+            ssize_t en = read_err_fd(cefd[0], &exec_err);
+            close(cefd[0]);
+
+            int st = 0;
+            if (en != 0) {
+                while (waitpid(gpid, &st, 0) < 0 && errno == EINTR) {}
+                write_err_fd(epfd[1], (en == (ssize_t)sizeof(exec_err)) ? exec_err : ENOENT);
+                _exit(0);
+            }
+
+            int64_t deadline = proc_monotonic_ms() + early_exit_ms;
+            struct timespec nap = { .tv_sec = 0, .tv_nsec = 10 * 1000 * 1000 };
+            for (;;) {
+                pid_t r = waitpid(gpid, &st, WNOHANG);
+                if (r == gpid) {
+                    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) write_err_fd(epfd[1], ECHILD);
+                    break;
+                }
+                if (r < 0 && errno != EINTR) {
+                    write_err_fd(epfd[1], errno);
+                    break;
+                }
+                if (proc_monotonic_ms() >= deadline) break;
+                nanosleep(&nap, NULL);
+            }
+            close(epfd[1]);
             _exit(0);
         }
 
-        (void)setsid();
-        int dn = open("/dev/null", O_RDWR);
-        if (dn >= 0) {
-            if (dn != STDIN_FILENO) {
-                (void)dup2(dn, STDIN_FILENO);
-            }
-            if (dn != STDOUT_FILENO) {
-                (void)dup2(dn, STDOUT_FILENO);
-            }
-            if (dn != STDERR_FILENO) {
-                (void)dup2(dn, STDERR_FILENO);
-            }
-            if (dn > 2) {
-                close(dn);
-            }
+        int report_fd = (early_exit_ms > 0) ? cefd[1] : epfd[1];
+        if (early_exit_ms > 0) {
+            close(cefd[0]);
+            close(epfd[1]);
         }
-        close_fds_from_except(3, epfd[1], fd_upper);
+
+        (void)setsid();
+        redirect_devnull(true, true);
+        close_fds_from_except(3, report_fd, fd_upper);
 
         int err = ENOENT;
         if (envp) {
@@ -800,9 +826,8 @@ int tr_proc_spawn_detached(const char *const *argv, const char *const *extra_env
             execvp(argv[0], (char *const *)argv);
             err = errno ? errno : ENOENT;
         }
-        ssize_t ign = write(epfd[1], &err, sizeof(err));
-        (void)ign;
-        close(epfd[1]);
+        write_err_fd(report_fd, err);
+        close(report_fd);
         _exit(127);
     }
 
@@ -815,11 +840,12 @@ int tr_proc_spawn_detached(const char *const *argv, const char *const *extra_env
     while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
 
     int exec_err = 0;
-    ssize_t rn;
-    do {
-        rn = read(epfd[0], &exec_err, sizeof(exec_err));
-    } while (rn < 0 && errno == EINTR);
+    ssize_t rn = read_err_fd(epfd[0], &exec_err);
     close(epfd[0]);
 
     return (WIFEXITED(st) && WEXITSTATUS(st) == 0 && rn == 0) ? 0 : -1;
+}
+
+int tr_proc_spawn_detached(const char *const *argv, const char *const *extra_env_kv) {
+    return tr_proc_spawn_detached_check(argv, extra_env_kv, 0);
 }

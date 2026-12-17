@@ -108,6 +108,7 @@ set(TR_LINUX_SOURCES
   src/host/tr_host_offer.c
   src/host/tr_host_sessions.c
   src/host/tr_host_transfer.c
+  src/host/tr_update.c
   src/capture/tr_capture_hypr.c
   src/capture/tr_capture_displays.c
   src/capture/tr_capture_wayland.c
@@ -121,6 +122,8 @@ set(TR_LINUX_SOURCES
   src/encoder/tr_encoder.c
   src/tr_input_wayland.c
   src/tr_input_keyboard.c
+  src/input/tr_input_xkb.c
+  src/input/tr_input_hypr.c
   src/tr_clipboard_wayland.c
   src/tr_wayland_dnd.c
   src/tr_wayland_dnd_protocol.c
@@ -135,6 +138,7 @@ set(TR_LINUX_SOURCES
   src/panel/tr_panel_draw.c
   src/panel/tr_panel_render.c
   src/panel/tr_panel_actions.c
+  src/panel/tr_panel_browser.c
   src/panel/tr_panel_peer_actions.c
   src/panel/tr_panel_events.c
   src/panel/tr_panel_wayland.c
@@ -202,6 +206,24 @@ if(BUILD_TESTING)
   target_compile_options(test_input_keymap PRIVATE -Wall -Wextra -Werror)
   add_test(NAME test_input_keymap COMMAND test_input_keymap)
 
+  add_executable(test_input_xkb
+    tests/test_input_xkb.c
+    src/input/tr_input_xkb.c
+    src/input/tr_input_hypr.c
+    src/tr_json.c
+  )
+  target_include_directories(test_input_xkb PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  )
+  target_compile_definitions(test_input_xkb PRIVATE _GNU_SOURCE)
+  target_compile_options(test_input_xkb PRIVATE
+    -Wall -Wextra -Werror
+    $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
+  )
+  target_link_libraries(test_input_xkb PRIVATE dl)
+  add_test(NAME test_input_xkb COMMAND test_input_xkb)
+
   add_executable(test_proc
     tests/test_proc.c
     src/tr_proc.c
@@ -212,6 +234,37 @@ if(BUILD_TESTING)
   target_compile_definitions(test_proc PRIVATE _GNU_SOURCE)
   target_compile_options(test_proc PRIVATE -Wall -Wextra -Werror)
   add_test(NAME test_proc COMMAND test_proc)
+
+  add_executable(test_update_check
+    tests/test_update_check.c
+    src/host/tr_update.c
+    src/panel/tr_panel_layout.c
+    src/tr_json.c
+    src/tr_proc.c
+  )
+  target_include_directories(test_update_check PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${TR_SHARED_DIR}"
+  )
+  target_compile_definitions(test_update_check PRIVATE _GNU_SOURCE)
+  target_compile_options(test_update_check PRIVATE
+    -Wall -Wextra -Werror
+    $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
+  )
+  target_link_libraries(test_update_check PRIVATE pthread m)
+  add_test(NAME test_update_check COMMAND test_update_check)
+
+  add_executable(test_panel_browser
+    tests/test_panel_browser.c
+    src/panel/tr_panel_browser.c
+  )
+  target_include_directories(test_panel_browser PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  )
+  target_compile_definitions(test_panel_browser PRIVATE _GNU_SOURCE)
+  target_compile_options(test_panel_browser PRIVATE -Wall -Wextra -Werror)
+  add_test(NAME test_panel_browser COMMAND test_panel_browser)
 
   add_executable(test_wol
     tests/test_wol.c

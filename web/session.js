@@ -1,5 +1,6 @@
 import { createJitterBufferController, setViewerOffer, supportsEfficientHEVC } from './codec.js';
 import { api } from './api.js';
+import { resolveOfferMaxSize } from './display-mode.js';
 import { t } from './i18n.js';
 import { inputSender } from './input.js';
 import {
@@ -10,6 +11,7 @@ import {
   hostUpdating,
   receiveHostUpdate,
   resetRemoteCursor,
+  resolveSlowConnectActions,
   setTouchCursorShape,
   showAuth,
   showConnection,
@@ -19,6 +21,10 @@ import {
 const AUTO_RECONNECT_DELAYS = [250, 500, 1000, 2000, 3500, 5000];
 const AUTO_RECONNECT_STEADY_DELAY_MS = 5000;
 const AUTO_RECONNECT_MAX_MS = 120000;
+const ALLOWED_CURSOR_SHAPES = new Set([
+  'default', 'text', 'pointer', 'ew-resize', 'ns-resize', 'nwse-resize',
+  'nesw-resize', 'move', 'wait', 'progress', 'crosshair', 'not-allowed', 'grab', 'grabbing',
+]);
 
 export function codecName(name) {
   return String(name)
@@ -152,7 +158,7 @@ export async function readInboundVideoDiag(pc) {
       if (report.type === 'inbound-rtp' && (report.kind === 'video' || report.mediaType === 'video')) {
         const codec = report.codecId ? stats.get?.(report.codecId)?.mimeType || '' : '';
         return {
-          framesDecoded: Number(report.framesDecoded || 0),
+          framesDecoded: typeof report.framesDecoded === 'number' ? report.framesDecoded : null,
           framesReceived: Number(report.framesReceived || 0),
           packetsReceived: Number(report.packetsReceived || 0),
           packetsLost: Number(report.packetsLost || 0),
@@ -277,7 +283,10 @@ export function initSession({
     session.stopJb?.();
     clearFirstFrameWatchdog(session, false);
     session.sendInput?.cancelPending?.();
-    if (session === current) getInput().releaseAll({ cancelPaste: true });
+    if (session === current) {
+      getInput().releaseAll();
+      getTransfer?.()?.resetSession?.();
+    }
     session.pc.close();
     if (session.id) {
       const path = '/api/sessions/' + encodeURIComponent(session.id);
@@ -380,7 +389,8 @@ export function initSession({
         ++version;
         current = null;
         session.sendInput?.cancelPending?.();
-        getInput().releaseAll({ cancelPaste: true });
+        getInput().releaseAll();
+        getTransfer?.()?.resetSession?.();
         session.pc.close();
         video.srcObject = null;
         resetRemoteCursor();
@@ -408,12 +418,9 @@ export function initSession({
               return;
             }
             if (msg?.type === 'cursor-shape' && current === session && typeof msg.cursor === 'string') {
-              const allowed = new Set([
-                'default', 'text', 'pointer', 'ew-resize', 'ns-resize', 'nwse-resize',
-                'nesw-resize', 'move', 'wait', 'progress', 'crosshair', 'not-allowed', 'grab', 'grabbing',
-              ]);
-              const nextCursor = allowed.has(msg.cursor) ? msg.cursor : 'default';
-              stage.style.cursor = allowed.has(msg.cursor) ? msg.cursor : '';
+              const valid = ALLOWED_CURSOR_SHAPES.has(msg.cursor);
+              const nextCursor = valid ? msg.cursor : 'default';
+              stage.style.cursor = valid ? msg.cursor : '';
               setTouchCursorShape(nextCursor);
               return;
             }
@@ -456,9 +463,9 @@ export function initSession({
           }
           const diagBefore = await readInboundVideoDiag(pc);
           if (current !== session || firstFrameReady || document.visibilityState !== 'visible' || hostUpdating || suppressAutoReconnect) return;
-          const keyframeRequested = (!diagBefore || diagBefore.framesDecoded === 0) &&
+          const keyframeRequested = (!diagBefore || !diagBefore.framesDecoded) &&
             Boolean(session.sendRaw('request-keyframe'));
-          if (!keyframeRequested && (!diagBefore || diagBefore.framesDecoded === 0) && channel.readyState !== 'open') {
+          if (!keyframeRequested && (!diagBefore || !diagBefore.framesDecoded) && channel.readyState !== 'open') {
             channel.addEventListener('open', () => {
               if (current === session && !firstFrameReady) session.sendRaw('request-keyframe');
             }, { once: true });
@@ -497,7 +504,7 @@ export function initSession({
               connect();
               return;
             }
-            if (!diagAfter || diagAfter.framesDecoded === 0 || !isStreamReady()) {
+            if (!diagAfter || !diagAfter.framesDecoded || !isStreamReady()) {
               if (startupRecoveryAttempts < 2) {
                 startupRecoveryAttempts++;
                 clearAutoReconnect(false);
@@ -509,8 +516,18 @@ export function initSession({
                   error: 'No video frames decoded after recovery retries',
                 });
                 const prefsNow = getPrefs();
-                if (prefsNow && hostSupportsH264 && (prefsNow.codec !== 'H264' || !prefsNow.dataSaver)) {
-                  $('fallbackH264Button').hidden = false;
+                if (prefsNow) {
+                  const actions = resolveSlowConnectActions({
+                    ice: 'connected',
+                    pkts: diagAfter?.packetsReceived || 0,
+                    decoded: diagAfter?.framesDecoded ?? 0,
+                    codecMime: diagAfter?.codec || '',
+                    codecPref: prefsNow.codec,
+                    dataSaver: prefsNow.dataSaver,
+                    canH264: hostSupportsH264,
+                  });
+                  $('dataSaverButton').hidden = !actions.showDataSaver;
+                  $('fallbackH264Button').hidden = !actions.showFallbackH264;
                 }
               }
             } else {
@@ -649,17 +666,10 @@ export function initSession({
       else if (hevcAutoFallback && prefs.codec === 'auto') request.preferredCodec = 'H264';
       if (offerMeta?.hevcLevel) request.hevcLevel = offerMeta.hevcLevel;
       if (switchDirection) request.switchDirection = true;
-      if (touchViewer) {
-        request.maxWidth = 3840;
-        request.maxHeight = 2160;
-      } else {
-        const dpr = window.devicePixelRatio || 1;
-        const maxW = Math.floor(Math.round((screen?.width || 0) * dpr) / 2) * 2;
-        const maxH = Math.floor(Math.round((screen?.height || 0) * dpr) / 2) * 2;
-        if (Number.isFinite(maxW) && Number.isFinite(maxH) && maxW >= 320 && maxH >= 320) {
-          request.maxWidth = maxW;
-          request.maxHeight = maxH;
-        }
+      const maxSize = resolveOfferMaxSize(touchViewer, streamGeometry, Boolean(prefs.dataSaver));
+      if (maxSize) {
+        request.maxWidth = maxSize.maxWidth;
+        request.maxHeight = maxSize.maxHeight;
       }
       const answer = await api('/api/offer', 'POST', request);
       session.id = answer.sessionID;
@@ -759,13 +769,13 @@ export function initSession({
           playVideo();
         }
         clearTimeout(foregroundWatchdog);
-        readDecodedFrames(session.pc).then((before) => {
-          if (before === null || current !== session) return;
+        readInboundVideoDiag(session.pc).then((before) => {
+          if (before?.framesDecoded == null || current !== session) return;
           foregroundWatchdog = setTimeout(async () => {
             if (current !== session || document.visibilityState !== 'visible' || hostUpdating || suppressAutoReconnect) return;
-            const after = await readDecodedFrames(session.pc);
+            const after = await readInboundVideoDiag(session.pc);
             if (current !== session || document.visibilityState !== 'visible') return;
-            if (after !== null && after <= before) {
+            if (after?.framesDecoded != null && after.framesDecoded <= before.framesDecoded) {
               clearAutoReconnect(true);
               connect();
             }

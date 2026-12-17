@@ -11,6 +11,7 @@ globalThis.document ??= {
 globalThis.localStorage ??= { getItem: () => null, setItem() {}, removeItem() {} };
 globalThis.sessionStorage ??= { getItem: () => null, setItem() {}, removeItem() {} };
 
+const sessionMod = await import('../web/session.js');
 const {
   summarizeRtcStats,
   recordRtcStats,
@@ -18,8 +19,9 @@ const {
   isHevcDecodeFailure,
   createHevcFallbackTracker,
   readInboundVideoDiag,
-} = await import('../web/session.js');
-const { createWeakNetworkDetector } = await import('../web/overlay.js');
+  initSession,
+} = sessionMod;
+const { createWeakNetworkDetector, resolveSlowConnectActions, initOverlay } = await import('../web/overlay.js');
 
 test('summarizeRtcStats formats succeeded pair and video counters', () => {
   const report = new Map([
@@ -237,4 +239,243 @@ test('readInboundVideoDiag reads framesDecoded, framesReceived, packetsReceived,
     packetsLost: 2,
     codec: 'video/H265',
   });
+});
+
+test('resolveSlowConnectActions offers Data Saver on slow connect and H.264 only on non-H.264 decode stall', () => {
+  assert.deepEqual(resolveSlowConnectActions({ ice: 'checking', pkts: 0, decoded: 0, dataSaver: false }), {
+    showDataSaver: true,
+    showFallbackH264: false,
+  });
+  assert.deepEqual(resolveSlowConnectActions({ ice: 'connected', pkts: 0, decoded: 0, dataSaver: false }), {
+    showDataSaver: true,
+    showFallbackH264: false,
+  });
+  assert.deepEqual(resolveSlowConnectActions({ ice: 'checking', pkts: 0, decoded: 0, dataSaver: true }), {
+    showDataSaver: false,
+    showFallbackH264: false,
+  });
+  assert.deepEqual(resolveSlowConnectActions({ ice: 'connected', pkts: 40, decoded: 0, codecMime: 'video/H265', codecPref: 'auto', dataSaver: false, canH264: true }), {
+    showDataSaver: true,
+    showFallbackH264: true,
+  });
+  assert.deepEqual(resolveSlowConnectActions({ ice: 'connected', pkts: 40, decoded: 0, codecMime: 'video/H264', codecPref: 'auto', dataSaver: false, canH264: true }), {
+    showDataSaver: true,
+    showFallbackH264: false,
+  });
+  assert.deepEqual(resolveSlowConnectActions({ ice: 'connected', pkts: 40, decoded: 0, codecMime: 'video/H265', codecPref: 'H264', dataSaver: true, canH264: true }), {
+    showDataSaver: false,
+    showFallbackH264: false,
+  });
+  assert.deepEqual(resolveSlowConnectActions({ ice: 'connected', pkts: 40, decoded: 0, codecMime: 'video/H265', codecPref: 'auto', dataSaver: true, canH264: false }), {
+    showDataSaver: false,
+    showFallbackH264: false,
+  });
+  assert.deepEqual(resolveSlowConnectActions({ ice: 'connected', pkts: 40, decoded: 2, codecMime: 'video/H265', codecPref: 'auto', dataSaver: false, canH264: true }), {
+    showDataSaver: true,
+    showFallbackH264: false,
+  });
+});
+
+test('visibilitychange foreground watchdog checks decoded frame progress and reconnects only on stall', async (t) => {
+  const elements = new Map();
+  const makeEl = () => ({
+    hidden: false,
+    disabled: false,
+    open: false,
+    paused: false,
+    muted: true,
+    srcObject: null,
+    videoWidth: 1920,
+    readyState: 4,
+    textContent: '',
+    style: {},
+    classList: { toggle() {}, add() {}, remove() {}, contains: () => false },
+    play: () => Promise.resolve(),
+    pause() {},
+    focus() {},
+    addEventListener() {},
+    removeEventListener() {},
+  });
+  const getEl = (id) => {
+    if (!elements.has(id)) elements.set(id, makeEl());
+    return elements.get(id);
+  };
+
+  const docListeners = new Map();
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevFetch = globalThis.fetch;
+  const prevMediaStream = globalThis.MediaStream;
+  const prevRtcPeerConnection = globalThis.RTCPeerConnection;
+  const prevRtpReceiver = globalThis.RTCRtpReceiver;
+  const prevScreen = globalThis.screen;
+  const prevBroadcastChannel = globalThis.BroadcastChannel;
+
+  let offerCalls = 0;
+  const sentRaw = [];
+  const frameReadings = [undefined, null, 10, 15, 15, 15, 0, 0];
+  let activePc = null;
+
+  class FakeRTCPeerConnection {
+    constructor() {
+      this.connectionState = 'new';
+      this.iceConnectionState = 'new';
+      this.localDescription = null;
+      this.closed = false;
+      activePc = this;
+    }
+    createDataChannel() {
+      return {
+        readyState: 'open',
+        bufferedAmount: 0,
+        send: (msg) => sentRaw.push(msg),
+        addEventListener() {},
+        close() {},
+      };
+    }
+    addTransceiver() {
+      return { setCodecPreferences() {} };
+    }
+    async createOffer() {
+      return { type: 'offer', sdp: 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n' };
+    }
+    async setLocalDescription(desc) {
+      this.localDescription = desc;
+    }
+    async setRemoteDescription() {}
+    async getStats() {
+      const framesDecoded = frameReadings.length > 0 ? frameReadings.shift() : 15;
+      const report = { type: 'inbound-rtp', kind: 'video', framesReceived: 100, packetsReceived: 100, packetsLost: 0 };
+      if (framesDecoded !== undefined) report.framesDecoded = framesDecoded;
+      return new Map([['in-v', report]]);
+    }
+    close() {
+      this.closed = true;
+      this.connectionState = 'closed';
+    }
+  }
+
+  globalThis.document = {
+    documentElement: { lang: 'en' },
+    visibilityState: 'visible',
+    getElementById: getEl,
+    addEventListener(type, fn) {
+      docListeners.set(type, fn);
+    },
+    removeEventListener(type) {
+      docListeners.delete(type);
+    },
+  };
+  globalThis.window = {
+    RTCPeerConnection: FakeRTCPeerConnection,
+    devicePixelRatio: 1,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.RTCPeerConnection = FakeRTCPeerConnection;
+  globalThis.MediaStream = class {
+    addTrack() {}
+    getVideoTracks() { return []; }
+  };
+  globalThis.RTCRtpReceiver = { getCapabilities: () => ({ codecs: [] }) };
+  globalThis.screen = { width: 1920, height: 1080 };
+  globalThis.BroadcastChannel = undefined;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/api/offer')) offerCalls++;
+    return {
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ sessionID: `sess-${offerCalls}`, sdp: 'v=0\r\n' }),
+      json: async () => ({ sessionID: `sess-${offerCalls}`, sdp: 'v=0\r\n' }),
+    };
+  };
+
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  try {
+    initOverlay({
+      getHost: () => ({ name: 'TestHost', codecs: ['H264'] }),
+      getPrefs: () => ({ fps: 60, audio: false, codec: 'H264', dataSaver: false }),
+      getPanels: () => ({ refreshUpdate() {}, closePanel() {} }),
+      getTransfer: () => ({ resetSession() {}, showToast() {}, hasActionToast: () => false }),
+      getCurrent: () => sessionMod.current,
+      getConnStates: () => ({ ice: 'connected', conn: 'connected' }),
+      getRtcStats: () => null,
+      refreshRtcStats: async () => null,
+      recordRtcStats: () => {},
+      clearConnectOverlay: () => {},
+      reveal: () => {},
+      load: async () => {},
+    });
+    initSession({
+      touchViewer: false,
+      getHost: () => ({ name: 'TestHost', codecs: ['H264'] }),
+      getDisplay: () => ({ id: 'disp-1', pixelWidth: 1920, pixelHeight: 1080 }),
+      getPrefs: () => ({ fps: 60, audio: false, codec: 'H264', dataSaver: false }),
+      refreshSound: () => {},
+      scheduleHide: () => {},
+      onFirstFrame: () => {},
+      onDisplayChange: () => async () => {},
+      getInput: () => ({ releaseAll() {} }),
+      getTransfer: () => ({ resetSession() {}, showToast() {}, hasActionToast: () => false }),
+    });
+
+    await sessionMod.connect();
+    assert.equal(offerCalls, 1);
+
+    const video = getEl('screen');
+    const markSessionActive = () => {
+      activePc.connectionState = 'connected';
+      activePc.ontrack({ track: { kind: 'video' }, receiver: {} });
+      video.onloadeddata?.();
+      video.onplaying?.();
+    };
+    markSessionActive();
+    const onVisibilityChange = docListeners.get('visibilitychange');
+    assert.equal(typeof onVisibilityChange, 'function');
+
+    const flush = () => new Promise((r) => setImmediate(r));
+
+    // Missing or null framesDecoded counter must not trigger a spurious reconnect
+    for (let i = 0; i < 2; i++) {
+      onVisibilityChange({ type: 'visibilitychange' });
+      await flush();
+      t.mock.timers.tick(1200);
+      await flush();
+      assert.equal(offerCalls, 1);
+    }
+
+    // Advancing decoded frames (10 -> 15) must not reconnect
+    onVisibilityChange({ type: 'visibilitychange' });
+    await flush();
+    t.mock.timers.tick(1200);
+    await flush();
+    assert.equal(offerCalls, 1);
+    assert.ok(sentRaw.includes('request-keyframe'));
+
+    // Stalled decoded frames (15 -> 15) must trigger reconnect
+    onVisibilityChange({ type: 'visibilitychange' });
+    await flush();
+    t.mock.timers.tick(1200);
+    await flush();
+    assert.equal(offerCalls, 2);
+
+    // Numeric 0 -> 0 decoded frames must trigger reconnect after 1200ms
+    markSessionActive();
+    onVisibilityChange({ type: 'visibilitychange' });
+    await flush();
+    t.mock.timers.tick(1200);
+    await flush();
+    assert.equal(offerCalls, 3);
+  } finally {
+    sessionMod.stopSession?.();
+    t.mock.timers.reset();
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.fetch = prevFetch;
+    globalThis.MediaStream = prevMediaStream;
+    globalThis.RTCPeerConnection = prevRtcPeerConnection;
+    globalThis.RTCRtpReceiver = prevRtpReceiver;
+    globalThis.screen = prevScreen;
+    globalThis.BroadcastChannel = prevBroadcastChannel;
+  }
 });

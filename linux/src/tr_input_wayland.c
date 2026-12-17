@@ -158,17 +158,73 @@ static void rebind_virtual_pointer_locked(struct tr_input *in) {
     }
 }
 
-static void sync_wayland_events_locked(struct tr_input *in, bool force_roundtrip) {
+static void release_seat_keyboard_locked(struct tr_input *in) {
+    if (!in || !in->seat_kbd) {
+        return;
+    }
+    if (in->seat_version >= 3u) {
+        wl_keyboard_release(in->seat_kbd);
+    } else {
+        wl_keyboard_destroy(in->seat_kbd);
+    }
+    in->seat_kbd = NULL;
+}
+
+static void seat_handle_capabilities(void *data, struct wl_seat *seat, uint32_t caps) {
+    struct tr_input *in = (struct tr_input *)data;
+    if (!in) {
+        return;
+    }
+    if (caps & WL_SEAT_CAPABILITY_KEYBOARD) {
+        if (!in->seat_kbd) {
+            in->seat_kbd = wl_seat_get_keyboard(seat);
+            if (in->seat_kbd) {
+                wl_keyboard_add_listener(in->seat_kbd, &tr_input_keyboard_listener, in);
+                in->seat_kbd_added = true;
+            }
+        }
+    } else if (in->seat_kbd) {
+        release_seat_keyboard_locked(in);
+    }
+}
+
+static void seat_handle_name(void *data, struct wl_seat *seat, const char *name) {
+    (void)data; (void)seat; (void)name;
+}
+
+static const struct wl_seat_listener k_seat_listener = {
+    .capabilities = seat_handle_capabilities,
+    .name         = seat_handle_name,
+};
+
+static void sync_hypr_group_locked(struct tr_input *in, bool mark_dirty) {
+    if (!in || in->xkb.num_layouts <= 1u) {
+        return;
+    }
+    uint32_t grp = 0u;
+    if (tr_input_hypr_query_active_group(&in->hypr, &grp) &&
+        tr_xkb_set_group(&in->xkb, grp, in->pressed_keys)) {
+        in->active_group = in->xkb.active_group;
+        if (mark_dirty) {
+            in->mods_dirty = true;
+        }
+    }
+}
+
+void tr_input_sync_events_locked(struct tr_input *in, bool force_roundtrip, bool poll_hypr) {
     if (!in || !in->display) {
         return;
     }
 
     if (force_roundtrip) {
-        in->new_output_added = false;
-        wl_display_roundtrip(in->display);
-        if (in->new_output_added) {
+        for (int i = 0; i < 3; ++i) {
             in->new_output_added = false;
+            in->seat_bound = false;
+            in->seat_kbd_added = false;
             wl_display_roundtrip(in->display);
+            if (!in->new_output_added && !in->seat_bound && !in->seat_kbd_added) {
+                break;
+            }
         }
         return;
     }
@@ -189,14 +245,55 @@ static void sync_wayland_events_locked(struct tr_input *in, bool force_roundtrip
         wl_display_dispatch_pending(in->display);
     }
 
-    if (in->new_output_added) {
+    if (in->new_output_added || in->seat_bound || in->seat_kbd_added) {
         in->new_output_added = false;
+        in->seat_bound = false;
+        in->seat_kbd_added = false;
         wl_display_roundtrip(in->display);
     }
 
     if (in->outputs_dirty || !in->vptr) {
         in->outputs_dirty = false;
         rebind_virtual_pointer_locked(in);
+    }
+
+    if ((poll_hypr || in->keymap_dirty) && in->xkb.num_layouts > 1u) {
+        if (in->hypr.event_fd < 0 && !in->hypr.probed_dir) {
+            tr_input_hypr_open_events(&in->hypr);
+        }
+        if (tr_input_hypr_poll_events(&in->hypr)) {
+            sync_hypr_group_locked(in, true);
+        }
+    }
+
+    bool need_flush = false;
+    if (in->vkbd && in->keymap_dirty) {
+        in->keymap_dirty = false;
+        if (tr_input_upload_xkb_keymap(in) == 0) {
+            if (in->xkb.num_layouts > 1u) {
+                tr_input_hypr_open_events(&in->hypr);
+                sync_hypr_group_locked(in, false);
+            }
+            in->mods_dirty = true;
+            need_flush = true;
+        }
+    }
+
+    if (in->vkbd && in->mods_dirty) {
+        in->mods_dirty = false;
+        uint32_t dep = in->mods_depressed;
+        uint32_t lat = in->mods_latched;
+        uint32_t lock = in->mods_locked;
+        uint32_t grp = in->active_group;
+        if (in->xkb.state) {
+            tr_xkb_serialize(&in->xkb, in->pressed_keys, 0u, false, &dep, &lat, &lock, &grp);
+        }
+        tr_input_push_modifiers_locked(in, dep, lat, lock, grp, true);
+        need_flush = true;
+    }
+
+    if (need_flush) {
+        wl_display_flush(in->display);
     }
 }
 
@@ -208,6 +305,11 @@ static void registry_handle_global(void *data, struct wl_registry *registry,
     if (strcmp(interface, wl_seat_interface.name) == 0 && !in->seat) {
         uint32_t v = version < 9u ? version : 9u;
         in->seat = (struct wl_seat *)wl_registry_bind(registry, name, &wl_seat_interface, v);
+        if (in->seat) {
+            in->seat_version = v;
+            wl_seat_add_listener(in->seat, &k_seat_listener, in);
+            in->seat_bound = true;
+        }
     } else if (strcmp(interface, wl_compositor_interface.name) == 0 && !in->compositor) {
         uint32_t v = version < 4u ? version : 4u;
         in->compositor = (struct wl_compositor *)wl_registry_bind(
@@ -313,19 +415,31 @@ tr_input_t *tr_input_create_for_display(const char *display_id) {
         return NULL;
     }
 
+    tr_xkb_init(&in->xkb);
+    tr_input_hypr_init(&in->hypr);
+
     wl_registry_add_listener(in->registry, &k_registry_listener, in);
-    sync_wayland_events_locked(in, true);
+    tr_input_sync_events_locked(in, true, false);
     in->outputs_dirty = false;
 
     rebind_virtual_pointer_locked(in);
+
+    tr_input_ensure_default_keymap(in);
+    if (in->xkb.num_layouts > 1u) {
+        sync_hypr_group_locked(in, false);
+        tr_input_hypr_open_events(&in->hypr);
+    }
 
     if (in->vkbd_mgr && in->seat) {
         in->vkbd = zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(
             in->vkbd_mgr, in->seat);
         if (in->vkbd) {
-            if (tr_input_upload_xkb_keymap(in->vkbd) != 0) {
+            in->keymap_dirty = false;
+            if (tr_input_upload_xkb_keymap(in) != 0) {
                 zwp_virtual_keyboard_v1_destroy(in->vkbd);
                 in->vkbd = NULL;
+            } else if (in->active_group != 0u) {
+                tr_input_push_modifiers_locked(in, 0u, 0u, 0u, in->active_group, true);
             }
         }
     }
@@ -350,7 +464,7 @@ void tr_input_set_output(tr_input_t *in, const char *display_id) {
         in->target_output_name[0] = '\0';
     }
     if (in->display) {
-        sync_wayland_events_locked(in, true);
+        tr_input_sync_events_locked(in, true, false);
         in->outputs_dirty = false;
         rebind_virtual_pointer_locked(in);
     }
@@ -405,10 +519,17 @@ void tr_input_destroy(tr_input_t *in) {
         wl_compositor_destroy(in->compositor);
         in->compositor = NULL;
     }
+    release_seat_keyboard_locked(in);
     if (in->seat) {
-        wl_seat_destroy(in->seat);
+        if (in->seat_version >= 5u) {
+            wl_seat_release(in->seat);
+        } else {
+            wl_seat_destroy(in->seat);
+        }
         in->seat = NULL;
     }
+    tr_input_hypr_close(&in->hypr);
+    tr_xkb_destroy(&in->xkb);
     if (in->registry) {
         wl_registry_destroy(in->registry);
         in->registry = NULL;
@@ -440,7 +561,7 @@ void tr_input_mouse_move(tr_input_t *in, double norm_x, double norm_y) {
     const uint32_t y = (uint32_t)(norm_y * 65535.0 + 0.5);
 
     pthread_mutex_lock(&in->lock);
-    sync_wayland_events_locked(in, false);
+    tr_input_sync_events_locked(in, false, false);
     if (in->vptr && in->display) {
         zwlr_virtual_pointer_v1_motion_absolute(in->vptr, tr_input_now_ms(), x, y, 65535u, 65535u);
         zwlr_virtual_pointer_v1_frame(in->vptr);
@@ -460,7 +581,7 @@ void tr_input_mouse_button(tr_input_t *in, uint32_t button_index, bool down) {
     }
 
     pthread_mutex_lock(&in->lock);
-    sync_wayland_events_locked(in, false);
+    tr_input_sync_events_locked(in, false, false);
     if (in->vptr && in->display) {
         const uint32_t bit = 1u << button_index;
         if (down) {
@@ -496,7 +617,7 @@ void tr_input_mouse_wheel(tr_input_t *in, double dx, double dy) {
     if (dy >  10000.0) dy =  10000.0;
 
     pthread_mutex_lock(&in->lock);
-    sync_wayland_events_locked(in, false);
+    tr_input_sync_events_locked(in, false, false);
     if (in->vptr && in->display) {
         const uint32_t ts = tr_input_now_ms();
         zwlr_virtual_pointer_v1_axis_source(in->vptr, WL_POINTER_AXIS_SOURCE_CONTINUOUS);
@@ -550,10 +671,12 @@ void tr_input_release_all(tr_input_t *in) {
                     need_flush = true;
                 }
             }
-            if (in->mods_depressed != 0 || in->mods_locked != 0) {
-                in->mods_depressed = 0;
-                in->mods_locked = 0;
-                zwp_virtual_keyboard_v1_modifiers(in->vkbd, 0u, 0u, 0u, 0u);
+            tr_xkb_reset_state(&in->xkb);
+            if (in->mods_depressed != 0u || in->mods_latched != 0u || in->mods_locked != 0u) {
+                in->mods_depressed = 0u;
+                in->mods_latched = 0u;
+                in->mods_locked = 0u;
+                zwp_virtual_keyboard_v1_modifiers(in->vkbd, 0u, 0u, 0u, in->active_group);
                 need_flush = true;
             }
         }

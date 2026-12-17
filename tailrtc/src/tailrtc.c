@@ -586,7 +586,6 @@ int tailrtc_handle_offer(tailrtc_t *rtc,
     tailrtc_mutex_lock(&rtc->stats_lock);
     rtc->negotiated_codec = rtc->offer.video_codec;
     rtc->negotiated_video_pt = rtc->offer.video_pt;
-    rtc->negotiated_h264_pt = rtc->offer.h264_pt;
     rtc->negotiated_rtx_pt = rtc->offer.rtx_pt;
     rtc->negotiated_twcc_ext_id = rtc->offer.twcc_ext_id;
     rtc->available_outgoing_bitrate_bps = rtc->bwe.target_bps;
@@ -731,7 +730,6 @@ void tailrtc_get_stats(tailrtc_t *rtc, tailrtc_stats_t *out)
     out->available_outgoing_bitrate_bps = rtc->available_outgoing_bitrate_bps;
     out->target_bitrate_bps = rtc->target_bitrate_bps;
     out->negotiated_codec = rtc->negotiated_codec;
-    out->negotiated_h264_pt = rtc->negotiated_h264_pt;
     out->negotiated_video_pt = rtc->negotiated_video_pt;
     out->negotiated_rtx_pt = rtc->negotiated_rtx_pt;
     out->negotiated_twcc_ext_id = rtc->negotiated_twcc_ext_id;
