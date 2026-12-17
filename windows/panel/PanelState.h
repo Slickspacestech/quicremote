@@ -114,6 +114,7 @@ void apply(Snapshot next);
 
 // PanelActions.cpp
 std::wstring currentDirectShareUrl();
+std::wstring currentDirectQrUrl();
 void copyTextToClipboard(const std::wstring &text, UINT timerId = 0, UINT durationMs = 1600);
 void copyAiPrompt(const std::wstring &context, const std::wstring &rawError, const std::wstring &status,
                   UINT timerId);

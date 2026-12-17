@@ -87,20 +87,57 @@ bool isValidDirectPort(int port) {
     return port >= 1024 && port <= 65535 && port != 7443 && port != 17581;
 }
 
+static constexpr char kCrockfordAlphabet[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+static constexpr size_t kShortDirectTokenLen = 6;
+
 std::string generateDirectToken(std::string* err) {
-    uint8_t bytes[16]{};
+    uint8_t bytes[kShortDirectTokenLen]{};
     if (BCryptGenRandom(nullptr, bytes, sizeof(bytes), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
         if (err) *err = "Failed to generate random token";
         return {};
     }
-    static constexpr char hex[] = "0123456789abcdef";
     std::string out;
-    out.reserve(32);
+    out.reserve(kShortDirectTokenLen);
     for (uint8_t b : bytes) {
-        out.push_back(hex[b >> 4]);
-        out.push_back(hex[b & 0x0f]);
+        out.push_back(kCrockfordAlphabet[b & 31]);
     }
     return out;
+}
+
+bool isShortDirectToken(std::string_view token) {
+    if (token.size() != kShortDirectTokenLen) return false;
+    for (char c : token) {
+        bool found = false;
+        for (size_t i = 0; i < 32; ++i) {
+            if (kCrockfordAlphabet[i] == c) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) return false;
+    }
+    return true;
+}
+
+std::string normalizeShortDirectCandidate(std::string_view candidate) {
+    std::string out;
+    out.reserve(candidate.size());
+    for (unsigned char raw : candidate) {
+        if (raw == ' ' || raw == '\t' || raw == '\r' || raw == '\n' || raw == '-') continue;
+        unsigned char c = raw;
+        if (c >= 'a' && c <= 'z') c = static_cast<unsigned char>(c - 32);
+        if (c == 'O') c = '0';
+        else if (c == 'I' || c == 'L') c = '1';
+        out.push_back(static_cast<char>(c));
+    }
+    return out;
+}
+
+bool directTokenMatches(std::string_view candidate, std::string_view expected) {
+    if (isShortDirectToken(expected)) {
+        return constantTimeEqual(normalizeShortDirectCandidate(candidate), expected);
+    }
+    return constantTimeEqual(candidate, expected);
 }
 
 bool constantTimeEqual(std::string_view a, std::string_view b) {
@@ -229,7 +266,17 @@ std::string directBaseURL(const std::string& ip, uint16_t port) {
 }
 
 std::string directShareURL(const std::string& ip, uint16_t port, const std::string& token) {
+    if (isShortDirectToken(token)) {
+        return "http://" + ip + ":" + std::to_string(port) + "/t/" + token;
+    }
     return "http://" + ip + ":" + std::to_string(port) + "/?token=" + token;
+}
+
+std::string directQRURL(const std::string& ip, uint16_t port, const std::string& token) {
+    if (isShortDirectToken(token)) {
+        return "HTTP://" + ip + ":" + std::to_string(port) + "/T/" + token;
+    }
+    return directShareURL(ip, port, token);
 }
 
 void writeDirectStatus(MutJsonVal payload, const DirectConfig& cfg, const std::string& error, bool includeToken) {
@@ -246,6 +293,7 @@ void writeDirectStatus(MutJsonVal payload, const DirectConfig& cfg, const std::s
         if (includeToken && !cfg.token.empty()) {
             auto share = directShareURL(iface.address, cfg.port, cfg.token);
             row.set("shareUrl", share);
+            row.set("qrUrl", directQRURL(iface.address, cfg.port, cfg.token));
             shareUrls.push_back(std::move(share));
         }
     }

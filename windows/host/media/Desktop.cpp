@@ -386,7 +386,7 @@ bool Desktop::init(const Display& display, std::string* err, int targetWidth, in
         }
     }
     if (shouldUseSoftwareGdiFallback(!monitorCapture_, isSoftwareAdapter, false, false)) {
-        return initSoftwareGdiFallback(err);
+        return initSoftwareGdiFallback(err, false);
     }
     if (!captureAdapter) {
         return setHrError(E_INVALIDARG, "Get capture adapter LUID", err);
@@ -425,7 +425,7 @@ bool Desktop::init(const Display& display, std::string* err, int targetWidth, in
             nullptr, 0, D3D11_SDK_VERSION, &device_, nullptr, &context_);
     if (FAILED(devHr)) {
         if (shouldUseSoftwareGdiFallback(!monitorCapture_, false, true, false)) {
-            return initSoftwareGdiFallback(err);
+            return initSoftwareGdiFallback(err, false);
         }
         return setHrError(devHr, "Create capture device", err);
     }
@@ -458,7 +458,7 @@ bool Desktop::init(const Display& display, std::string* err, int targetWidth, in
     }
     if (FAILED(texHr)) {
         if (shouldUseSoftwareGdiFallback(!monitorCapture_, false, true, false)) {
-            return initSoftwareGdiFallback(err);
+            return initSoftwareGdiFallback(err, false);
         }
         return setHrError(texHr, "Create NV12 surface", err);
     }
@@ -466,7 +466,7 @@ bool Desktop::init(const Display& display, std::string* err, int targetWidth, in
         std::string vpErr;
         if (!initVideoProcessorFallback(w, h, &vpErr)) {
             if (shouldUseSoftwareGdiFallback(!monitorCapture_, false, true, false)) {
-                return initSoftwareGdiFallback(err);
+                return initSoftwareGdiFallback(err, false);
             }
             if (err) *err = std::move(vpErr);
             return false;
@@ -506,7 +506,7 @@ bool Desktop::init(const Display& display, std::string* err, int targetWidth, in
                 graphics_ = GraphicsCapture::create(monitor_, device_.Get(), nullptr, false, false, &wgcErr, nullptr, hdr_);
                 if (!graphics_) {
                     if (shouldUseSoftwareGdiFallback(!monitorCapture_, false, false, true)) {
-                        return initSoftwareGdiFallback(err);
+                        return initSoftwareGdiFallback(err, true);
                     }
                     if (err) *err = std::move(wgcErr);
                     return false;

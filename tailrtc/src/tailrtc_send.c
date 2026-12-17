@@ -150,29 +150,3 @@ int tailrtc_send_video_frame_ex(tailrtc_t *rtc, const tailrtc_video_frame_t *fra
 
     return pkts;
 }
-
-int tailrtc_send_video_frame(tailrtc_t *rtc,
-                             const uint8_t *frame_data,
-                             size_t len,
-                             int is_avcc,
-                             uint32_t rtp_timestamp_90khz,
-                             int is_keyframe,
-                             const uint8_t *sps,
-                             size_t sps_len,
-                             const uint8_t *pps,
-                             size_t pps_len)
-{
-    tailrtc_video_frame_t f;
-    memset(&f, 0, sizeof(f));
-    f.codec = TAILRTC_CODEC_H264;
-    f.data = frame_data;
-    f.len = len;
-    f.is_avcc = is_avcc;
-    f.rtp_timestamp_90khz = rtp_timestamp_90khz;
-    f.is_keyframe = is_keyframe;
-    f.sps = sps;
-    f.sps_len = sps_len;
-    f.pps = pps;
-    f.pps_len = pps_len;
-    return tailrtc_send_video_frame_ex(rtc, &f);
-}

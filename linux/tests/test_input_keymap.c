@@ -47,6 +47,7 @@ int main(void) {
     CHECK(keycodes != NULL && types != NULL && compat != NULL && symbols != NULL);
     CHECK(keycodes < types && types < compat && compat < symbols);
 
+    /* Xwayland requires indicator definitions so xkbcomp emits an indicators section */
     CHECK(span_contains(keycodes, types, "indicator 1 = \"Caps Lock\";"));
     CHECK(span_contains(keycodes, types, "indicator 2 = \"Num Lock\";"));
     CHECK(span_contains(keycodes, types, "indicator 3 = \"Scroll Lock\";"));

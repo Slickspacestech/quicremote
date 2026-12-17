@@ -18,7 +18,8 @@ The script is idempotent: running it twice changes nothing the second time.
 
 Out of scope on purpose (left exactly as upstream):
   LICENSE, THIRD_PARTY_LICENSES.md, CHANGELOG.md   attribution and history
-  README.md, NOTICE.md, CLAUDE.md, docs/           ours or upstream's prose
+  README.md, SKILL.md, NOTICE.md, CLAUDE.md        ours (README/SKILL replace upstream's)
+  docs/                                            upstream's prose, kept as reference
   .github/                                         ours
   macos/, linux/, tests/macos, tests/linux         not built yet (macOS: phase 7)
   tailrtc/                                         the WebRTC stack being replaced
@@ -36,7 +37,7 @@ import sys
 REPO_URL = "https://github.com/Slickspacestech/quicremote"
 
 INCLUDE_DIRS = ("windows", "web", "shared", "tests", "scripts")
-INCLUDE_FILES = ("SKILL.md",)
+INCLUDE_FILES: tuple[str, ...] = ()  # README.md and SKILL.md are ours (see .gitattributes)
 EXCLUDE_PREFIXES = (
     "tests/macos/",
     "tests/linux/",

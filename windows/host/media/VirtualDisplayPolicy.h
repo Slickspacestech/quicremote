@@ -4,6 +4,29 @@
 
 namespace tv::vdd::policy {
 
+constexpr uint32_t kDnHasProblem = 0x00000400u; // DN_HAS_PROBLEM
+constexpr uint32_t kCmProbDisabled = 22u;       // CM_PROB_DISABLED
+
+enum class DriverState {
+    NotInstalled,
+    Disabled,
+    Installed,
+};
+
+constexpr bool isDevNodeDisabled(uint32_t devStatus, uint32_t problemCode, bool statusQueryOk) {
+    return statusQueryOk && (devStatus & kDnHasProblem) != 0u && problemCode == kCmProbDisabled;
+}
+
+constexpr DriverState mergeDriverNodeState(DriverState current, bool nodeDisabled) {
+    if (current == DriverState::Installed) return DriverState::Installed;
+    return nodeDisabled ? DriverState::Disabled : DriverState::Installed;
+}
+
+constexpr const char* cliVddStatusLabel(bool installed, bool disabled) {
+    if (disabled) return "disabled";
+    return installed ? "installed" : "none";
+}
+
 constexpr uint32_t sanitizeXmlRefreshRate(uint32_t preferredHz) {
     return (preferredHz >= 24u && preferredHz <= 480u) ? preferredHz : 60u;
 }

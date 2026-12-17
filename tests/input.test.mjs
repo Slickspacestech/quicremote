@@ -1,139 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { inputSender, installInput } from '../web/input.js';
+import { inputSender } from '../web/input.js';
 import { trackpadGain } from '../web/input-touch.js';
 import { installMobileUI } from '../web/mobile-ui.js';
-
-function createStageHarness(extraOpts = {}) {
-  const listeners = new Map();
-  const windowListeners = new Map();
-  const add = (map, type, fn) => {
-    if (!map.has(type)) map.set(type, new Set());
-    map.get(type).add(fn);
-  };
-  const emit = (map, type, event) => {
-    for (const fn of map.get(type) ?? []) fn(event);
-  };
-
-  globalThis.window = {
-    innerWidth: 1280,
-    innerHeight: 720,
-    addEventListener: (type, fn) => add(windowListeners, type, fn),
-    removeEventListener() {},
-  };
-  globalThis.document = {
-    hidden: false,
-    activeElement: null,
-    getElementById: () => null,
-    addEventListener() {},
-    removeEventListener() {},
-  };
-  globalThis.requestAnimationFrame = (cb) => setTimeout(cb, 0);
-  globalThis.cancelAnimationFrame = (id) => clearTimeout(id);
-
-  const stage = {
-    style: {},
-    classList: { toggle() {}, add() {}, remove() {} },
-    addEventListener: (type, fn) => add(listeners, type, fn),
-    removeEventListener() {},
-    setPointerCapture() {},
-    releasePointerCapture() {},
-    hasPointerCapture: () => false,
-    focus() {},
-    contains: () => false,
-    getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 720 }),
-  };
-
-  const sent = [];
-  const input = installInput({
-    stage,
-    zoom: {
-      frame: { left: 0, top: 0, width: 1280, height: 720 },
-      viewport: { left: 0, top: 0, right: 1280, bottom: 720, width: 1280, height: 720 },
-      scale: 1,
-      isZoomed: false,
-      view: { scale: 1, frame: { left: 0, top: 0, width: 1280, height: 720 } },
-      clientToRemote: () => ({ x: 0.5, y: 0.5 }),
-      clientToFrame: () => ({ x: 0.5, y: 0.5 }),
-    },
-    touchViewer: false,
-    touchCursor: null,
-    softKeyboard: { addEventListener() {}, focus() {}, blur() {}, value: '' },
-    send: (msg) => sent.push(msg),
-    mode: () => 'direct',
-    ...extraOpts,
-  });
-
-  function dispatchKey(type, props) {
-    let prevented = false;
-    const event = {
-      type,
-      code: '',
-      key: '',
-      keyCode: 0,
-      isComposing: false,
-      repeat: false,
-      shiftKey: false,
-      ctrlKey: false,
-      altKey: false,
-      metaKey: false,
-      preventDefault() { prevented = true; },
-      ...props,
-    };
-    emit(listeners, type, event);
-    return { prevented };
-  }
-
-  function dispatchPaste() {
-    globalThis.document.activeElement = stage;
-    emit(windowListeners, 'paste', {
-      preventDefault() {},
-      clipboardData: { files: [], items: [], getData: () => '' },
-    });
-  }
-
-  function dispatchStage(type, props = {}) {
-    let prevented = false;
-    const event = {
-      type,
-      target: stage,
-      clientX: 640,
-      clientY: 360,
-      button: 0,
-      detail: 1,
-      shiftKey: false,
-      ctrlKey: false,
-      altKey: false,
-      metaKey: false,
-      preventDefault() { prevented = true; },
-      ...props,
-    };
-    emit(listeners, type, event);
-    return { prevented };
-  }
-
-  function dispatchWindow(type, props = {}) {
-    let prevented = false;
-    const event = {
-      type,
-      target: stage,
-      clientX: 640,
-      clientY: 360,
-      button: 0,
-      detail: 1,
-      shiftKey: false,
-      ctrlKey: false,
-      altKey: false,
-      metaKey: false,
-      preventDefault() { prevented = true; },
-      ...props,
-    };
-    emit(windowListeners, type, event);
-    return { prevented };
-  }
-
-  return { sent, input, stage, dispatchKey, dispatchPaste, dispatchStage, dispatchWindow };
-}
+import { createInputHarness as createStageHarness } from './input-harness.mjs';
 
 test('hardwareKey forwards Chromium dead keys (keyCode 229, key === "Dead")', () => {
   const { sent, dispatchKey } = createStageHarness();
@@ -340,11 +210,10 @@ test('mouse dock button hold-and-slide enforces 3px deadzone and drags smoothly'
   const leftBtn = makeButton(0);
   const rightBtn = makeButton(2);
   const dockClasses = new Set();
-  const dockProps = new Map();
   const dockStyle = {
     transform: '',
     transition: '',
-    setProperty: (k, v) => dockProps.set(k, v),
+    setProperty() {},
   };
   const noopEl = {
     hidden: true,
@@ -412,17 +281,20 @@ test('mouse dock button hold-and-slide enforces 3px deadzone and drags smoothly'
   assert.equal(dockClasses.has('dragging'), true);
   assert.equal(dockStyle.transition, 'none');
   rightBtn.dispatch('pointermove', { pointerId: 7, clientX: 60, clientY: 52 });
-  const txUp = parseFloat(dockProps.get('--dock-tx'));
-  const tyDown = parseFloat(dockProps.get('--dock-ty'));
+  const parseDockOffset = (transform) => {
+    const m = transform.match(/translate3d\(calc\(-50% \+ ([^)]+)px\), ([^)]+)px, 0\)/);
+    assert.ok(m, `unexpected transform: ${transform}`);
+    return [parseFloat(m[1]), parseFloat(m[2])];
+  };
+  const [txUp, tyDown] = parseDockOffset(dockStyle.transform);
   assert.ok(txUp > 0 && txUp <= 14);
   assert.ok(tyDown > 0 && tyDown <= 2);
   rightBtn.dispatch('pointermove', { pointerId: 7, clientX: -500, clientY: -500 }); // extreme drag bounded
-  assert.ok(Math.abs(parseFloat(dockProps.get('--dock-tx'))) <= 14);
-  assert.ok(parseFloat(dockProps.get('--dock-ty')) >= -6 && parseFloat(dockProps.get('--dock-ty')) < 0);
+  const [txExtreme, tyExtreme] = parseDockOffset(dockStyle.transform);
+  assert.ok(Math.abs(txExtreme) <= 14);
+  assert.ok(tyExtreme >= -6 && tyExtreme < 0);
   rightBtn.dispatch('pointercancel', { pointerId: 7 });
   assert.equal(dockClasses.has('dragging'), false);
-  assert.equal(dockProps.get('--dock-tx'), '0px');
-  assert.equal(dockProps.get('--dock-ty'), '0px');
   assert.equal(dockStyle.transition, 'transform 0.28s cubic-bezier(0.22, 1, 0.36, 1)');
   assert.equal(dockStyle.transform, '');
   rightBtn.dispatch('pointermove', { pointerId: 7, clientX: 70, clientY: 60 }); // after release: ignored
@@ -438,12 +310,13 @@ test('mouse dock button hold-and-slide enforces 3px deadzone and drags smoothly'
 test('hardwareKey triggers clipboard sync for Ctrl+Shift+C/V and ignores Meta+Shift+C/V', async () => {
   let pasteCount = 0;
   let copyCount = 0;
-  const { dispatchKey } = createStageHarness({
+  const { dispatchKey, dispatchPaste } = createStageHarness({
     onBeforePaste: async () => { pasteCount++; },
     onRemoteClipboardAction: async () => { copyCount++; },
   });
 
   dispatchKey('keydown', { code: 'KeyV', ctrlKey: true, shiftKey: true });
+  dispatchPaste();
   dispatchKey('keydown', { code: 'KeyC', ctrlKey: true, shiftKey: true });
   dispatchKey('keydown', { code: 'KeyX', ctrlKey: true, shiftKey: true });
   dispatchKey('keydown', { code: 'KeyV', metaKey: true, shiftKey: true });
@@ -451,9 +324,10 @@ test('hardwareKey triggers clipboard sync for Ctrl+Shift+C/V and ignores Meta+Sh
   dispatchKey('keydown', { code: 'KeyV', ctrlKey: true, altKey: true });
   dispatchKey('keydown', { code: 'KeyC', ctrlKey: true, altKey: true });
   dispatchKey('keydown', { code: 'KeyV', metaKey: true });
+  dispatchPaste();
   dispatchKey('keydown', { code: 'KeyC', metaKey: true });
 
-  await new Promise((resolve) => setTimeout(resolve, 120));
+  await new Promise((resolve) => setImmediate(resolve));
   assert.equal(pasteCount, 2);
   assert.equal(copyCount, 3);
 });
@@ -486,11 +360,11 @@ test('releaseAll cancels pending paced moves, wheels, and settle timers on input
   assert.equal(relFrames.length, 1);
   assert.equal(relFrames[0][0], 0x01);
 
-  input.releaseAll({ cancelPaste: true });
+  input.releaseAll();
   channel.bufferedAmount = 0;
   channel.onbufferedamountlow?.();
   mouseChannel.onbufferedamountlow?.();
-  await new Promise((resolve) => setTimeout(resolve, 40));
+  await new Promise((resolve) => setTimeout(resolve, 20));
 
   assert.equal(unrelFrames.length, 1);
   assert.equal(relFrames.length, 1);
@@ -527,11 +401,11 @@ test('releaseAll cancels pending sender timers through production wrapper callba
   assert.equal(relFrames.length, 1);
   assert.equal(relFrames[0][0], 0x01);
 
-  input.releaseAll({ cancelPaste: true });
+  input.releaseAll();
   channel.bufferedAmount = 0;
   channel.onbufferedamountlow?.();
   mouseChannel.onbufferedamountlow?.();
-  await new Promise((resolve) => setTimeout(resolve, 40));
+  await new Promise((resolve) => setTimeout(resolve, 20));
 
   assert.equal(unrelFrames.length, 1);
   assert.equal(relFrames.length, 1);
@@ -682,4 +556,71 @@ test('Non-Windows host passes Ctrl+Alt+End and Ctrl+Alt+Delete through as normal
       ['key', 'down', 'Delete'],
     ]);
   }
+});
+
+test('macOS Safari Cmd+V routes focus to contenteditable paste catcher without releasing keys, and Ctrl+V bypasses 80ms delay', async () => {
+  const origNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: { platform: 'MacIntel', userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Safari/605.1.15' },
+  });
+  try {
+    const payloads = [];
+    const { sent, stage, dispatchKey, dispatchWindow } = createStageHarness({
+      onBeforePaste: async (p) => { payloads.push(await p); return true; },
+    });
+    stage.focus();
+    assert.equal(stage.children.length, 1);
+    const catcher = stage.children[0];
+    assert.equal(catcher.contentEditable, 'true');
+
+    // Hold MetaLeft then press Cmd+V -> focus shifts to catcher without releasing MetaLeft
+    dispatchKey('keydown', { code: 'MetaLeft', metaKey: true });
+    const cmdV = dispatchKey('keydown', { code: 'KeyV', metaKey: true });
+    assert.equal(cmdV.prevented, false);
+    assert.equal(globalThis.document.activeElement, catcher);
+    assert.equal(sent.some((e) => e.action === 'up' && e.code === 'MetaLeft'), false);
+
+    // Native paste event resolves payload and restores focus to stage
+    dispatchWindow('paste', {
+      clipboardData: { files: [], items: [], getData: (k) => (k === 'text/plain' ? 'safari-paste' : '') },
+    });
+    assert.equal(globalThis.document.activeElement, stage);
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(payloads, [{ kind: 'text', text: 'safari-paste' }]);
+    assert.equal(sent.some((e) => e.action === 'down' && e.code === 'KeyV'), true);
+
+    // Blurring pasteCatcher mid-capture releases held modifiers so nothing sticks
+    sent.length = 0;
+    dispatchKey('keydown', { code: 'KeyV', metaKey: true });
+    assert.equal(globalThis.document.activeElement, catcher);
+    globalThis.document.activeElement = null;
+    catcher.dispatchEvent('blur');
+    assert.equal(sent.some((e) => e.action === 'up' && e.code === 'MetaLeft'), true);
+    await new Promise((r) => setImmediate(r));
+
+    // Ctrl+V on macOS bypasses 80ms pendingPaste timer and calls onBeforePaste(undefined) immediately
+    stage.focus();
+    payloads.length = 0;
+    const ctrlV = dispatchKey('keydown', { code: 'KeyV', ctrlKey: true });
+    assert.equal(ctrlV.prevented, true);
+    assert.equal(globalThis.document.activeElement, stage);
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(payloads, [undefined]);
+  } finally {
+    if (origNav) Object.defineProperty(globalThis, 'navigator', origNav);
+    else delete globalThis.navigator;
+  }
+});
+
+test('installInput normalizes outermost right and bottom pixels to exact 1.0', () => {
+  const { sent, dispatchWindow } = createStageHarness();
+  dispatchWindow('mousemove', { clientX: 0, clientY: 0 });
+  dispatchWindow('mousemove', { clientX: 1279, clientY: 719 });
+  dispatchWindow('mousemove', { clientX: 1279.5, clientY: 719.5 });
+  dispatchWindow('mousemove', { clientX: 1280, clientY: 720 });
+  assert.equal(sent.length, 3);
+  assert.deepEqual({ x: sent[0].x, y: sent[0].y }, { x: 0, y: 0 });
+  assert.deepEqual({ x: sent[1].x, y: sent[1].y }, { x: 1, y: 1 });
+  assert.deepEqual({ x: sent[2].x, y: sent[2].y }, { x: 1, y: 1 });
 });

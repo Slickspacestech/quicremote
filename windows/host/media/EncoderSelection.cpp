@@ -20,7 +20,8 @@ using CacheKey = std::tuple<LONG, DWORD, int, int, int, VideoCodec, H264Profile>
 std::mutex cacheMutex;
 FlatMap<CacheKey, std::string> cache;
 
-bool measure(Encoder& enc, ID3D11Texture2D* sample, int fps, bool onCaptureGpu, EncoderMetrics& out, std::string* err) {
+bool measure(Encoder& enc, ID3D11Texture2D* sample, const uint8_t* nv12, int fps, bool onCaptureGpu,
+             EncoderMetrics& out, std::string* err) {
     constexpr int kProbeFrames = 16;
     FlatMap<int64_t, Clock::time_point> submits;
     std::vector<double> latency;
@@ -30,7 +31,7 @@ bool measure(Encoder& enc, ID3D11Texture2D* sample, int fps, bool onCaptureGpu, 
     for (int i = 0; i < kProbeFrames; ++i) {
         int64_t pts = i * 90000 / fps;
         submits.emplace(pts, Clock::now());
-        if (!enc.encode(sample, pts, i == 0 || i == 8, [&](const EncodedPacket& p) {
+        auto onPacket = [&](const EncodedPacket& p) {
             key |= p.key;
             if (auto it = submits.find(p.pts); it != submits.end() && p.pts > 0) {
                 // Burst-submit probe frames to measure per-frame output latency.
@@ -39,7 +40,11 @@ bool measure(Encoder& enc, ID3D11Texture2D* sample, int fps, bool onCaptureGpu, 
                 latency.push_back(std::max(elapsed, lagMs));
                 bufferedFrames.push_back(lagMs * fps / 1000.0);
             }
-        }, err)) {
+        };
+        const bool ok = sample
+            ? enc.encode(sample, pts, i == 0 || i == 8, onPacket, err)
+            : enc.encodeNv12(nv12, pts, i == 0 || i == 8, onPacket, err);
+        if (!ok) {
             return false;
         }
     }
@@ -92,7 +97,7 @@ std::unique_ptr<Encoder> selectEncoder(ID3D11Texture2D* sample, UINT vendor, Vid
         }
         if (c.label == cached) { implementation = c.label; ready = std::move(encoder); return; }
         EncoderMetrics metrics{};
-        if (!measure(*encoder, sample, fps, onCaptureGpu, metrics, &candErr)) {
+        if (!measure(*encoder, sample, nullptr, fps, onCaptureGpu, metrics, &candErr)) {
             std::fprintf(stderr, "%s: %s\n", c.label.c_str(), candErr.c_str());
             return;
         }
@@ -172,6 +177,79 @@ std::unique_ptr<Encoder> selectSoftwareEncoder(int width, int height, VideoCodec
     }
     implementation = kSoftwareLabel;
     return encoder;
+}
+
+std::unique_ptr<Encoder> selectNv12Encoder(int width, int height, VideoCodec codec, int fps, int bitrate,
+                                           std::string& implementation, const std::vector<std::string>& failed,
+                                           std::string* err, H264Profile h264Profile) {
+    if (width < 2 || height < 2 || (width & 1) != 0 || (height & 1) != 0) {
+        if (err) *err = "Invalid NV12 frame dimensions";
+        return nullptr;
+    }
+    CacheKey key{0, 0, width, height, fps, codec, h264Profile};
+    std::string cached;
+    { std::lock_guard lock(cacheMutex); if (auto i = cache.find(key); i != cache.end()) cached = i->second; }
+
+    auto open = [&](const Candidate& choice, std::string* openErr) -> std::unique_ptr<Encoder> {
+        auto enc = std::make_unique<Encoder>();
+        if (!enc->open(nullptr, choice.name, width, height, fps, bitrate, choice.device.Get(), openErr, h264Profile))
+            return nullptr;
+        return enc;
+    };
+
+    std::vector<Measured> ranked;
+    std::vector<uint8_t> probeNv12;
+    ComPtr<IDXGIFactory1> factory;
+    if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
+        for (UINT i = 0;; ++i) {
+            ComPtr<IDXGIAdapter1> adapter;
+            if (factory->EnumAdapters1(i, &adapter) != S_OK) break;
+            DXGI_ADAPTER_DESC1 d{};
+            if (FAILED(adapter->GetDesc1(&d)) || (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) continue;
+            ComPtr<ID3D11Device> device;
+            if (FAILED(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, nullptr)))
+                continue;
+            ComPtr<ID3D10Multithread> guard;
+            if (SUCCEEDED(device.As(&guard))) guard->SetMultithreadProtected(TRUE);
+            for (auto& name : encoders(d.VendorId, codec)) {
+                Candidate c{name, name + " (GPU " + std::to_string(i) + ")", device};
+                if (std::find(failed.begin(), failed.end(), c.label) != failed.end()) continue;
+                std::string candErr;
+                auto encoder = open(c, &candErr);
+                if (!encoder) {
+                    std::fprintf(stderr, "%s: %s\n", c.label.c_str(), candErr.c_str());
+                    continue;
+                }
+                if (c.label == cached) {
+                    implementation = c.label;
+                    return encoder;
+                }
+                if (probeNv12.empty()) {
+                    probeNv12.assign(static_cast<size_t>(width) * static_cast<size_t>(height) * 3 / 2, 128);
+                }
+                EncoderMetrics metrics{};
+                if (!measure(*encoder, nullptr, probeNv12.data(), fps, false, metrics, &candErr)) {
+                    std::fprintf(stderr, "%s: %s\n", c.label.c_str(), candErr.c_str());
+                    continue;
+                }
+                ranked.push_back({std::move(c), metrics});
+            }
+        }
+    }
+
+    insertionSort(ranked.begin(), ranked.end(), [fps](const Measured& a, const Measured& b) {
+        return encoderCandidateBetter(a.metrics, b.metrics, fps);
+    });
+    for (auto& m : ranked) {
+        if (auto encoder = open(m.candidate, nullptr)) {
+            implementation = m.candidate.label;
+            std::lock_guard lock(cacheMutex);
+            cache[key] = implementation;
+            return encoder;
+        }
+    }
+    return selectSoftwareEncoder(width, height, codec, fps, bitrate, implementation, failed, err, h264Profile);
 }
 
 bool supportsHardwareHEVC() {

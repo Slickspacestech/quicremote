@@ -2,6 +2,7 @@
 
 #include <d3d11.h>
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -13,6 +14,7 @@ enum class BridgeConnectStatus { Connected, Transient, Unsupported };
 
 class WgcBridgeClient {
 public:
+    static uint32_t probeServerPid();
     static std::unique_ptr<WgcBridgeClient> connect(ID3D11Device* device, LUID adapter,
         const std::wstring& displayName, UINT width, UINT height, bool showCursor,
         bool hdr = false, BridgeConnectStatus* statusOut = nullptr);

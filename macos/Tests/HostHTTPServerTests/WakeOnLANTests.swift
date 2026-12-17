@@ -110,7 +110,7 @@ final class WakeOnLANTests: XCTestCase {
         // 1. Same subnet -> sends locally, does not relay
         var sentLocal: (String, String?)?
         var relayed = false
-        let localRes = try await WakeOnLAN.wake(
+        let localRes = try WakeOnLAN.wake(
             mac: "12:34:56:78:9a:bc",
             broadcast: "192.168.1.255",
             subnet: "192.168.1.0/24",
@@ -128,7 +128,7 @@ final class WakeOnLANTests: XCTestCase {
         // 2. Different subnet -> relays over Tailscale HTTPS to online peer on target LAN
         sentLocal = nil
         var relayTargetURL: URL?
-        let relayRes = try await WakeOnLAN.wake(
+        let relayRes = try WakeOnLAN.wake(
             mac: "12:34:56:78:9a:bc",
             broadcast: "192.168.1.255",
             subnet: "192.168.1.0/24",
@@ -149,7 +149,7 @@ final class WakeOnLANTests: XCTestCase {
 
         // 3. Different subnet with no relay peer -> throws 409
         do {
-            _ = try await WakeOnLAN.wake(
+            _ = try WakeOnLAN.wake(
                 mac: "12:34:56:78:9a:bc",
                 broadcast: "192.168.1.255",
                 subnet: "192.168.1.0/24",
@@ -261,7 +261,7 @@ final class WakeOnLANTests: XCTestCase {
         ]
         var sentMAC: String?
         var sentBcast: String?
-        let res = try await WakeOnLAN.wakeInterfaces(
+        let res = try WakeOnLAN.wakeInterfaces(
             resolvedByName,
             onlinePeers: [],
             localDeviceName: "Laptop",

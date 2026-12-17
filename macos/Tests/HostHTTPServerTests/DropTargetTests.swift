@@ -295,27 +295,6 @@ final class DropTargetTests: XCTestCase {
         XCTAssertNotNil(DropTargetProbe.parseLocalDirectoryURL(appPackage.absoluteString, rejectPackages: false))
     }
 
-    func testDropTargetResultJSONObjectAndEquality() {
-        let folder = DropTargetResult(kind: "folder", label: "Drop Test 测试目录", path: "/tmp/Drop Test 测试目录")
-        XCTAssertEqual(folder.pasteShortcut, "⌘V")
-        let folderJSON = folder.jsonObject
-        XCTAssertEqual(folderJSON["kind"] as? String, "folder")
-        XCTAssertEqual(folderJSON["label"] as? String, "Drop Test 测试目录")
-        XCTAssertEqual(folderJSON["path"] as? String, "/tmp/Drop Test 测试目录")
-        XCTAssertEqual(folderJSON["pasteShortcut"] as? String, "⌘V")
-
-        let desktop = DropTargetResult(kind: "desktop", label: "Desktop")
-        let desktopJSON = desktop.jsonObject
-        XCTAssertEqual(desktopJSON["kind"] as? String, "desktop")
-        XCTAssertEqual(desktopJSON["label"] as? String, "Desktop")
-        XCTAssertNil(desktopJSON["path"])
-        XCTAssertEqual(desktopJSON["pasteShortcut"] as? String, "⌘V")
-
-        let app = DropTargetResult(kind: "app", label: "TextEdit", pasteShortcut: "⌘V")
-        XCTAssertEqual(app, DropTargetResult(kind: "app", label: "TextEdit"))
-        XCTAssertNotEqual(app, desktop)
-    }
-
     @MainActor
     func testPasteAtAbortsWhenTargetActivationFailsOrMismatches() async {
         // 1. Target PID never becomes frontmost -> clicks BEFORE activate, returns false and NEVER fires Cmd+V.

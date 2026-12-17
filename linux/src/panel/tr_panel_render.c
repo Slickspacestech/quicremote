@@ -254,7 +254,7 @@ void tr_panel_render(const tr_gfx_t *g, cairo_t *cr, int scale,
                                                     l->direct_addr.y + l->direct_addr.h * 0.5, pal->fg_secondary);
                 }
             } else {
-                tr_panel_draw_text_box(g, cr, "No local network interface found",
+                tr_panel_draw_text_box(g, cr, "No active network connection",
                                        l->direct_addr.x, l->direct_addr.y,
                                        l->direct_addr.w, l->direct_addr.h, &f_hint, pal->fg_muted);
             }
@@ -449,20 +449,6 @@ void tr_panel_render(const tr_gfx_t *g, cairo_t *cr, int scale,
                         l->footer.y + 0.5, tr_panel_rgba_with_alpha(pal->fg, pal->is_light ? 0.08 : 0.06));
 
     {
-        bool ver_hot = (hovered.kind == TR_HIT_FOOTER_VERSION);
-        bool ver_prs = (pressed.kind == TR_HIT_FOOTER_VERSION);
-        if (ver_hot || ver_prs) {
-            tr_panel_fill_stroke_rounded_rect(g, cr, l->footer_version.x, l->footer_version.y,
-                                              l->footer_version.w, l->footer_version.h, 6.0,
-                                              ver_prs ? pal->press : pal->hover,
-                                              tr_panel_rgba_make(0, 0, 0, 0), 0.0);
-        }
-        char ver_str[72];
-        snprintf(ver_str, sizeof(ver_str), "v%s", st->version[0] ? st->version : TAILREMOTE_VERSION);
-        tr_panel_draw_text_box(g, cr, ver_str, (double)TR_OUTER_MARGIN, l->footer_version.y,
-                               l->footer_version.w, l->footer_version.h,
-                               &f_ver, ver_hot ? pal->fg_secondary : pal->fg_muted);
-
         bool login_hot = (hovered.kind == TR_HIT_LAUNCH_LOGIN);
         double login_tw = 0.0, login_th = 0.0;
         tr_panel_measure_text(g, cr, "Launch at Login", &f_footer, 200.0, &login_tw, &login_th);
@@ -476,6 +462,48 @@ void tr_panel_render(const tr_gfx_t *g, cairo_t *cr, int scale,
                                label_x, l->footer.y,
                                login_tw + 2.0, l->footer.h,
                                &f_footer, login_hot ? pal->fg : pal->fg_secondary);
+
+        if (st->update_available && st->update_latest[0]) {
+            bool upd_hot = (hovered.kind == TR_HIT_FOOTER_UPDATE);
+            bool upd_prs = (pressed.kind == TR_HIT_FOOTER_UPDATE);
+            char ulabel[80];
+            snprintf(ulabel, sizeof(ulabel), "Update · v%s", st->update_latest);
+            double utw = 0.0, uth = 0.0;
+            double max_uw = l->launch_login_box.x - (double)TR_OUTER_MARGIN - 12.0;
+            if (max_uw < 80.0) max_uw = 80.0;
+            tr_panel_measure_text(g, cr, ulabel, &f_pill, max_uw - 28.0, &utw, &uth);
+            double up_w = utw + 28.0;
+            if (up_w > max_uw) up_w = max_uw;
+            double up_h = 24.0;
+            double up_x = (double)TR_OUTER_MARGIN;
+            double up_y = l->footer.y + ((double)TR_FOOTER_H - up_h) * 0.5;
+            l->footer_version = (tr_rect_t){ up_x, up_y, up_w, up_h };
+
+            double bg_a = upd_prs ? (pal->is_light ? 0.22 : 0.28)
+                        : upd_hot ? (pal->is_light ? 0.17 : 0.22)
+                                  : (pal->is_light ? 0.11 : 0.15);
+            double bd_a = upd_hot || upd_prs ? 0.48 : 0.30;
+            tr_panel_fill_stroke_rounded_rect(g, cr, up_x, up_y, up_w, up_h, up_h * 0.5,
+                                              tr_panel_rgba_with_alpha(pal->accent, bg_a),
+                                              tr_panel_rgba_with_alpha(pal->accent, bd_a), 1.0);
+            tr_panel_draw_circle_dot(g, cr, up_x + 11.5, up_y + up_h * 0.5, 3.0, pal->accent_icon);
+            tr_panel_draw_text_box(g, cr, ulabel, up_x + 19.0, up_y, up_w - 24.0, up_h,
+                                   &f_pill, pal->fg);
+        } else {
+            bool ver_hot = (hovered.kind == TR_HIT_FOOTER_VERSION);
+            bool ver_prs = (pressed.kind == TR_HIT_FOOTER_VERSION);
+            if (ver_hot || ver_prs) {
+                tr_panel_fill_stroke_rounded_rect(g, cr, l->footer_version.x, l->footer_version.y,
+                                                  l->footer_version.w, l->footer_version.h, 6.0,
+                                                  ver_prs ? pal->press : pal->hover,
+                                                  tr_panel_rgba_make(0, 0, 0, 0), 0.0);
+            }
+            char ver_str[72];
+            snprintf(ver_str, sizeof(ver_str), "v%s", st->version[0] ? st->version : TAILREMOTE_VERSION);
+            tr_panel_draw_text_box(g, cr, ver_str, (double)TR_OUTER_MARGIN, l->footer_version.y,
+                                   l->footer_version.w, l->footer_version.h,
+                                   &f_ver, ver_hot ? pal->fg_secondary : pal->fg_muted);
+        }
     }
 
     /* 8. Subtle toast overlay if active */

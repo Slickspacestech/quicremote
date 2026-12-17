@@ -6,7 +6,9 @@
 
 # TailRemote
 
-**Bureau à distance natif de 0,5 Mo (macOS · Windows · Omarchy), latence ultra-faible, ultra-fluide, basé sur Tailscale.**
+**Le bureau à distance le plus rapide. Hôte natif de 0,5 Mo (macOS · Windows · Omarchy), très faible latence et fluidité exemplaire, via Tailscale et LAN.**
+
+[N°1 au benchmark face à 8 apps de bureau à distance →](https://tailremote.com/blog/fastest-remote-desktop-benchmark) &nbsp;·&nbsp; [Benchmark Mac →](https://tailremote.com/blog/best-remote-desktop-for-mac-benchmark)
 
 **[Site web](https://tailremote.com/fr)** &nbsp;·&nbsp; **[Docs](https://tailremote.com/fr/docs)** &nbsp;·&nbsp; **[SKILL.md](../../SKILL.md)** &nbsp;·&nbsp; **[Soutenir](https://buymeacoffee.com/lewisorton)**
 
@@ -27,7 +29,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/hero-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="../assets/hero-light.svg" />
-  <img src="../assets/hero-dark.svg" width="900" alt="TailRemote : hôte natif de moins de 0,5 Mo pour macOS, Windows et Omarchy (Arch Linux · Hyprland) diffusant en HEVC matériel à 120fps via WebRTC P2P vers tout navigateur" />
+  <img src="../assets/hero-dark.svg" width="900" alt="TailRemote : hôte natif de moins de 0,5 Mo pour macOS, Windows et Omarchy (Arch Linux · Hyprland) diffusant en HEVC matériel à 120 fps via WebRTC P2P vers tout navigateur" />
 </picture>
 
 </div>
@@ -36,7 +38,7 @@
 
 > Chaque navigateur moderne décode déjà le HEVC matériel via WebRTC. Vos appareils partagent déjà un tunnel WireGuard chiffré. Pourtant, les logiciels de bureau à distance exigent encore des clients Electron de 100 Mo, des comptes cloud et des relais tiers.
 >
-> **TailRemote est l'hôte natif de 0,5 Mo qui manquait.** Installez-le sur macOS, Windows ou Omarchy (Arch Linux · Hyprland), ouvrez un lien ou scannez un QR code depuis un ordinateur, un iPad ou un téléphone, et votre écran est là - jusqu'à 120fps, en pair-à-pair.
+> **TailRemote est l'hôte natif de 0,5 Mo qui manquait.** Installez-le sur macOS, Windows ou Omarchy (Arch Linux · Hyprland), ouvrez un lien ou scannez un QR code depuis un ordinateur, un iPad ou un téléphone, et votre écran s'affiche instantanément - jusqu'à 120 fps, en pair-à-pair.
 
 <br />
 
@@ -54,10 +56,10 @@ Ou, si vous préférez la méthode traditionnelle :
 | :--- | :--- | :--- |
 | **macOS** | macOS 13.0+ (Apple Silicon) | [TailRemote-arm64.dmg](https://github.com/LewisOrton/tailremote/releases/latest/download/TailRemote-arm64.dmg) (0,52 Mo) · [Miroir R2](https://dl.tailremote.com/releases/latest/TailRemote-arm64.dmg) |
 | **Windows** | Windows 10 / 11 (x64) | [TailRemote-windows-x64-setup.exe](https://github.com/LewisOrton/tailremote/releases/latest/download/TailRemote-windows-x64-setup.exe) (0,49 Mo) · [Portable .zip](https://github.com/LewisOrton/tailremote/releases/latest/download/TailRemote-windows-x64.zip) · [Miroir R2](https://dl.tailremote.com/releases/latest/TailRemote-windows-x64-setup.exe) |
-| **Omarchy** | Arch Linux · Hyprland (x86_64) | [Arch `.pkg.tar.zst`](https://github.com/LewisOrton/tailremote/releases/latest) (~293 Ko) · `pacman -U tailremote-*.pkg.tar.zst` |
+| **Omarchy** | Arch Linux · Hyprland (x86_64) | [Arch `.pkg.tar.zst`](https://github.com/LewisOrton/tailremote/releases/latest) (262 Ko) · `pacman -U tailremote-*.pkg.tar.zst` |
 
-1. **Installez l'hôte** sur la machine à contrôler - sur macOS, glissez **TailRemote.app** dans `/Applications` et accordez **Enregistrement de l'écran** et **Accessibilité** ; sur Windows, lancez l'installeur autonome (voir [windows/README.md](../../windows/README.md)) ; sur Omarchy (Arch Linux · Hyprland), installez le paquet `.pkg.tar.zst` avec `sudo pacman -U tailremote-*.pkg.tar.zst` et activez le service utilisateur avec `systemctl --user enable --now tailremote-host.service`.
-2. **Activez HTTPS Certificates** dans votre [console Tailscale](https://login.tailscale.com/admin/dns) - ou basculez TailRemote en mode **LAN / VPN** pour les réseaux locaux, Headscale, NetBird, ZeroTier ou un WireGuard personnalisé.
+1. **Installez l'hôte** sur la machine à contrôler - sur macOS, glissez **TailRemote.app** dans `/Applications` et accordez **Enregistrement de l'écran** et **Accessibilité** ; sur Windows, lancez le programme d'installation autonome (voir [windows/README.md](../../windows/README.md)) ; sur Omarchy (Arch Linux · Hyprland), installez le paquet `.pkg.tar.zst` avec `sudo pacman -U tailremote-*.pkg.tar.zst` et activez le service utilisateur avec `systemctl --user enable --now tailremote-host.service`.
+2. **Activez les certificats HTTPS** (*HTTPS Certificates*) dans votre [console Tailscale](https://login.tailscale.com/admin/dns) - ou basculez TailRemote en mode **LAN / VPN** pour les réseaux locaux, Headscale, NetBird, ZeroTier ou une configuration WireGuard personnalisée.
 3. **Connectez-vous** en ouvrant `https://<your-machine>.ts.net:7443` dans n'importe quel navigateur ou en scannant le QR code affiché par TailRemote - sans installer de client TailRemote (en mode Tailscale, l'appareil doit être connecté au tailnet ; en mode LAN / VPN, ouvrez directement).
 
 > **Règles Tailscale / pare-feu restrictifs :** l'interface web utilise `tcp:7443`, tandis que le flux WebRTC utilise l'UDP éphémère pair-à-pair (`udp:*`). Autorisez les deux du client vers l'hôte pour éviter qu'ICE ne reste bloqué sur `checking`.
@@ -68,15 +70,15 @@ Ou, si vous préférez la méthode traditionnelle :
 
 | | **TailRemote** | TeamViewer / AnyDesk | RustDesk | Parsec | Moonlight + Sunshine |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **Visionneuse navigateur (sans app)** | **Oui (tout navigateur)** | Web (compte / cloud) | Web (Pro / aperçu) | Non | Non |
-| **Taille du paquet hôte** | **0,52 Mo** macOS / **0,49 Mo** Win / **~293 Ko** Omarchy | ~100-200 Mo+ | ~20-40 Mo | ~25-70 Mo | ~40-100+ Mo |
+| **Client web (sans application)** | **Oui (tout navigateur)** | Web (compte / cloud) | Web (Pro / aperçu) | Non | Non |
+| **Taille du logiciel hôte** | **0,52 Mo** macOS / **0,49 Mo** Win / **262 Ko** Omarchy | ~100-200 Mo+ | ~20-40 Mo | ~25-70 Mo | ~40-100+ Mo |
 | **Sans relais tiers ni paywall** | **Oui** (AGPL-3.0, Tailscale / LAN) | Non (payant / popups) | Auto-hébergé ou relais | Compte / Warp payant | **Oui** (LAN / VPN) |
-| **HEVC matériel jusqu'à 120fps** | **Oui** | Non (FPS bureautique) | Partiel | **Oui** | **Oui** |
-| **Écran virtuel + adaptation résolution** | **Oui** (natif / VDD 1 clic) | Limité / payant | Manuel | Payant (Warp) | Manuel |
-| **Déverrouillage distant (verrou / UAC)** | **Oui** (service natif) | **Oui** | **Oui** | Limité | **Oui** |
-| **CLI prête pour agents + `SKILL.md`** | **Oui** | Non | Non | Non | Non |
+| **HEVC matériel jusqu'à 120 fps** | **Oui** | Non (fréquence bureautique) | Partiel | **Oui** | **Oui** |
+| **Écran virtuel + adaptation à l'écran** | **Oui** (natif / VDD 1 clic) | Limité / payant | Manuel | Payant (Warp) | Manuel |
+| **Déverrouillage à distance (écran verrouillé / UAC)** | **Oui** (service natif) | **Oui** | **Oui** | Limité | **Oui** |
+| **CLI pour agents IA + `SKILL.md`** | **Oui** | Non | Non | Non | Non |
 | **Assistance ponctuelle grand public** | Non (Tailscale ou LAN/VPN requis) | **Oui** | **Oui** | Compte requis | Non (LAN / VPN) |
-| **Hôte Linux** | **Oui** (Omarchy · Arch / Hyprland) | **Oui** | **Oui** | Client seul | **Oui** |
+| **Hôte Linux** | **Oui** (Omarchy · Arch / Hyprland) | **Oui** | **Oui** | Client uniquement | **Oui** |
 | **HDR / 4:4:4 / manettes de jeu** | Non (bureau SDR 4:2:0) | Non | Non | **Oui** (4:4:4 payant) | **Oui** |
 
 <br />
@@ -100,15 +102,15 @@ Ou, si vous préférez la méthode traditionnelle :
 <br />
 
 - **Moteur WebRTC maison en C pur (`TailRTC`)** - Remplace le lourd `libwebrtc` de Google par une pile C11 compacte ([`tailrtc/`](../../tailrtc/README.md)) gérant l'encodage matériel HEVC/H.264 (`VideoToolbox`, NVENC, AMF, QuickSync, VA-API), l'audio Opus (`AudioToolbox` Apple sur macOS, `TailOpus` intégré sur Windows et Linux), le contrôle de congestion et les canaux de données. Réduit le `.dmg` macOS signé à **`0,52 Mo`**.
-- **Hôtes natifs sans framework** - Écrits directement sur les API système : AppKit pur et `Network.framework` sur macOS, Win32/Direct2D pur et Winsock2 sur Windows (installeur de `0,49 Mo`), et sur Omarchy (`Arch Linux · Hyprland`, paquet `.pkg.tar.zst` de `~293 Ko`) interface Hub native Wayland en C11 pur, audio PipeWire, entrée/presse-papiers Wayland, réveil d'écran automatique avec blocage de mise en veille et Wake-on-LAN. Sans WebView, FFmpeg ni DLL tierce.
-- **Pensé pour le bureau et le tactile** - Ouvre une fenêtre d'application sans bordure sur macOS et Windows, ou l'interface Hub native Wayland sur Omarchy ; sur mobile et tablette, ajoute un curseur local fluide, des contrôles tactiles flottants avec glisser-déposer à une main, des touches modificatrices adaptées à l'OS (`⌘ ⌃ ⌥ ⇧` / `Ctrl Win Alt`), les modes de flux **`Maxxing`** / **`Data Saver`** et le transfert de fichiers en 3 zones (**Téléchargements**, **Bureau**, **Presse-papiers**).
-- **Écrans virtuels et déverrouillage distant** - Écrans virtuels Retina HiDPI natifs sur Mac headless, pilote VDD open source en 1 clic avec vérification SHA-256 sur Windows, écrans virtuels headless Hyprland (`--headless`) sur Omarchy, et minuscule service local `SMAppService` LaunchDaemon / Windows Service pour l'écran de verrouillage et l'UAC.
+- **Hôtes natifs sans framework** - Écrits directement sur les API système : AppKit pur et `Network.framework` sur macOS, Win32/Direct2D pur et Winsock2 sur Windows (programme d'installation de `0,49 Mo`), et sur Omarchy (`Arch Linux · Hyprland`, paquet `.pkg.tar.zst` de `262 Ko`) interface Hub native Wayland en C11 pur, audio PipeWire, clavier/souris et presse-papiers Wayland, réveil d'écran automatique avec blocage de mise en veille et Wake-on-LAN. Sans WebView, FFmpeg ni DLL tierce.
+- **Pensé pour le bureau et le tactile** - Ouvre une fenêtre d'application sans bordure sur macOS et Windows, ou l'interface Hub native Wayland sur Omarchy ; sur mobile et tablette, ajoute un curseur local fluide, des contrôles tactiles flottants avec glisser-déposer à une main, des touches modificatrices adaptées à l'OS (`⌘ ⌃ ⌥ ⇧` / `Ctrl Win Alt`), les modes de flux **`Maxxing`** / **`Éco. données`** et le transfert de fichiers en 3 zones (**Téléchargements**, **Bureau**, **Presse-papiers**).
+- **Écrans virtuels et déverrouillage à distance** - Écrans virtuels Retina HiDPI natifs sur Mac sans écran, pilote VDD open source en 1 clic avec vérification SHA-256 sur Windows, écrans virtuels sans écran Hyprland (`--headless`) sur Omarchy, et léger service local `SMAppService` LaunchDaemon / Windows Service pour l'écran de verrouillage et l'UAC.
 
 <br />
 
 ## CLI et agents IA
 
-macOS, Windows et Omarchy embarquent une CLI `tailremote` en texte clair pour humains et agents IA (voir [SKILL.md](../../SKILL.md)) :
+macOS, Windows et Omarchy embarquent une CLI `tailremote` à sortie texte brute pour humains et agents IA (voir [SKILL.md](../../SKILL.md)) :
 
 ```sh
 tailremote start                                           # Démarrer l'hôte en silence et afficher l'URL (Omarchy : tailremote up)
@@ -147,7 +149,7 @@ Consultez **[docs/DEVELOPMENT.md](../DEVELOPMENT.md)** pour la notarisation Appl
 
 La suite : un support plus large des environnements de bureau Linux au-delà d'Omarchy / Hyprland.
 
-TailRemote est un projet **open-source assumé** (non ouvert aux contributions externes) maintenu en salle blanche : les Pull Requests externes ainsi que les correctifs ou propositions d'implémentation de code ne sont ni nécessaires ni acceptés (les PR externes sont fermées automatiquement). Ce qui aide vraiment, c'est d'ouvrir une [Issue](https://github.com/LewisOrton/tailremote/issues) avec des rapports de bugs clairs et leurs étapes de reproduction, des cas de test, des diagnostics réels (y compris `tailremote status`) ou des orientations fonctionnelles et de conception.
+TailRemote est un projet **open source aux choix affirmés** (non ouvert aux contributions externes) maintenu en interne (clean-room) : les Pull Requests externes ainsi que les correctifs ou propositions d'implémentation de code ne sont ni nécessaires ni acceptés (les PR externes sont fermées automatiquement). Ce qui aide vraiment, c'est d'ouvrir une [Issue](https://github.com/LewisOrton/tailremote/issues) avec des rapports de bugs clairs et leurs étapes de reproduction, des cas de test, des diagnostics réels (y compris `tailremote status`) ou des orientations fonctionnelles et de conception.
 
 <br />
 

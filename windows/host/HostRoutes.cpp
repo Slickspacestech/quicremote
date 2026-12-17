@@ -230,13 +230,15 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, const bool& test,
                .set("refreshRate", d.refreshRate).set("primary", d.primary).set("isVirtual", false)
                .set("gpu", d.gpu).set("hdr", d.hdr);
         }
+        const auto vddState = vdd::queryDriverState();
         payload.set("connections", static_cast<uint64_t>(sessions.size()))
                .set("networkError", net.error)
                .set("launchAtLogin", launchAtLogin())
                .set("remoteUnlock", serviceInstalled())
                .set("displayModes", physicalModes)
                .set("virtualDisplays", physicalModes)
-               .set("virtualDisplayDriverInstalled", vdd::isDriverInstalled());
+               .set("virtualDisplayDriverInstalled", vddState != vdd::DriverState::NotInstalled)
+               .set("virtualDisplayDriverDisabled", vddState == vdd::DriverState::Disabled);
         auto sessArr = payload.addArr("sessions");
         for (const auto& [sid, active] : sessions) {
             auto d = active.session->diagnostics();
@@ -639,7 +641,9 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, const bool& test,
         if (isDirect) {
             std::string tok;
             { std::lock_guard lock(mutex); tok = directCfg.token; }
-            allowInline = res.headers.contains("Set-Cookie") || isDirectCookieValid(r, tok);
+            auto sc = res.headers.find("Set-Cookie");
+            bool bootstrapped = (sc != res.headers.end() && sc->second.find("Max-Age=0") == std::string::npos);
+            allowInline = bootstrapped || isDirectCookieValid(r, tok);
         }
         if (allowInline && r.method == "GET") {
             std::string html = readSmallFile(fs::join(web, L"index.html"));

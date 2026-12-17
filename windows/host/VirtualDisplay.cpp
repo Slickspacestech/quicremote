@@ -5,6 +5,7 @@
 #include <windows.h>
 #include <winhttp.h>
 #include <setupapi.h>
+#include <cfgmgr32.h>
 #include <devguid.h>
 #include <newdev.h>
 #include <shellapi.h>
@@ -299,28 +300,44 @@ bool installRootMttVddDevice(const std::wstring& infPath) {
 
 } // namespace
 
-bool isDriverInstalled() {
+DriverState queryDriverState() {
+    static_assert(policy::kDnHasProblem == DN_HAS_PROBLEM);
+    static_assert(policy::kCmProbDisabled == CM_PROB_DISABLED);
+
     HDEVINFO devInfo = SetupDiGetClassDevsW(&GUID_DEVCLASS_DISPLAY, nullptr, nullptr, DIGCF_PRESENT);
-    if (devInfo == INVALID_HANDLE_VALUE) return false;
-    bool found = false;
+    if (devInfo == INVALID_HANDLE_VALUE) return DriverState::NotInstalled;
+    DriverState state = DriverState::NotInstalled;
     SP_DEVINFO_DATA data{};
     data.cbSize = sizeof(data);
     for (DWORD i = 0; SetupDiEnumDeviceInfo(devInfo, i, &data); ++i) {
         wchar_t buf[512]{};
+        bool matched = false;
         if (SetupDiGetDeviceRegistryPropertyW(devInfo, &data, SPDRP_HARDWAREID, nullptr,
                                               reinterpret_cast<PBYTE>(buf), sizeof(buf), nullptr)) {
             for (const wchar_t* p = buf; *p; p += wcslen(p) + 1) {
                 auto lower = toLowerWide(p);
                 if (lower == L"root\\mttvdd" || lower == L"mttvdd" || lower.find(L"mttvdd") != std::wstring::npos) {
-                    found = true;
+                    matched = true;
                     break;
                 }
             }
         }
-        if (found) break;
+        if (!matched) continue;
+
+        ULONG devStatus = 0;
+        ULONG problemCode = 0;
+        const CONFIGRET cr = CM_Get_DevNode_Status(&devStatus, &problemCode, data.DevInst, 0);
+        if (cr == CR_NO_SUCH_DEVNODE) continue;
+        const bool disabled = policy::isDevNodeDisabled(devStatus, problemCode, cr == CR_SUCCESS);
+        state = policy::mergeDriverNodeState(state, disabled);
+        if (state == DriverState::Installed) break;
     }
     SetupDiDestroyDeviceInfoList(devInfo);
-    return found;
+    return state;
+}
+
+bool isDriverInstalled() {
+    return queryDriverState() != DriverState::NotInstalled;
 }
 
 bool isVirtualOutput(const std::wstring& deviceName) {
@@ -432,7 +449,7 @@ bool writeSettingsXml(int monitorCount, int customWidth, int customHeight, std::
     {
         HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (f == INVALID_HANDLE_VALUE) {
-            error = "Cannot write C:\\VirtualDisplayDriver\\vdd_settings.xml (permission denied)";
+            error = "Could not update the virtual display settings.";
             return false;
         }
         size_t done = 0;
@@ -449,21 +466,26 @@ bool writeSettingsXml(int monitorCount, int customWidth, int customHeight, std::
         CloseHandle(f);
         if (!ok) {
             fs::removePath(tmp);
-            error = "Failed to flush vdd_settings.xml";
+            error = "Could not update the virtual display settings.";
             return false;
         }
     }
     if (!MoveFileExW(tmp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         fs::removePath(tmp);
-        error = "Could not replace vdd_settings.xml";
+        error = "Could not update the virtual display settings.";
         return false;
     }
     return true;
 }
 
 bool setVirtualDisplay(int width, int height, bool hiDPI, std::string& error) {
-    if (!isDriverInstalled()) {
+    const DriverState driverState = queryDriverState();
+    if (driverState == DriverState::NotInstalled) {
         error = "Virtual Display Driver is not installed.";
+        return false;
+    }
+    if (driverState == DriverState::Disabled) {
+        error = "Virtual display is disabled on this PC.";
         return false;
     }
     int pxW = std::clamp(width * (hiDPI ? 2 : 1), 640, 5120);
@@ -510,9 +532,7 @@ bool setVirtualDisplay(int width, int height, bool hiDPI, std::string& error) {
     bool sawDevice = false;
     if (!waitAndApplyVirtualDisplayMode(pxW, pxH, 10000, reloaded, hadAttachedBeforeReload && reloaded, sawDevice, preferredHz)) {
         restorePhysicalModes(savedPhysical);
-        error = sawDevice
-            ? "Failed to apply display mode after reloading virtual display driver."
-            : "Virtual display did not appear after reloading driver.";
+        error = "Could not update the virtual display.";
         return false;
     }
     restorePhysicalModes(savedPhysical);

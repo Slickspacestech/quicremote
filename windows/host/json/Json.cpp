@@ -1,44 +1,18 @@
-#pragma once
+#include "Json.h"
+
 #include <cerrno>
 #include <charconv>
 #include <clocale>
 #include <cmath>
-#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
-#include <memory>
-#include <string>
-#include <string_view>
 #include <utility>
 #include <vector>
 
 namespace tv {
-
 namespace detail {
-
-#ifdef _WIN32
-inline _locale_t cLocale() {
-    static _locale_t loc = _create_locale(LC_NUMERIC, "C");
-    return loc;
-}
-inline double strtodC(const char* s, char** end) {
-    _locale_t loc = cLocale();
-    return loc ? _strtod_l(s, end, loc) : std::strtod(s, end);
-}
-inline int formatDoubleC(char* buf, size_t cap, double d) {
-    _locale_t loc = cLocale();
-    return loc ? _snprintf_l(buf, cap, "%.17g", loc, d) : std::snprintf(buf, cap, "%.17g", d);
-}
-#else
-inline double strtodC(const char* s, char** end) {
-    return std::strtod(s, end);
-}
-inline int formatDoubleC(char* buf, size_t cap, double d) {
-    return std::snprintf(buf, cap, "%.17g", d);
-}
-#endif
 
 enum class JsonKind : uint8_t { Null, Bool, Int, Uint, Double, String, Array, Object };
 
@@ -98,6 +72,30 @@ struct JsonNode {
         return n;
     }
 };
+
+namespace {
+
+#ifdef _WIN32
+_locale_t cLocale() {
+    static _locale_t loc = _create_locale(LC_NUMERIC, "C");
+    return loc;
+}
+double strtodC(const char* s, char** end) {
+    _locale_t loc = cLocale();
+    return loc ? _strtod_l(s, end, loc) : std::strtod(s, end);
+}
+int formatDoubleC(char* buf, size_t cap, double d) {
+    _locale_t loc = cLocale();
+    return loc ? _snprintf_l(buf, cap, "%.17g", loc, d) : std::snprintf(buf, cap, "%.17g", d);
+}
+#else
+double strtodC(const char* s, char** end) {
+    return std::strtod(s, end);
+}
+int formatDoubleC(char* buf, size_t cap, double d) {
+    return std::snprintf(buf, cap, "%.17g", d);
+}
+#endif
 
 class JsonParser {
 public:
@@ -411,13 +409,13 @@ private:
     }
 };
 
-inline void appendHex4(std::string& out, uint32_t v) {
+void appendHex4(std::string& out, uint32_t v) {
     static constexpr char kHex[] = "0123456789abcdef";
     char buf[6] = {'\\', 'u', kHex[(v >> 12) & 0xFu], kHex[(v >> 8) & 0xFu], kHex[(v >> 4) & 0xFu], kHex[v & 0xFu]};
     out.append(buf, 6);
 }
 
-inline void writeString(std::string_view s, std::string& out) {
+void writeString(std::string_view s, std::string& out) {
     out.push_back('"');
     for (size_t i = 0; i < s.size(); ++i) {
         unsigned char c = static_cast<unsigned char>(s[i]);
@@ -441,7 +439,7 @@ inline void writeString(std::string_view s, std::string& out) {
     out.push_back('"');
 }
 
-inline void writeValue(const JsonNode& n, std::string& out, bool pretty, int indent) {
+void writeValue(const JsonNode& n, std::string& out, bool pretty, int indent) {
     char buf[64];
     switch (n.kind) {
         case JsonKind::Null:
@@ -521,279 +519,230 @@ inline void writeValue(const JsonNode& n, std::string& out, bool pretty, int ind
     }
 }
 
-inline std::string dumpJson(const JsonNode& n, bool pretty) {
+std::string dumpJson(const JsonNode& n, bool pretty) {
     std::string out;
     out.reserve(128);
     writeValue(n, out, pretty, 0);
     return out;
 }
 
+} // namespace
 } // namespace detail
 
-class JsonVal {
-public:
-    JsonVal() = default;
-    explicit JsonVal(const detail::JsonNode* v) : v_(v) {}
+bool JsonVal::isObject() const { return v_ && v_->kind == detail::JsonKind::Object; }
+bool JsonVal::isArray() const { return v_ && v_->kind == detail::JsonKind::Array; }
+bool JsonVal::isString() const { return v_ && v_->kind == detail::JsonKind::String; }
+bool JsonVal::isBool() const { return v_ && v_->kind == detail::JsonKind::Bool; }
+bool JsonVal::isNum() const {
+    return v_ && (v_->kind == detail::JsonKind::Int || v_->kind == detail::JsonKind::Uint ||
+                  v_->kind == detail::JsonKind::Double);
+}
+bool JsonVal::isInt() const {
+    return v_ && (v_->kind == detail::JsonKind::Int || v_->kind == detail::JsonKind::Uint);
+}
+bool JsonVal::isNull() const { return !v_ || v_->kind == detail::JsonKind::Null; }
 
-    explicit operator bool() const { return v_ != nullptr; }
+size_t JsonVal::size() const {
+    if (!v_) return 0;
+    if (v_->kind == detail::JsonKind::Array) return v_->arr.size();
+    if (v_->kind == detail::JsonKind::Object) return v_->obj.size();
+    return 0;
+}
 
-    bool isObject() const { return v_ && v_->kind == detail::JsonKind::Object; }
-    bool isArray() const { return v_ && v_->kind == detail::JsonKind::Array; }
-    bool isString() const { return v_ && v_->kind == detail::JsonKind::String; }
-    bool isBool() const { return v_ && v_->kind == detail::JsonKind::Bool; }
-    bool isNum() const {
-        return v_ && (v_->kind == detail::JsonKind::Int || v_->kind == detail::JsonKind::Uint ||
-                      v_->kind == detail::JsonKind::Double);
+JsonVal JsonVal::get(const char* key) const {
+    return key ? get(std::string_view(key)) : JsonVal();
+}
+
+JsonVal JsonVal::get(std::string_view key) const {
+    if (!isObject()) return JsonVal();
+    for (const auto& kv : v_->obj) {
+        if (kv.first == key) return JsonVal(kv.second.get());
     }
-    bool isInt() const {
-        return v_ && (v_->kind == detail::JsonKind::Int || v_->kind == detail::JsonKind::Uint);
-    }
-    bool isNull() const { return !v_ || v_->kind == detail::JsonKind::Null; }
+    return JsonVal();
+}
 
-    size_t size() const {
-        if (!v_) return 0;
-        if (v_->kind == detail::JsonKind::Array) return v_->arr.size();
-        if (v_->kind == detail::JsonKind::Object) return v_->obj.size();
-        return 0;
-    }
+std::string JsonVal::str(std::string_view def) const {
+    return isString() ? v_->s : std::string(def);
+}
+std::string JsonVal::str(const char* key, std::string_view def) const {
+    return get(key).str(def);
+}
 
-    JsonVal get(const char* key) const {
-        return key ? get(std::string_view(key)) : JsonVal();
-    }
-    JsonVal get(std::string_view key) const {
-        if (!isObject()) return JsonVal();
-        for (const auto& kv : v_->obj) {
-            if (kv.first == key) return JsonVal(kv.second.get());
-        }
-        return JsonVal();
-    }
-    JsonVal operator[](const char* key) const { return get(key); }
-    JsonVal operator[](std::string_view key) const { return get(key); }
+bool JsonVal::boolean(bool def) const {
+    return isBool() ? v_->b : def;
+}
+bool JsonVal::boolean(const char* key, bool def) const {
+    return get(key).boolean(def);
+}
 
-    bool contains(const char* key) const { return static_cast<bool>(get(key)); }
-    bool contains(std::string_view key) const { return static_cast<bool>(get(key)); }
+int64_t JsonVal::i64(int64_t def) const {
+    if (!v_) return def;
+    if (v_->kind == detail::JsonKind::Int) return v_->i;
+    if (v_->kind == detail::JsonKind::Uint) return static_cast<int64_t>(v_->u);
+    if (v_->kind == detail::JsonKind::Double) return static_cast<int64_t>(v_->d);
+    return def;
+}
+int64_t JsonVal::i64(const char* key, int64_t def) const {
+    return get(key).i64(def);
+}
 
-    std::string str(std::string_view def = {}) const {
-        return isString() ? v_->s : std::string(def);
-    }
-    std::string str(const char* key, std::string_view def = {}) const {
-        return get(key).str(def);
-    }
+int JsonVal::i32(int def) const { return static_cast<int>(i64(def)); }
+int JsonVal::i32(const char* key, int def) const { return static_cast<int>(get(key).i64(def)); }
 
-    bool boolean(bool def = false) const {
-        return isBool() ? v_->b : def;
-    }
-    bool boolean(const char* key, bool def = false) const {
-        return get(key).boolean(def);
-    }
+double JsonVal::num(double def) const {
+    if (!v_) return def;
+    if (v_->kind == detail::JsonKind::Int) return static_cast<double>(v_->i);
+    if (v_->kind == detail::JsonKind::Uint) return static_cast<double>(v_->u);
+    if (v_->kind == detail::JsonKind::Double) return v_->d;
+    return def;
+}
+double JsonVal::num(const char* key, double def) const {
+    return get(key).num(def);
+}
 
-    int64_t i64(int64_t def = 0) const {
-        if (!v_) return def;
-        if (v_->kind == detail::JsonKind::Int) return v_->i;
-        if (v_->kind == detail::JsonKind::Uint) return static_cast<int64_t>(v_->u);
-        if (v_->kind == detail::JsonKind::Double) return static_cast<int64_t>(v_->d);
-        return def;
-    }
-    int64_t i64(const char* key, int64_t def = 0) const {
-        return get(key).i64(def);
-    }
+JsonVal JsonVal::arrayAt(size_t index) const {
+    if (!isArray() || index >= v_->arr.size()) return JsonVal();
+    return JsonVal(v_->arr[index].get());
+}
 
-    int i32(int def = 0) const { return static_cast<int>(i64(def)); }
-    int i32(const char* key, int def = 0) const { return static_cast<int>(get(key).i64(def)); }
+std::string_view JsonVal::objectKeyAt(size_t index) const {
+    if (!isObject() || index >= v_->obj.size()) return {};
+    return v_->obj[index].first;
+}
 
-    double num(double def = 0.0) const {
-        if (!v_) return def;
-        if (v_->kind == detail::JsonKind::Int) return static_cast<double>(v_->i);
-        if (v_->kind == detail::JsonKind::Uint) return static_cast<double>(v_->u);
-        if (v_->kind == detail::JsonKind::Double) return v_->d;
-        return def;
-    }
-    double num(const char* key, double def = 0.0) const {
-        return get(key).num(def);
-    }
+JsonVal JsonVal::objectValAt(size_t index) const {
+    if (!isObject() || index >= v_->obj.size()) return JsonVal();
+    return JsonVal(v_->obj[index].second.get());
+}
 
-    template <class Fn>
-    void forEachArray(Fn&& fn) const {
-        if (!isArray()) return;
-        for (const auto& item : v_->arr) {
-            fn(JsonVal(item.get()));
-        }
-    }
+JsonDoc::JsonDoc() noexcept = default;
+JsonDoc::JsonDoc(std::unique_ptr<detail::JsonNode> d) noexcept : doc_(std::move(d)) {}
+JsonDoc::~JsonDoc() = default;
+JsonDoc::JsonDoc(JsonDoc&&) noexcept = default;
+JsonDoc& JsonDoc::operator=(JsonDoc&&) noexcept = default;
 
-    template <class Fn>
-    void forEachObject(Fn&& fn) const {
-        if (!isObject()) return;
-        for (const auto& kv : v_->obj) {
-            fn(std::string_view(kv.first), JsonVal(kv.second.get()));
-        }
-    }
+JsonDoc JsonDoc::parse(std::string_view text) {
+    if (text.empty()) return {};
+    return JsonDoc(detail::JsonParser(text).parse());
+}
 
-private:
-    const detail::JsonNode* v_ = nullptr;
-};
+std::string JsonDoc::dump(bool pretty) const {
+    if (!doc_) return "{}";
+    return detail::dumpJson(*doc_, pretty);
+}
 
-class JsonDoc {
-public:
-    JsonDoc() = default;
-    explicit JsonDoc(std::unique_ptr<detail::JsonNode> d) : doc_(std::move(d)) {}
-
-    JsonDoc(const JsonDoc&) = delete;
-    JsonDoc& operator=(const JsonDoc&) = delete;
-    JsonDoc(JsonDoc&&) noexcept = default;
-    JsonDoc& operator=(JsonDoc&&) noexcept = default;
-
-    static JsonDoc parse(std::string_view text) {
-        if (text.empty()) return {};
-        return JsonDoc(detail::JsonParser(text).parse());
-    }
-
-    explicit operator bool() const { return doc_ != nullptr; }
-    JsonVal root() const { return JsonVal(doc_.get()); }
-
-    bool isObject() const { return root().isObject(); }
-    bool isArray() const { return root().isArray(); }
-    JsonVal operator[](const char* key) const { return root().get(key); }
-    JsonVal operator[](std::string_view key) const { return root().get(key); }
-
-    std::string dump(bool pretty = false) const {
-        if (!doc_) return "{}";
-        return detail::dumpJson(*doc_, pretty);
-    }
-
-private:
-    std::unique_ptr<detail::JsonNode> doc_;
-};
-
-class MutJsonVal {
-public:
-    MutJsonVal() = default;
-    explicit MutJsonVal(detail::JsonNode* val) : val_(val) {}
-
-    explicit operator bool() const { return val_ != nullptr; }
-
-    MutJsonVal& set(const char* key, std::unique_ptr<detail::JsonNode> v) {
-        if (val_ && val_->kind == detail::JsonKind::Object && key && v) {
-            for (auto& kv : val_->obj) {
-                if (kv.first == key) {
-                    kv.second = std::move(v);
-                    return *this;
-                }
-            }
-            val_->obj.emplace_back(key, std::move(v));
-        }
-        return *this;
-    }
-    MutJsonVal& set(const char* key, bool v) { return set(key, detail::JsonNode::makeBool(v)); }
-    MutJsonVal& set(const char* key, int v) { return set(key, detail::JsonNode::makeInt(v)); }
-    MutJsonVal& set(const char* key, uint16_t v) { return set(key, detail::JsonNode::makeUint(v)); }
-    MutJsonVal& set(const char* key, int64_t v) { return set(key, detail::JsonNode::makeInt(v)); }
-    MutJsonVal& set(const char* key, uint64_t v) { return set(key, detail::JsonNode::makeUint(v)); }
-    MutJsonVal& set(const char* key, double v) { return set(key, detail::JsonNode::makeDouble(v)); }
-    MutJsonVal& set(const char* key, const char* v) {
-        return set(key, detail::JsonNode::makeString(v ? v : ""));
-    }
-    MutJsonVal& set(const char* key, std::string_view v) {
-        return set(key, detail::JsonNode::makeString(std::string(v)));
-    }
-    MutJsonVal& set(const char* key, const std::string& v) {
-        return set(key, detail::JsonNode::makeString(v));
-    }
-
-    void erase(const char* key) {
-        if (!val_ || val_->kind != detail::JsonKind::Object || !key) return;
-        for (auto it = val_->obj.begin(); it != val_->obj.end(); ++it) {
-            if (it->first == key) {
-                val_->obj.erase(it);
-                return;
-            }
-        }
-    }
-
-    MutJsonVal addObj(const char* key) {
-        if (!val_ || val_->kind != detail::JsonKind::Object || !key) return {};
-        auto o = detail::JsonNode::makeObject();
-        auto* raw = o.get();
-        set(key, std::move(o));
-        return MutJsonVal(raw);
-    }
-    MutJsonVal ensureObj(const char* key) {
-        if (!val_ || val_->kind != detail::JsonKind::Object || !key) return {};
+MutJsonVal& MutJsonVal::set(const char* key, std::unique_ptr<detail::JsonNode> v) {
+    if (val_ && val_->kind == detail::JsonKind::Object && key && v) {
         for (auto& kv : val_->obj) {
             if (kv.first == key) {
-                if (kv.second && kv.second->kind == detail::JsonKind::Object) {
-                    return MutJsonVal(kv.second.get());
-                }
-                kv.second = detail::JsonNode::makeObject();
+                kv.second = std::move(v);
+                return *this;
+            }
+        }
+        val_->obj.emplace_back(key, std::move(v));
+    }
+    return *this;
+}
+MutJsonVal& MutJsonVal::set(const char* key, bool v) { return set(key, detail::JsonNode::makeBool(v)); }
+MutJsonVal& MutJsonVal::set(const char* key, int v) { return set(key, detail::JsonNode::makeInt(v)); }
+MutJsonVal& MutJsonVal::set(const char* key, uint16_t v) { return set(key, detail::JsonNode::makeUint(v)); }
+MutJsonVal& MutJsonVal::set(const char* key, int64_t v) { return set(key, detail::JsonNode::makeInt(v)); }
+MutJsonVal& MutJsonVal::set(const char* key, uint64_t v) { return set(key, detail::JsonNode::makeUint(v)); }
+MutJsonVal& MutJsonVal::set(const char* key, double v) { return set(key, detail::JsonNode::makeDouble(v)); }
+MutJsonVal& MutJsonVal::set(const char* key, const char* v) {
+    return set(key, detail::JsonNode::makeString(v ? v : ""));
+}
+MutJsonVal& MutJsonVal::set(const char* key, std::string_view v) {
+    return set(key, detail::JsonNode::makeString(std::string(v)));
+}
+MutJsonVal& MutJsonVal::set(const char* key, const std::string& v) {
+    return set(key, detail::JsonNode::makeString(v));
+}
+
+void MutJsonVal::erase(const char* key) {
+    if (!val_ || val_->kind != detail::JsonKind::Object || !key) return;
+    for (auto it = val_->obj.begin(); it != val_->obj.end(); ++it) {
+        if (it->first == key) {
+            val_->obj.erase(it);
+            return;
+        }
+    }
+}
+
+MutJsonVal MutJsonVal::addObj(const char* key) {
+    if (!val_ || val_->kind != detail::JsonKind::Object || !key) return {};
+    auto o = detail::JsonNode::makeObject();
+    auto* raw = o.get();
+    set(key, std::move(o));
+    return MutJsonVal(raw);
+}
+
+MutJsonVal MutJsonVal::ensureObj(const char* key) {
+    if (!val_ || val_->kind != detail::JsonKind::Object || !key) return {};
+    for (auto& kv : val_->obj) {
+        if (kv.first == key) {
+            if (kv.second && kv.second->kind == detail::JsonKind::Object) {
                 return MutJsonVal(kv.second.get());
             }
+            kv.second = detail::JsonNode::makeObject();
+            return MutJsonVal(kv.second.get());
         }
-        return addObj(key);
     }
-    MutJsonVal addArr(const char* key) {
-        if (!val_ || val_->kind != detail::JsonKind::Object || !key) return {};
-        auto a = detail::JsonNode::makeArray();
-        auto* raw = a.get();
-        set(key, std::move(a));
-        return MutJsonVal(raw);
-    }
+    return addObj(key);
+}
 
-    MutJsonVal& push(std::unique_ptr<detail::JsonNode> v) {
-        if (val_ && val_->kind == detail::JsonKind::Array && v) {
-            val_->arr.push_back(std::move(v));
+MutJsonVal MutJsonVal::addArr(const char* key) {
+    if (!val_ || val_->kind != detail::JsonKind::Object || !key) return {};
+    auto a = detail::JsonNode::makeArray();
+    auto* raw = a.get();
+    set(key, std::move(a));
+    return MutJsonVal(raw);
+}
+
+MutJsonVal& MutJsonVal::push(std::unique_ptr<detail::JsonNode> v) {
+    if (val_ && val_->kind == detail::JsonKind::Array && v) {
+        val_->arr.push_back(std::move(v));
+    }
+    return *this;
+}
+MutJsonVal& MutJsonVal::push(bool v) { return push(detail::JsonNode::makeBool(v)); }
+MutJsonVal& MutJsonVal::push(int v) { return push(detail::JsonNode::makeInt(v)); }
+MutJsonVal& MutJsonVal::push(int64_t v) { return push(detail::JsonNode::makeInt(v)); }
+MutJsonVal& MutJsonVal::push(uint64_t v) { return push(detail::JsonNode::makeUint(v)); }
+MutJsonVal& MutJsonVal::push(double v) { return push(detail::JsonNode::makeDouble(v)); }
+MutJsonVal& MutJsonVal::push(const char* v) { return push(detail::JsonNode::makeString(v ? v : "")); }
+MutJsonVal& MutJsonVal::push(std::string_view v) { return push(detail::JsonNode::makeString(std::string(v))); }
+MutJsonVal& MutJsonVal::push(const std::string& v) { return push(detail::JsonNode::makeString(v)); }
+
+MutJsonVal MutJsonVal::pushObj() {
+    if (!val_ || val_->kind != detail::JsonKind::Array) return {};
+    auto o = detail::JsonNode::makeObject();
+    auto* raw = o.get();
+    val_->arr.push_back(std::move(o));
+    return MutJsonVal(raw);
+}
+
+MutJsonDoc::MutJsonDoc() noexcept = default;
+MutJsonDoc::MutJsonDoc(std::unique_ptr<detail::JsonNode> d) noexcept : doc_(std::move(d)) {}
+MutJsonDoc::~MutJsonDoc() = default;
+MutJsonDoc::MutJsonDoc(MutJsonDoc&&) noexcept = default;
+MutJsonDoc& MutJsonDoc::operator=(MutJsonDoc&&) noexcept = default;
+
+MutJsonDoc MutJsonDoc::object() { return MutJsonDoc(detail::JsonNode::makeObject()); }
+MutJsonDoc MutJsonDoc::array() { return MutJsonDoc(detail::JsonNode::makeArray()); }
+
+MutJsonDoc MutJsonDoc::parseObjectOrEmpty(std::string_view text) {
+    if (!text.empty()) {
+        if (auto root = detail::JsonParser(text).parse(); root && root->kind == detail::JsonKind::Object) {
+            return MutJsonDoc(std::move(root));
         }
-        return *this;
     }
-    MutJsonVal& push(bool v) { return push(detail::JsonNode::makeBool(v)); }
-    MutJsonVal& push(int v) { return push(detail::JsonNode::makeInt(v)); }
-    MutJsonVal& push(int64_t v) { return push(detail::JsonNode::makeInt(v)); }
-    MutJsonVal& push(uint64_t v) { return push(detail::JsonNode::makeUint(v)); }
-    MutJsonVal& push(double v) { return push(detail::JsonNode::makeDouble(v)); }
-    MutJsonVal& push(const char* v) { return push(detail::JsonNode::makeString(v ? v : "")); }
-    MutJsonVal& push(std::string_view v) { return push(detail::JsonNode::makeString(std::string(v))); }
-    MutJsonVal& push(const std::string& v) { return push(detail::JsonNode::makeString(v)); }
+    return object();
+}
 
-    MutJsonVal pushObj() {
-        if (!val_ || val_->kind != detail::JsonKind::Array) return {};
-        auto o = detail::JsonNode::makeObject();
-        auto* raw = o.get();
-        val_->arr.push_back(std::move(o));
-        return MutJsonVal(raw);
-    }
-
-private:
-    detail::JsonNode* val_ = nullptr;
-};
-
-class MutJsonDoc {
-public:
-    MutJsonDoc() = default;
-    explicit MutJsonDoc(std::unique_ptr<detail::JsonNode> d) : doc_(std::move(d)) {}
-
-    MutJsonDoc(const MutJsonDoc&) = delete;
-    MutJsonDoc& operator=(const MutJsonDoc&) = delete;
-    MutJsonDoc(MutJsonDoc&&) noexcept = default;
-    MutJsonDoc& operator=(MutJsonDoc&&) noexcept = default;
-
-    static MutJsonDoc object() { return MutJsonDoc(detail::JsonNode::makeObject()); }
-    static MutJsonDoc array() { return MutJsonDoc(detail::JsonNode::makeArray()); }
-    static MutJsonDoc parseObjectOrEmpty(std::string_view text) {
-        if (!text.empty()) {
-            if (auto root = detail::JsonParser(text).parse(); root && root->kind == detail::JsonKind::Object) {
-                return MutJsonDoc(std::move(root));
-            }
-        }
-        return object();
-    }
-
-    MutJsonVal root() const { return MutJsonVal(doc_.get()); }
-
-    std::string dump(bool pretty = false) const {
-        if (!doc_) return "{}";
-        return detail::dumpJson(*doc_, pretty);
-    }
-
-private:
-    std::unique_ptr<detail::JsonNode> doc_;
-};
+std::string MutJsonDoc::dump(bool pretty) const {
+    if (!doc_) return "{}";
+    return detail::dumpJson(*doc_, pretty);
+}
 
 } // namespace tv

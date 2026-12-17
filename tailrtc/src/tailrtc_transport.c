@@ -582,7 +582,7 @@ static void *io_thread_main(void *arg)
                                         rtc->io_rtt_ms = stun_rtt_ms;
                                     }
                                     tailrtc_mutex_unlock(&rtc->stats_lock);
-                                    tailrtc_rtp_sender_update_playout_delay(&rtc->rtp_sender, stun_rtt_ms);
+                                    tailrtc_update_playout_delay(rtc, stun_rtt_ms);
                                     if (atomic_load_explicit(&rtc->connected, memory_order_acquire)) {
                                         maybe_apply_initial_rtt_bwe(rtc, stun_rtt_ms);
                                     }

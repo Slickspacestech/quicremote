@@ -244,7 +244,7 @@ if not raw or len(raw) > 128 * 1024 * 1024:
     raise RuntimeError(f"Invalid payload.tar size: {len(raw)}")
 raw_sha256 = hashlib.sha256(raw).hexdigest()
 
-lc, lp, pb = 3, 0, 2
+lc, lp, pb = 3, 0, 1
 dict_size = 16 * 1024 * 1024
 filters = [
     {"id": lzma.FILTER_X86},

@@ -209,7 +209,7 @@ func configureAICopyButton(_ button: ModernButton, copied: Bool, lang: AppLangua
 
 final class PortEditorViewController: NSViewController {
     private let initialPort: UInt16
-    private let onApplyPort: (UInt16) async -> String?
+    private let onApplyPort: (UInt16, @escaping @MainActor (String?) -> Void) -> Void
     private let onDismiss: () -> Void
 
     private let titleLabel = HubTheme.makeLabel("", size: 12.5, weight: .semibold)
@@ -217,11 +217,11 @@ final class PortEditorViewController: NSViewController {
     private let applyButton = ModernButton(variant: .primary, compact: true)
     private let footnoteLabel = HubTheme.makeLabel("", size: 11, color: .secondaryLabelColor, singleLine: false)
     private var isApplying = false
-    private var applyTask: Task<Void, Never>?
+    private var applyGen: UInt64 = 0
 
     init(
         initialPort: UInt16,
-        onApplyPort: @escaping (UInt16) async -> String?,
+        onApplyPort: @escaping (UInt16, @escaping @MainActor (String?) -> Void) -> Void,
         onDismiss: @escaping () -> Void
     ) {
         self.initialPort = initialPort
@@ -266,8 +266,7 @@ final class PortEditorViewController: NSViewController {
 
     override func viewWillDisappear() {
         super.viewWillDisappear()
-        applyTask?.cancel()
-        applyTask = nil
+        applyGen &+= 1
     }
 
     func setError(_ message: String?) {
@@ -295,16 +294,13 @@ final class PortEditorViewController: NSViewController {
         }
         isApplying = true
         applyButton.isEnabled = false
-        applyTask?.cancel()
-        applyTask = Task { @MainActor [weak self] in
+        applyGen &+= 1
+        let gen = applyGen
+        onApplyPort(UInt16(num)) { [weak self] err in
             guard let self else { return }
-            defer {
-                self.isApplying = false
-                self.applyButton.isEnabled = true
-                self.applyTask = nil
-            }
-            let err = await self.onApplyPort(UInt16(num))
-            guard !Task.isCancelled, self.isViewLoaded, self.view.window != nil else { return }
+            self.isApplying = false
+            self.applyButton.isEnabled = true
+            guard self.applyGen == gen, self.isViewLoaded, self.view.window != nil else { return }
             if let err {
                 self.setError(err)
             } else {
@@ -372,9 +368,10 @@ final class TailscaleShareCard {
 
         deviceNameLabel.stringValue = state.deviceName
         if let error = state.networkError {
+            let tunRequired = error == TSAccess.AccessError.tunRequired.errorDescription
             subtitleLabel.stringValue = httpsRequired
                 ? lang.t("tailscale.httpsRequired")
-                : (showAI ? lang.t("ai.tailscaleFailed") : error)
+                : (tunRequired ? lang.t("tailscale.tunRequired") : (showAI ? lang.t("ai.tailscaleFailed") : error))
             subtitleLabel.textColor = .systemOrange
         } else if state.remoteURL != nil {
             subtitleLabel.stringValue = lang.t("share.scanOrCopy")
@@ -412,7 +409,7 @@ final class DirectShareCard: NSObject {
     var onSelectAddress: ((String) -> Void)?
     var onCopyLink: (() -> Void)?
     var onRotateToken: (() -> Void)?
-    var onSetPort: ((UInt16) async -> String?)?
+    var onSetPort: ((UInt16, @escaping @MainActor (String?) -> Void) -> Void)?
     var onCopyErrorForAI: (() -> Void)? {
         get { aiCopyButton.onClick }
         set { aiCopyButton.onClick = newValue }
@@ -544,7 +541,6 @@ final class DirectShareCard: NSObject {
         portLabel.stringValue = ":\(state.directPort)"
         portPill.customAccessibilityLabel = "\(lang.t("direct.portTitle")) :\(state.directPort)"
         portPill.toolTip = lang.t("direct.portTooltip")
-        portPill.isHidden = !state.directEnabled
         iconBadge.configure(symbol: "network", tone: state.directEnabled ? .accent : .muted)
 
         if state.directError != nil {
@@ -567,7 +563,6 @@ final class DirectShareCard: NSObject {
         expandedStack.isHidden = !state.directEnabled
 
         if !state.directEnabled {
-            portPopover?.close()
             return
         }
 
@@ -594,7 +589,7 @@ final class DirectShareCard: NSObject {
         let rotateHelp = lang.t("direct.rotateHelp")
         rotateButton.toolTip = rotateHelp
         rotateButton.customAccessibilityLabel = rotateHelp
-        qrBadge.update(url: shareURL)
+        qrBadge.update(url: state.directQRURL)
     }
 
     @objc private func switchToggled(_ sender: NSSwitch) {
@@ -628,13 +623,17 @@ final class DirectShareCard: NSObject {
         popover.behavior = .transient
         popover.contentViewController = PortEditorViewController(
             initialPort: currentPort,
-            onApplyPort: { [weak self] port in
-                guard let self, let handler = self.onSetPort else { return nil }
-                return await handler(port)
+            onApplyPort: { [weak self] port, done in
+                guard let self, let handler = self.onSetPort else { done(nil); return }
+                handler(port, done)
             },
             onDismiss: { [weak popover] in popover?.close() }
         )
         popover.show(relativeTo: portPill.bounds, of: portPill, preferredEdge: .maxY)
         portPopover = popover
+    }
+
+    func closePortPopover() {
+        portPopover?.close()
     }
 }

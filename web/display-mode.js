@@ -12,17 +12,36 @@ function bumpDisplayModeVersion() {
   displayModeVersion++;
 }
 
+function screenOrientation(scr, win) {
+  const type = scr?.orientation?.type;
+  if (typeof type === 'string') {
+    if (type.startsWith('landscape')) return 'landscape';
+    if (type.startsWith('portrait')) return 'portrait';
+  }
+  if (typeof win?.orientation === 'number' && Number.isFinite(win.orientation)) {
+    const angle = Math.abs(win.orientation) % 180;
+    if (angle === 90) return 'landscape';
+    if (angle === 0) return 'portrait';
+  }
+  return null;
+}
+
 export function viewerScreenSize() {
   const doc = typeof document !== 'undefined' ? document : null;
   const fsEl = doc?.fullscreenElement || null;
   const win = typeof window !== 'undefined' ? window : null;
+  const nav = win?.navigator ?? (typeof navigator !== 'undefined' ? navigator : null);
+  const matches = (query) =>
+    typeof win?.matchMedia === 'function' && Boolean(win.matchMedia(query)?.matches);
   const isFullscreen =
     Boolean(fsEl) ||
-    (typeof win?.matchMedia === 'function' &&
-      win.matchMedia('(display-mode: fullscreen)').matches &&
+    (matches('(display-mode: fullscreen)') &&
       win.outerHeight > 0 &&
       Math.abs(win.outerHeight - win.innerHeight) <= 2);
-  if (isFullscreen) {
+  const isTouchStandalone =
+    Boolean(nav?.standalone) ||
+    (matches('(display-mode: standalone)') && matches('(pointer: coarse)'));
+  if (isFullscreen || isTouchStandalone) {
     const stageRect = doc?.getElementById('stage')?.getBoundingClientRect?.();
     const rect = stageRect?.width > 0 && stageRect?.height > 0 ? stageRect : fsEl?.getBoundingClientRect?.();
     if (rect?.width > 0 && rect?.height > 0) {
@@ -32,7 +51,14 @@ export function viewerScreenSize() {
       return { width: Math.round(win.innerWidth), height: Math.round(win.innerHeight) };
     }
   }
-  return { width: Math.round(screen.width), height: Math.round(screen.height) };
+  const scr = typeof screen !== 'undefined' ? screen : null;
+  let width = Math.round(scr?.width || 0);
+  let height = Math.round(scr?.height || 0);
+  const orientation = screenOrientation(scr, win);
+  if ((orientation === 'landscape' && width < height) || (orientation === 'portrait' && width > height)) {
+    [width, height] = [height, width];
+  }
+  return { width, height };
 }
 
 export function viewerMatchTarget(platform, { hiDPI } = {}) {
@@ -44,6 +70,25 @@ export function viewerMatchTarget(platform, { hiDPI } = {}) {
   return { width, height, hiDPI: hiDPI ?? dpr >= 1.5 };
 }
 
+export function resolveOfferMaxSize(touchViewer, display = null, dataSaver = false) {
+  if (touchViewer) {
+    const longCap = dataSaver ? 1920 : 3840;
+    const shortCap = dataSaver ? 1080 : 2160;
+    const hostW = Number(display?.pixelWidth ?? display?.width) || 0;
+    const hostH = Number(display?.pixelHeight ?? display?.height) || 0;
+    const hostPortrait = hostW > 0 && hostH > 0 && hostH > hostW;
+    return hostPortrait
+      ? { maxWidth: shortCap, maxHeight: longCap }
+      : { maxWidth: longCap, maxHeight: shortCap };
+  }
+  const dpr = (typeof window !== 'undefined' ? window.devicePixelRatio : 1) || 1;
+  const rawW = Math.floor(Math.round((typeof screen !== 'undefined' ? screen?.width || 0 : 0) * dpr) / 2) * 2;
+  const rawH = Math.floor(Math.round((typeof screen !== 'undefined' ? screen?.height || 0 : 0) * dpr) / 2) * 2;
+  return Number.isFinite(rawW) && Number.isFinite(rawH) && rawW >= 320 && rawH >= 320
+    ? { maxWidth: rawW, maxHeight: rawH }
+    : null;
+}
+
 export function displayModeControls(content, id, onChange, initialHost) {
   const box = document.getElementById('displayMode').content.firstElementChild.cloneNode(true);
   applyDomI18n(box);
@@ -52,6 +97,7 @@ export function displayModeControls(content, id, onChange, initialHost) {
   const note = box.querySelector('[data-scale-note]');
   const match = box.querySelector('[data-match]');
   const restore = box.querySelector('[data-restore]');
+  const modeActions = box.querySelector('.modeActions');
   const virtual = box.querySelector('[data-virtual]');
   const message = box.querySelector('[data-message]');
   const path = '/api/displays/' + encodeURIComponent(id) + '/mode';
@@ -111,6 +157,7 @@ export function displayModeControls(content, id, onChange, initialHost) {
       virtual.hidden = display.isVirtual || !fallbackVirtual;
     }
     restore.hidden = !display.canRestore;
+    if (modeActions) modeActions.hidden = match.hidden && restore.hidden;
   }
 
   function report(text) {
@@ -192,6 +239,7 @@ export function displayModeControls(content, id, onChange, initialHost) {
   const { signal } = controller;
   window.addEventListener('focus', refresh, { signal });
   window.addEventListener('resize', render, { signal });
+  screen?.orientation?.addEventListener?.('change', render, { signal });
   document.addEventListener('fullscreenchange', render, { signal });
   return () => controller.abort();
 }
@@ -206,6 +254,7 @@ export function windowsDisplayModes(content, display, onChange, sessionID) {
   field.replaceChildren(label, select);
   const match = box.querySelector('[data-match]');
   const restore = box.querySelector('[data-restore]');
+  const modeActions = box.querySelector('.modeActions');
   const message = box.querySelector('[data-message]');
   const base = '/api/displays/' + encodeURIComponent(display.id);
   const sizeKey = (w,h) => w + ' × ' + h;
@@ -230,6 +279,7 @@ export function windowsDisplayModes(content, display, onChange, sessionID) {
       : t('mode.matchSize', { size: sizeKey(w, h) });
     match.disabled = matched;
     restore.hidden = !display.canRestore;
+    if (modeActions) modeActions.hidden = match.hidden && restore.hidden;
     select.value = sizeKey(display.pixelWidth,display.pixelHeight);
   }
   async function apply(body) {
@@ -290,6 +340,7 @@ export function windowsDisplayModes(content, display, onChange, sessionID) {
     render();
   }).catch(err => { if (!active()) return; message.textContent=err.message; message.hidden=false;});
   window.addEventListener('resize', render, {signal:controller.signal});
+  screen?.orientation?.addEventListener?.('change', render, {signal:controller.signal});
   document.addEventListener('fullscreenchange', render, {signal:controller.signal});
   return () => controller.abort();
 }

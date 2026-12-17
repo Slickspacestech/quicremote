@@ -204,7 +204,15 @@ bool Desktop::ensureSoftwareGdiSurface(UINT width, UINT height) {
     return true;
 }
 
-bool Desktop::initSoftwareGdiFallback(std::string* err) {
+void Desktop::setSoftwareBridgeRecoveryPolicy(uint64_t probeDelayMs, uint32_t suppressedPid) {
+    softwareBridgeProbeDelayMs_ = std::max<uint64_t>(kSoftwareBridgeProbeMs, probeDelayMs);
+    suppressedBridgePid_ = suppressedPid;
+    if (softwareGdiFallback_ && softwareGdiRecoverable_) {
+        nextBridgeRetryAt_ = GetTickCount64() + softwareBridgeProbeDelayMs_;
+    }
+}
+
+bool Desktop::initSoftwareGdiFallback(std::string* err, bool recoverable) {
     wgcBridge_.reset();
     graphics_.reset();
     resetCachedCaptureState();
@@ -241,14 +249,18 @@ bool Desktop::initSoftwareGdiFallback(std::string* err) {
     hdr_ = false;
     gdiSecureFallback_ = false;
     softwareGdiFallback_ = true;
+    softwareGdiRecoverable_ = recoverable;
+    probedBridgePid_ = 0;
     fallbackDupDeadline_ = 0;
     colorConvertMode_ = "cpu_bt709";
     nextGdiCaptureAt_ = 0;
+    nextBridgeRetryAt_ = recoverable ? (GetTickCount64() + softwareBridgeProbeDelayMs_) : 0;
     return true;
 }
 
 CaptureResult Desktop::captureSoftwareGdi(unsigned timeout, bool showCursor, std::string* err) {
-    if (checkThreadInputDesktop().mismatch) {
+    const auto sync = checkThreadInputDesktop();
+    if (sync.mismatch) {
         return CaptureResult::DesktopSwitch;
     }
     if (monitor_) {
@@ -261,6 +273,19 @@ CaptureResult Desktop::captureSoftwareGdi(unsigned timeout, bool showCursor, std
         }
     }
     const ULONGLONG now = GetTickCount64();
+    if (shouldProbeSoftwareBridgeRecovery(monitorCapture_, softwareGdiRecoverable_, bridgeUnsupported_,
+                                          sync.attachedToInput && !sync.isSecure, now, nextBridgeRetryAt_)) {
+        const uint32_t pid = WgcBridgeClient::probeServerPid();
+        if (pid != 0u && pid != suppressedBridgePid_) {
+            probedBridgePid_ = pid;
+            return CaptureResult::Recreate;
+        }
+        if (pid == 0u) {
+            suppressedBridgePid_ = 0;
+            softwareBridgeProbeDelayMs_ = kSoftwareBridgeProbeMs;
+        }
+        nextBridgeRetryAt_ = now + softwareBridgeProbeDelayMs_;
+    }
     if (showCursor == lastShowCursor_ && nextGdiCaptureAt_ != 0 && now < nextGdiCaptureAt_) {
         const ULONGLONG remaining = nextGdiCaptureAt_ - now;
         const DWORD waitMs = static_cast<DWORD>(std::min<ULONGLONG>(timeout, remaining));

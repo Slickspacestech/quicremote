@@ -235,13 +235,6 @@ int tr_wol_relay_https_timeout(const char *peer_dns, const char *mac, const char
     return 0;
 }
 
-int tr_wol_relay_https(const char *peer_dns, const char *mac, const char *broadcast,
-                       char *via_out, size_t via_cap,
-                       char *err_buf, size_t err_cap) {
-    return tr_wol_relay_https_timeout(peer_dns, mac, broadcast, 5000,
-                                      via_out, via_cap, err_buf, err_cap);
-}
-
 typedef struct {
     char id[128];
     char name[128];
@@ -406,16 +399,6 @@ size_t tr_wol_probe_online_peers_deadline(const char *const *peer_ids,
         (void)tr_wol_cache_merge_and_save(pending_updates, pending_n);
     }
     return out_n;
-}
-
-size_t tr_wol_probe_online_peers(const char *const *peer_ids,
-                                 const char *const *peer_names,
-                                 const char *const *peer_dns,
-                                 size_t peer_count,
-                                 tr_wol_online_peer_t *out, size_t cap) {
-    return tr_wol_probe_online_peers_deadline(peer_ids, peer_names, peer_dns, peer_count,
-                                              wol_now_ms() + (TR_WOL_WAKE_DEADLINE_MS / 2),
-                                              out, cap);
 }
 
 static const tr_lan_iface_t *find_matching_lan(const tr_lan_iface_t *ifaces, size_t count,

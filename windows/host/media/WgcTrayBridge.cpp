@@ -80,17 +80,32 @@ bool resourceName(const GUID& id, std::wstring& out) {
     return true;
 }
 
-bool isLocalTray(HANDLE pipe) {
+bool isLocalTray(HANDLE pipe, uint32_t* pidOut = nullptr) {
+    if (pidOut) *pidOut = 0;
     ULONG pid{}, session{};
     DWORD ownSession{};
-    if (!GetNamedPipeServerProcessId(pipe, &pid) || !GetNamedPipeServerSessionId(pipe, &session) ||
+    if (!GetNamedPipeServerProcessId(pipe, &pid) || pid == 0 ||
+        !GetNamedPipeServerSessionId(pipe, &session) ||
         !ProcessIdToSessionId(GetCurrentProcessId(), &ownSession) || session != ownSession) return false;
     ScopedHandle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
     if (!process) return false;
     wchar_t peer[32768], own[32768];
     DWORD peerSize = static_cast<DWORD>(std::size(peer)), ownSize = static_cast<DWORD>(std::size(own));
-    return QueryFullProcessImageNameW(process.get(), 0, peer, &peerSize) &&
-        QueryFullProcessImageNameW(GetCurrentProcess(), 0, own, &ownSize) && _wcsicmp(peer, own) == 0;
+    if (!QueryFullProcessImageNameW(process.get(), 0, peer, &peerSize) ||
+        !QueryFullProcessImageNameW(GetCurrentProcess(), 0, own, &ownSize) ||
+        _wcsicmp(peer, own) != 0) return false;
+    if (pidOut) *pidOut = static_cast<uint32_t>(pid);
+    return true;
+}
+
+ScopedHandle openVerifiedTrayPipe(uint32_t* pidOut = nullptr) {
+    if (pidOut) *pidOut = 0;
+    std::wstring pName;
+    if (!pipeName(pName)) return {};
+    ScopedHandle pipe(CreateFileW(pName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+        OPEN_EXISTING, FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr));
+    if (!pipe || !isLocalTray(pipe.get(), pidOut)) return {};
+    return pipe;
 }
 
 enum class IO { Received, Empty, Closed };
@@ -333,16 +348,18 @@ struct WgcBridgeClient::State {
 WgcBridgeClient::WgcBridgeClient(std::unique_ptr<State> state) : state_(std::move(state)) {}
 WgcBridgeClient::~WgcBridgeClient() = default;
 
+uint32_t WgcBridgeClient::probeServerPid() {
+    uint32_t pid = 0;
+    return openVerifiedTrayPipe(&pid) ? pid : 0u;
+}
+
 std::unique_ptr<WgcBridgeClient> WgcBridgeClient::connect(ID3D11Device* device, LUID adapter,
     const std::wstring& displayName, UINT width, UINT height, bool showCursor, bool hdr,
     BridgeConnectStatus* statusOut) {
     if (statusOut) *statusOut = BridgeConnectStatus::Transient;
-    std::wstring pName;
-    if (!pipeName(pName)) return {};
     auto state = std::make_unique<State>();
-    state->pipe.reset(CreateFileW(pName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
-        OPEN_EXISTING, FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr));
-    if (!state->pipe || !isLocalTray(state->pipe.get())) return {};
+    state->pipe = openVerifiedTrayPipe();
+    if (!state->pipe) return {};
     DWORD mode = PIPE_READMODE_MESSAGE | PIPE_NOWAIT;
     if (!SetNamedPipeHandleState(state->pipe.get(), &mode, nullptr, nullptr)) return {};
     StartRequest start{};

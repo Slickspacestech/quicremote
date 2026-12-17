@@ -24,6 +24,23 @@ bool requireHr(HRESULT hr, const char* op, std::string* err) {
     return false;
 }
 
+bool createDxgiSurfaceBuffer(ID3D11Texture2D* tex, ComPtr<IMFMediaBuffer>& buffer, std::string* err) {
+    if (!requireHr(MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), tex, 0, FALSE, &buffer),
+                   "MFCreateDXGISurfaceBuffer", err))
+        return false;
+    ComPtr<IMF2DBuffer> buf2d;
+    if (SUCCEEDED(buffer.As(&buf2d))) {
+        DWORD len = 0;
+        if (SUCCEEDED(buf2d->GetContiguousLength(&len))) buffer->SetCurrentLength(len);
+    }
+    return true;
+}
+
+// {9A3E2D4B-6C15-4D88-9F42-51B7D08A2E31}
+constexpr GUID kTextureLeaseKey = {
+    0x9a3e2d4b, 0x6c15, 0x4d88, {0x9f, 0x42, 0x51, 0xb7, 0xd0, 0x8a, 0x2e, 0x31}
+};
+
 std::string wideToUtf8(const wchar_t* w) {
     if (!w || !*w) return {};
     int len = static_cast<int>(wcslen(w));
@@ -216,18 +233,14 @@ bool Encoder::open(ID3D11Device* device, const std::string& backend, int w, int 
                        "Attach D3D11 device manager to MFT", err))
             return false;
 
-        pool_.resize(4);
-        D3D11_TEXTURE2D_DESC td{};
-        td.Width = w;
-        td.Height = h;
-        td.MipLevels = 1;
-        td.ArraySize = 1;
-        td.Format = DXGI_FORMAT_NV12;
-        td.SampleDesc.Count = 1;
-        td.Usage = D3D11_USAGE_DEFAULT;
-        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        for (auto& tex : pool_) {
-            if (!requireHr(encodeDevice_->CreateTexture2D(&td, nullptr, &tex), "Create encoder NV12 texture", err)) return false;
+        pool_.clear();
+        pool_.reserve(4);
+        for (int i = 0; i < 4; ++i) {
+            ComPtr<ID3D11Texture2D> tex;
+            if (!createPoolTexture(tex, err)) return false;
+            ComPtr<PoolToken> token;
+            token.Attach(new PoolToken());
+            pool_.push_back({std::move(tex), std::move(token)});
         }
     }
 
@@ -441,47 +454,91 @@ bool Encoder::encode(ID3D11Texture2D* texture, int64_t pts, bool key, const Pack
         buffer->Unlock();
         buffer->SetCurrentLength(nv12Size);
     } else {
-        auto* dstTex = pool_[poolIndex_++ % pool_.size()].Get();
+        ComPtr<ID3D11Texture2D> dstTex;
+        if (!acquirePoolTexture(sample.Get(), dstTex, err)) return false;
         if (staging_) {
             captureContext_->CopyResource(staging_.Get(), texture);
             D3D11_MAPPED_SUBRESOURCE src{};
             if (!setHrError(captureContext_->Map(staging_.Get(), 0, D3D11_MAP_READ, 0, &src), "Read cross-GPU frame", err))
                 return false;
-            context_->UpdateSubresource(dstTex, 0, nullptr, src.pData, src.RowPitch, 0);
+            context_->UpdateSubresource(dstTex.Get(), 0, nullptr, src.pData, src.RowPitch, 0);
             captureContext_->Unmap(staging_.Get(), 0);
         } else {
-            context_->CopySubresourceRegion(dstTex, 0, 0, 0, 0, texture, 0, nullptr);
+            context_->CopySubresourceRegion(dstTex.Get(), 0, 0, 0, 0, texture, 0, nullptr);
         }
-        if (!requireHr(MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), dstTex, 0, FALSE, &buffer),
-                       "MFCreateDXGISurfaceBuffer", err))
-            return false;
-        ComPtr<IMF2DBuffer> buf2d;
-        if (SUCCEEDED(buffer.As(&buf2d))) {
-            DWORD len = 0;
-            if (SUCCEEDED(buf2d->GetContiguousLength(&len))) buffer->SetCurrentLength(len);
-        }
+        if (!createDxgiSurfaceBuffer(dstTex.Get(), buffer, err)) return false;
     }
 
     if (!requireHr(sample->AddBuffer(buffer.Get()), "Add input buffer", err)) return false;
     return submitSample(sample.Get(), pts, key, callback, err, isStaticSettle);
 }
 
+bool Encoder::createPoolTexture(ComPtr<ID3D11Texture2D>& out, std::string* err) {
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = static_cast<UINT>(width_);
+    td.Height = static_cast<UINT>(height_);
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_NV12;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    return requireHr(encodeDevice_->CreateTexture2D(&td, nullptr, &out), "Create encoder NV12 texture", err);
+}
+
+bool Encoder::acquirePoolTexture(IMFSample* sample, ComPtr<ID3D11Texture2D>& out, std::string* err) {
+    if (!context_ || !encodeDevice_) {
+        if (err) *err = "Hardware encoder device context not ready";
+        return false;
+    }
+    const size_t n = pool_.size();
+    for (size_t i = 0; i < n; ++i) {
+        auto& slot = pool_[(poolIndex_ + i) % n];
+        if (!slot.token->inUse()) {
+            poolIndex_ = (poolIndex_ + i + 1) % n;
+            if (!requireHr(sample->SetUnknown(kTextureLeaseKey, slot.token.Get()), "Attach texture lease", err))
+                return false;
+            out = slot.texture;
+            return true;
+        }
+    }
+    ComPtr<ID3D11Texture2D> tex;
+    if (!createPoolTexture(tex, err)) return false;
+    if (pool_.size() < 16) {
+        ComPtr<PoolToken> token;
+        token.Attach(new PoolToken());
+        if (!requireHr(sample->SetUnknown(kTextureLeaseKey, token.Get()), "Attach texture lease", err))
+            return false;
+        pool_.push_back({tex, std::move(token)});
+        poolIndex_ = 0;
+    }
+    out = std::move(tex);
+    return true;
+}
+
 bool Encoder::encodeNv12(const uint8_t* nv12, int64_t pts, bool key, const Packet& callback,
                          std::string* err, bool isStaticSettle) {
-    if (!nv12 || !software_) {
-        if (err) *err = "Software NV12 input requires software encoder";
+    if (!nv12) {
+        if (err) *err = "Missing NV12 frame";
         return false;
     }
     ComPtr<IMFSample> sample;
     if (!requireHr(MFCreateSample(&sample), "MFCreateSample", err)) return false;
-    const DWORD nv12Size = static_cast<DWORD>(width_ * height_ * 3 / 2);
     ComPtr<IMFMediaBuffer> buffer;
-    if (!requireHr(MFCreateMemoryBuffer(nv12Size, &buffer), "MFCreateMemoryBuffer", err)) return false;
-    BYTE* dst = nullptr;
-    if (!requireHr(buffer->Lock(&dst, nullptr, nullptr), "Lock software buffer", err)) return false;
-    memcpy(dst, nv12, nv12Size);
-    buffer->Unlock();
-    buffer->SetCurrentLength(nv12Size);
+    if (software_) {
+        const DWORD nv12Size = static_cast<DWORD>(width_ * height_ * 3 / 2);
+        if (!requireHr(MFCreateMemoryBuffer(nv12Size, &buffer), "MFCreateMemoryBuffer", err)) return false;
+        BYTE* dst = nullptr;
+        if (!requireHr(buffer->Lock(&dst, nullptr, nullptr), "Lock software buffer", err)) return false;
+        memcpy(dst, nv12, nv12Size);
+        buffer->Unlock();
+        buffer->SetCurrentLength(nv12Size);
+    } else {
+        ComPtr<ID3D11Texture2D> dstTex;
+        if (!acquirePoolTexture(sample.Get(), dstTex, err)) return false;
+        context_->UpdateSubresource(dstTex.Get(), 0, nullptr, nv12, static_cast<UINT>(width_), 0);
+        if (!createDxgiSurfaceBuffer(dstTex.Get(), buffer, err)) return false;
+    }
     if (!requireHr(sample->AddBuffer(buffer.Get()), "Add input buffer", err)) return false;
     return submitSample(sample.Get(), pts, key, callback, err, isStaticSettle);
 }

@@ -184,18 +184,52 @@ static int penaltyScore(const uint8_t *grid, int size) {
     return score;
 }
 
+static int alnumVal(uint8_t c) {
+    if (c >= '0' && c <= '9') return (int)(c - '0');
+    if (c >= 'A' && c <= 'Z') return (int)(c - 'A' + 10);
+    switch (c) {
+        case ' ': return 36;
+        case '$': return 37;
+        case '%': return 38;
+        case '*': return 39;
+        case '+': return 40;
+        case '-': return 41;
+        case '.': return 42;
+        case '/': return 43;
+        case ':': return 44;
+        default:  return -1;
+    }
+}
+
+static size_t payloadBitCount(size_t len, int ver, bool useAlnum) {
+    if (useAlnum) {
+        size_t hdr = 4 + (ver <= 9 ? 9 : 11);
+        return hdr + (len / 2) * 11 + (len & 1) * 6;
+    }
+    size_t hdr = 4 + (ver <= 9 ? 8 : 16);
+    return hdr + len * 8;
+}
+
 bool miniqr_encode(const uint8_t *data, size_t len, uint8_t outBuf[MINIQR_BUF_LEN]) {
     if (!outBuf || (!data && len > 0)) return false;
     outBuf[0] = 0;
-    if (len > MINIQR_MAX_DATA_LEN) return false;
+    if (len > MINIQR_MAX_ALNUM_LEN) return false;
+
+    bool useAlnum = (len > 0);
+    for (size_t i = 0; i < len; i++) {
+        if (alnumVal(data[i]) < 0) {
+            useAlnum = false;
+            break;
+        }
+    }
+    if (!useAlnum && len > MINIQR_MAX_DATA_LEN) return false;
 
     /* Find smallest version 1..10 at ECC-L */
     int ver = 0;
     for (int v = 1; v <= MINIQR_VERSION_MAX; v++) {
         int raw = rawCodewords(v);
         int dataCap = raw - ECC_PER_BLOCK[0][v - 1] * NUM_BLOCKS[0][v - 1];
-        size_t headerBits = 4 + (v <= 9 ? 8 : 16);
-        size_t neededBytes = (headerBits + len * 8 + 7) / 8;
+        size_t neededBytes = (payloadBitCount(len, v, useAlnum) + 7) / 8;
         if (neededBytes <= (size_t)dataCap) {
             ver = v;
             break;
@@ -205,8 +239,7 @@ bool miniqr_encode(const uint8_t *data, size_t len, uint8_t outBuf[MINIQR_BUF_LE
 
     /* Boost ECC level within the same version if payload still fits */
     int rawCw = rawCodewords(ver);
-    size_t hdrBits = 4 + (ver <= 9 ? 8 : 16);
-    size_t needBytes = (hdrBits + len * 8 + 7) / 8;
+    size_t needBytes = (payloadBitCount(len, ver, useAlnum) + 7) / 8;
     int ecl = 0;
     for (int e = 1; e < NUM_ECL; e++) {
         int cap = rawCw - ECC_PER_BLOCK[e][ver - 1] * NUM_BLOCKS[e][ver - 1];
@@ -230,9 +263,22 @@ bool miniqr_encode(const uint8_t *data, size_t len, uint8_t outBuf[MINIQR_BUF_LE
     } \
 } while (0)
 
-    APPEND_BITS(0x4, 4); /* Byte mode */
-    APPEND_BITS((int)len, ver <= 9 ? 8 : 16);
-    for (size_t i = 0; i < len; i++) APPEND_BITS(data[i], 8);
+    if (useAlnum) {
+        APPEND_BITS(0x2, 4); /* Alphanumeric mode */
+        APPEND_BITS((int)len, ver <= 9 ? 9 : 11);
+        size_t i = 0;
+        for (; i + 1 < len; i += 2) {
+            int pair = alnumVal(data[i]) * 45 + alnumVal(data[i + 1]);
+            APPEND_BITS(pair, 11);
+        }
+        if (i < len) {
+            APPEND_BITS(alnumVal(data[i]), 6);
+        }
+    } else {
+        APPEND_BITS(0x4, 4); /* Byte mode */
+        APPEND_BITS((int)len, ver <= 9 ? 8 : 16);
+        for (size_t i = 0; i < len; i++) APPEND_BITS(data[i], 8);
+    }
 #undef APPEND_BITS
 
     /* Terminator (up to 4 zero bits) + pad to byte boundary */

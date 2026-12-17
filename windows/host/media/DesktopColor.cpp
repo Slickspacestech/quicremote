@@ -12,126 +12,91 @@ struct ColorParams {
 };
 static_assert(sizeof(ColorParams) == 16);
 
-const char kRgbToNv12Hlsl[] = R"(
-Texture2D srcTex : register(t0);
-SamplerState srcSampler : register(s0);
-
-cbuffer ColorParams : register(b0) {
-    uint mode;
-    float sdrWhiteScale;
-    float dstWidth;
-    float dstHeight;
-};
-
-struct VSOut {
-    float4 pos : SV_Position;
-};
-
-VSOut vsMain(uint id : SV_VertexID) {
-    VSOut o;
-    float2 uv = float2((id << 1) & 2, id & 2);
-    o.pos = float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
-    return o;
+const char kRgbToNv12Hlsl[] = R"(Texture2D srcTex:register(t0);
+SamplerState srcSampler:register(s0);
+cbuffer ColorParams:register(b0){uint mode;float sdrWhiteScale;float dstWidth;float dstHeight;};
+struct VSOut{float4 pos:SV_Position;};
+VSOut vsMain(uint id:SV_VertexID){
+VSOut o;
+float2 uv=float2((id<<1)&2,id&2);
+o.pos=float4(uv*float2(2.0,-2.0)+float2(-1.0,1.0),0.0,1.0);
+return o;
 }
-
-float3 linearToSrgb(float3 c) {
-    c = saturate(c);
-    float3 lo = 12.92 * c;
-    float3 hi = 1.055 * pow(max(c, 0.0031308), 1.0 / 2.4) - 0.055;
-    return lerp(lo, hi, step(0.0031308, c));
+float3 linearToSrgb(float3 c){
+c=saturate(c);
+float3 lo=12.92*c;
+float3 hi=1.055*pow(max(c,0.0031308),1.0/2.4)-0.055;
+return lerp(lo,hi,step(0.0031308,c));
 }
-
-float3 pqToLinearNits(float3 pq) {
-    const float m1 = 2610.0 / 16384.0;
-    const float m2 = 2523.0 / 32.0;
-    const float c1 = 3424.0 / 4096.0;
-    const float c2 = 2413.0 / 128.0;
-    const float c3 = 2392.0 / 128.0;
-    float3 np = pow(saturate(pq), 1.0 / m2);
-    float3 num = max(np - c1, 0.0);
-    float3 den = max(c2 - c3 * np, 1e-6);
-    return pow(num / den, 1.0 / m1) * 10000.0;
+float3 pqToLinearNits(float3 pq){
+const float m1=2610.0/16384.0;
+const float m2=2523.0/32.0;
+const float c1=3424.0/4096.0;
+const float c2=2413.0/128.0;
+const float c3=2392.0/128.0;
+float3 np=pow(saturate(pq),1.0/m2);
+float3 num=max(np-c1,0.0);
+float3 den=max(c2-c3*np,1e-6);
+return pow(num/den,1.0/m1)*10000.0;
 }
-
-float3 toSrgb(float3 rgb) {
-    if (mode == 0u) return rgb;
-    float white = max(sdrWhiteScale, 1.0);
-    if (mode == 1u) {
-        rgb = max(rgb, 0.0) / white;
-    } else {
-        float3 nits2020 = pqToLinearNits(rgb);
-        float3 nits709 = float3(
-            dot(nits2020, float3( 1.6604910, -0.5876411, -0.0728499)),
-            dot(nits2020, float3(-0.1245505,  1.1328999, -0.0083494)),
-            dot(nits2020, float3(-0.0181508, -0.1005789,  1.1187297))
-        );
-        rgb = max(nits709, 0.0) / (white * 80.0);
-    }
-    float peak = max(rgb.r, max(rgb.g, rgb.b));
-    if (peak > 1.0) {
-        rgb /= peak;
-    }
-    return linearToSrgb(rgb);
+float3 toSrgb(float3 rgb){
+if(mode==0u)return rgb;
+float white=max(sdrWhiteScale,1.0);
+if(mode==1u){rgb=max(rgb,0.0)/white;}
+else{
+float3 nits2020=pqToLinearNits(rgb);
+float3 nits709=float3(dot(nits2020,float3(1.6604910,-0.5876411,-0.0728499)),dot(nits2020,float3(-0.1245505,1.1328999,-0.0083494)),dot(nits2020,float3(-0.0181508,-0.1005789,1.1187297)));
+rgb=max(nits709,0.0)/(white*80.0);
 }
-
-float psY(VSOut i) : SV_Target {
-    uint texW, texH;
-    srcTex.GetDimensions(texW, texH);
-    float3 rgb;
-    if (texW == uint(dstWidth) && texH == uint(dstHeight)) {
-        rgb = toSrgb(srcTex.Load(int3(int2(i.pos.xy), 0)).rgb);
-    } else {
-        float2 uv = i.pos.xy / float2(dstWidth, dstHeight);
-        rgb = toSrgb(srcTex.SampleLevel(srcSampler, uv, 0).rgb);
-    }
-    return saturate((16.0 + 219.0 * dot(rgb, float3(0.2126, 0.7152, 0.0722))) / 255.0);
+float peak=max(rgb.r,max(rgb.g,rgb.b));
+if(peak>1.0)rgb/=peak;
+return linearToSrgb(rgb);
 }
-
-float2 psUV(VSOut i) : SV_Target {
-    uint texW, texH;
-    srcTex.GetDimensions(texW, texH);
-    float3 rgb;
-    if (texW != uint(dstWidth) || texH != uint(dstHeight)) {
-        float2 invDst = 1.0 / float2(dstWidth, dstHeight);
-        float2 base = float2(2.0, 2.0) * floor(i.pos.xy);
-        float3 rgbL = toSrgb(srcTex.SampleLevel(srcSampler, (base + float2(0.0, 1.0)) * invDst, 0).rgb);
-        float3 rgbR = toSrgb(srcTex.SampleLevel(srcSampler, (base + float2(1.0, 1.0)) * invDst, 0).rgb);
-        rgb = 0.5 * (rgbL + rgbR);
-    } else if (mode == 0u) {
-        // BT.709 4:2:0 left-sited [1,2,1]/4 horizontal + [1,1]/2 vertical chroma prefilter.
-        float2 inv = 1.0 / float2(texW, texH);
-        float2 base = float2(2.0, 2.0) * floor(i.pos.xy);
-        float3 rgbL = srcTex.SampleLevel(srcSampler, (base + float2(0.0, 1.0)) * inv, 0).rgb;
-        float3 rgbR = srcTex.SampleLevel(srcSampler, (base + float2(1.0, 1.0)) * inv, 0).rgb;
-        rgb = 0.5 * (rgbL + rgbR);
-    } else {
-        // Convert HDR to sRGB per texel before chroma averaging.
-        int2 p = 2 * int2(i.pos.xy);
-        int maxX = int(texW) - 1;
-        int maxY = int(texH) - 1;
-        int x0 = max(p.x - 1, 0);
-        int x1 = min(p.x, maxX);
-        int x2 = min(p.x + 1, maxX);
-        int y0 = min(p.y, maxY);
-        int y1 = min(p.y + 1, maxY);
-        float3 r0 = 0.25 * toSrgb(srcTex.Load(int3(x0, y0, 0)).rgb)
-                  + 0.50 * toSrgb(srcTex.Load(int3(x1, y0, 0)).rgb)
-                  + 0.25 * toSrgb(srcTex.Load(int3(x2, y0, 0)).rgb);
-        float3 r1 = 0.25 * toSrgb(srcTex.Load(int3(x0, y1, 0)).rgb)
-                  + 0.50 * toSrgb(srcTex.Load(int3(x1, y1, 0)).rgb)
-                  + 0.25 * toSrgb(srcTex.Load(int3(x2, y1, 0)).rgb);
-        rgb = 0.5 * (r0 + r1);
-    }
-    float cb = (128.0 + 224.0 * dot(rgb, float3(-0.114572, -0.385428, 0.5))) / 255.0;
-    float cr = (128.0 + 224.0 * dot(rgb, float3(0.5, -0.454153, -0.045847))) / 255.0;
-    return saturate(float2(cb, cr));
+float psY(VSOut i):SV_Target{
+uint texW,texH;
+srcTex.GetDimensions(texW,texH);
+float3 rgb;
+if(texW==uint(dstWidth)&&texH==uint(dstHeight)){rgb=toSrgb(srcTex.Load(int3(int2(i.pos.xy),0)).rgb);}
+else{float2 uv=i.pos.xy/float2(dstWidth,dstHeight);rgb=toSrgb(srcTex.SampleLevel(srcSampler,uv,0).rgb);}
+return saturate((16.0+219.0*dot(rgb,float3(0.2126,0.7152,0.0722)))/255.0);
 }
-
-float4 psTonemap(VSOut i) : SV_Target {
-    float3 rgb = toSrgb(srcTex.Load(int3(int2(i.pos.xy), 0)).rgb);
-    return float4(rgb, 1.0);
+float2 psUV(VSOut i):SV_Target{
+uint texW,texH;
+srcTex.GetDimensions(texW,texH);
+float3 rgb;
+if(texW!=uint(dstWidth)||texH!=uint(dstHeight)){
+float2 invDst=1.0/float2(dstWidth,dstHeight);
+float2 base=float2(2.0,2.0)*floor(i.pos.xy);
+float3 rgbL=toSrgb(srcTex.SampleLevel(srcSampler,(base+float2(0.0,1.0))*invDst,0).rgb);
+float3 rgbR=toSrgb(srcTex.SampleLevel(srcSampler,(base+float2(1.0,1.0))*invDst,0).rgb);
+rgb=0.5*(rgbL+rgbR);
+}else if(mode==0u){
+float2 inv=1.0/float2(texW,texH);
+float2 base=float2(2.0,2.0)*floor(i.pos.xy);
+float3 rgbL=srcTex.SampleLevel(srcSampler,(base+float2(0.0,1.0))*inv,0).rgb;
+float3 rgbR=srcTex.SampleLevel(srcSampler,(base+float2(1.0,1.0))*inv,0).rgb;
+rgb=0.5*(rgbL+rgbR);
+}else{
+int2 p=2*int2(i.pos.xy);
+int maxX=int(texW)-1;
+int maxY=int(texH)-1;
+int x0=max(p.x-1,0);
+int x1=min(p.x,maxX);
+int x2=min(p.x+1,maxX);
+int y0=min(p.y,maxY);
+int y1=min(p.y+1,maxY);
+float3 r0=0.25*toSrgb(srcTex.Load(int3(x0,y0,0)).rgb)+0.50*toSrgb(srcTex.Load(int3(x1,y0,0)).rgb)+0.25*toSrgb(srcTex.Load(int3(x2,y0,0)).rgb);
+float3 r1=0.25*toSrgb(srcTex.Load(int3(x0,y1,0)).rgb)+0.50*toSrgb(srcTex.Load(int3(x1,y1,0)).rgb)+0.25*toSrgb(srcTex.Load(int3(x2,y1,0)).rgb);
+rgb=0.5*(r0+r1);
 }
-)";
+float cb=(128.0+224.0*dot(rgb,float3(-0.114572,-0.385428,0.5)))/255.0;
+float cr=(128.0+224.0*dot(rgb,float3(0.5,-0.454153,-0.045847)))/255.0;
+return saturate(float2(cb,cr));
+}
+float4 psTonemap(VSOut i):SV_Target{
+float3 rgb=toSrgb(srcTex.Load(int3(int2(i.pos.xy),0)).rgb);
+return float4(rgb,1.0);
+})";
 
 DXGI_FORMAT resolveSrvFormat(DXGI_FORMAT format) {
     switch (format) {

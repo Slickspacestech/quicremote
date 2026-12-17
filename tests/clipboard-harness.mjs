@@ -34,26 +34,81 @@ function makeClassList() {
   };
 }
 
-function makeElement(id = '') {
-  return {
+function makeElement(id = '', { onFocus, onRemove } = {}) {
+  const listeners = new Map();
+  const children = [];
+  const el = {
     id,
+    tagName: id.toUpperCase(),
     hidden: true,
     textContent: '',
+    value: '',
     onclick: null,
     offsetWidth: 0,
     offsetHeight: 0,
     style: {},
     dataset: {},
+    attributes: {},
+    children,
+    parentNode: null,
+    selected: false,
+    selectionRange: null,
+    focusCount: 0,
     classList: makeClassList(),
-    setAttribute() {},
+    setAttribute(k, v) { el.attributes[k] = v; },
+    getAttribute(k) { return el.attributes[k] ?? null; },
     querySelectorAll: () => [],
     closest: () => null,
-    append() {},
+    append(...nodes) {
+      for (const n of nodes) {
+        if (!n) continue;
+        n.parentNode = el;
+        children.push(n);
+      }
+    },
+    insertBefore(node, ref) {
+      if (!node) return node;
+      node.parentNode = el;
+      const idx = ref ? children.indexOf(ref) : -1;
+      if (idx === -1) children.push(node);
+      else children.splice(idx, 0, node);
+      return node;
+    },
+    contains(target) {
+      if (!target) return false;
+      if (target === el) return true;
+      return children.some((c) => c === target || c.contains?.(target));
+    },
     click() {},
-    remove() {},
-    replaceChildren() {},
-    focus() {},
+    remove() {
+      if (el.parentNode?.children) {
+        const idx = el.parentNode.children.indexOf(el);
+        if (idx !== -1) el.parentNode.children.splice(idx, 1);
+      }
+      el.parentNode = null;
+      onRemove?.(el);
+    },
+    replaceChildren() { children.length = 0; },
+    focus() {
+      el.focusCount++;
+      onFocus?.(el);
+    },
+    select() { el.selected = true; },
+    setSelectionRange(start, end) { el.selectionRange = [start, end]; },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      listeners.get(type)?.delete(fn);
+    },
+    dispatchEvent(type, ev = {}) {
+      const event = { preventDefault() {}, ...ev };
+      for (const fn of listeners.get(type) ?? []) fn(event);
+      return event;
+    },
   };
+  return el;
 }
 
 export function createFakeClock() {
@@ -106,7 +161,7 @@ export function createFakeClock() {
   return { advance, restore };
 }
 
-export function createClipboardHarness({ session = { id: 'sess-A' } } = {}) {
+export function createClipboardHarness({ session = { id: 'sess-A' }, clipboard = 'default', execCommand = null } = {}) {
   const windowListeners = new Map();
   const docListeners = new Map();
   const stageListeners = new Map();
@@ -118,23 +173,37 @@ export function createClipboardHarness({ session = { id: 'sess-A' } } = {}) {
     for (const fn of map.get(type) ?? []) fn(ev);
   };
 
+  let activeElement = null;
+  let body = null;
+  const setActive = (el) => { activeElement = el; };
+  const handleRemove = (el) => { if (activeElement === el) activeElement = body; };
+  const makeEl = (id) => makeElement(id, { onFocus: setActive, onRemove: handleRemove });
+
   const els = new Map([
-    ['transferToast', makeElement('transferToast')],
-    ['transferToastText', makeElement('transferToastText')],
-    ['transferToastAction', makeElement('transferToastAction')],
-    ['transferToastDismiss', makeElement('transferToastDismiss')],
-    ['transferQueue', makeElement('transferQueue')],
-    ['transferQueueTitle', makeElement('transferQueueTitle')],
-    ['transferQueueList', makeElement('transferQueueList')],
-    ['transferQueueToggle', makeElement('transferQueueToggle')],
-    ['dropDock', makeElement('dropDock')],
-    ['dropCursorBadge', makeElement('dropCursorBadge')],
-    ['dropCursorLabel', makeElement('dropCursorLabel')],
+    ['transferToast', makeEl('transferToast')],
+    ['transferToastText', makeEl('transferToastText')],
+    ['transferToastAction', makeEl('transferToastAction')],
+    ['transferToastDismiss', makeEl('transferToastDismiss')],
+    ['transferQueue', makeEl('transferQueue')],
+    ['transferQueueTitle', makeEl('transferQueueTitle')],
+    ['transferQueueList', makeEl('transferQueueList')],
+    ['transferQueueToggle', makeEl('transferQueueToggle')],
+    ['dropDock', makeEl('dropDock')],
+    ['dropCursorBadge', makeEl('dropCursorBadge')],
+    ['dropCursorLabel', makeEl('dropCursorLabel')],
   ]);
+  els.get('transferToast').append(
+    els.get('transferToastText'),
+    els.get('transferToastAction'),
+    els.get('transferToastDismiss'),
+  );
 
   let focused = true;
   let docHidden = false;
   let currentSession = session;
+  body = makeEl('body');
+  const execCalls = [];
+  let execCommandHandler = execCommand;
 
   globalThis.window = {
     innerWidth: 1280,
@@ -144,13 +213,21 @@ export function createClipboardHarness({ session = { id: 'sess-A' } } = {}) {
   };
   globalThis.document = {
     get hidden() { return docHidden; },
+    get activeElement() { return activeElement; },
+    set activeElement(v) { activeElement = v; },
     hasFocus: () => focused,
     getElementById: (id) => els.get(id) || null,
     addEventListener: (type, fn) => add(docListeners, type, fn),
     removeEventListener() {},
-    createElement: (tag) => makeElement(tag),
-    createDocumentFragment: () => makeElement('frag'),
-    body: { append() {} },
+    createElement: (tag) => makeEl(tag),
+    createDocumentFragment: () => makeEl('frag'),
+    body,
+    execCommand: (cmd) => {
+      const copied = activeElement?.value ?? '';
+      execCalls.push({ cmd, text: copied });
+      if (typeof execCommandHandler === 'function') return execCommandHandler(cmd, copied);
+      return false;
+    },
   };
   globalThis.requestAnimationFrame = (cb) => setTimeout(cb, 0);
 
@@ -161,23 +238,23 @@ export function createClipboardHarness({ session = { id: 'sess-A' } } = {}) {
     localText = text;
   };
 
+  const defaultClipboard = {
+    async read() {
+      if (localItems !== null) return localItems;
+      return [];
+    },
+    async readText() {
+      return localText;
+    },
+    async writeText(text) {
+      writeCalls.push(text);
+      return writeHandler(text);
+    },
+  };
+  const navigatorValue = clipboard === null ? {} : { clipboard: clipboard === 'default' ? defaultClipboard : clipboard };
   Object.defineProperty(globalThis, 'navigator', {
     configurable: true,
-    value: {
-      clipboard: {
-        async read() {
-          if (localItems !== null) return localItems;
-          return [];
-        },
-        async readText() {
-          return localText;
-        },
-        async writeText(text) {
-          writeCalls.push(text);
-          return writeHandler(text);
-        },
-      },
-    },
+    value: navigatorValue,
   });
 
   const fetchCalls = [];
@@ -241,7 +318,7 @@ export function createClipboardHarness({ session = { id: 'sess-A' } } = {}) {
     }
   };
 
-  const stage = makeElement('stage');
+  const stage = makeEl('stage');
   stage.addEventListener = (type, fn) => add(stageListeners, type, fn);
   stage.removeEventListener = () => {};
   const transfer = installTransfer({
@@ -250,14 +327,25 @@ export function createClipboardHarness({ session = { id: 'sess-A' } } = {}) {
     getCurrent: () => currentSession,
     getDisplay: () => ({ id: 'display-1' }),
     getHostName: () => 'TestHost',
+    restoreStageFocus: (expectedEl) => {
+      if (globalThis.document.getElementById('panel')?.open || globalThis.document.getElementById('connection')?.hidden === false) return;
+      const active = globalThis.document.activeElement;
+      if (!active || active === body || active === globalThis.document.documentElement ||
+        (expectedEl && (active === expectedEl || expectedEl.contains?.(active)))) {
+        stage.focus({ preventScroll: true });
+      }
+    },
   });
 
   return {
     transfer,
+    stage,
     els,
     fetchCalls,
     xhrCalls,
     writeCalls,
+    execCalls,
+    setExecCommand(fn) { execCommandHandler = fn; },
     setLocalText(t) { localText = t; localItems = null; },
     setLocalItems(items) { localItems = items; },
     setWriteHandler(fn) { writeHandler = fn; },

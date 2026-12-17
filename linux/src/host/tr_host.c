@@ -2,7 +2,11 @@
 #include "tr_settings.h"
 
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
+#ifdef __linux__
+#include <sys/random.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -54,6 +58,97 @@ uint64_t tr_host_now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000ULL);
+}
+
+static const char TR_CROCKFORD_ALPHABET[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+#define TR_SHORT_DIRECT_TOKEN_LEN 6
+
+static int read_csprng_bytes(uint8_t *buf, size_t len) {
+    size_t got = 0;
+#ifdef __linux__
+    while (got < len) {
+        ssize_t r = getrandom(buf + got, len - got, 0);
+        if (r > 0) {
+            got += (size_t)r;
+            continue;
+        }
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0 && errno == ENOSYS) break;
+        return -1;
+    }
+    if (got == len) return 0;
+#endif
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd < 0) return -1;
+    while (got < len) {
+        ssize_t r = read(fd, buf + got, len - got);
+        if (r > 0) {
+            got += (size_t)r;
+            continue;
+        }
+        if (r < 0 && errno == EINTR) continue;
+        close(fd);
+        return -1;
+    }
+    close(fd);
+    return 0;
+}
+
+int tr_host_generate_direct_token(char *out, size_t cap) {
+    if (!out || cap < TR_SHORT_DIRECT_TOKEN_LEN + 1) {
+        if (out && cap > 0) memset(out, 0, cap);
+        return -1;
+    }
+    uint8_t raw[TR_SHORT_DIRECT_TOKEN_LEN];
+    if (read_csprng_bytes(raw, sizeof(raw)) != 0) {
+        memset(out, 0, cap);
+        return -1;
+    }
+    for (size_t i = 0; i < TR_SHORT_DIRECT_TOKEN_LEN; ++i) {
+        out[i] = TR_CROCKFORD_ALPHABET[raw[i] & 31];
+    }
+    out[TR_SHORT_DIRECT_TOKEN_LEN] = '\0';
+    return 0;
+}
+
+bool tr_host_is_short_direct_token(const char *token) {
+    if (!token) return false;
+    size_t len = strlen(token);
+    if (len != TR_SHORT_DIRECT_TOKEN_LEN) return false;
+    for (size_t i = 0; i < len; ++i) {
+        if (!strchr(TR_CROCKFORD_ALPHABET, token[i])) return false;
+    }
+    return true;
+}
+
+bool tr_host_direct_token_matches(const char *candidate, const char *expected) {
+    if (!candidate || !expected || !expected[0]) return false;
+    if (!tr_host_is_short_direct_token(expected)) {
+        return tailhttp_const_time_eq(candidate, expected);
+    }
+    char norm[64];
+    size_t n = 0;
+    for (const unsigned char *p = (const unsigned char *)candidate; *p; ++p) {
+        unsigned char c = *p;
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '-') continue;
+        if (c >= 'a' && c <= 'z') c = (unsigned char)(c - 32);
+        if (c == 'O') c = '0';
+        else if (c == 'I' || c == 'L') c = '1';
+        if (n + 1 >= sizeof(norm)) return false;
+        norm[n++] = (char)c;
+    }
+    norm[n] = '\0';
+    return tailhttp_const_time_eq(norm, expected);
+}
+
+void tr_host_format_direct_share_url(const char *ip, uint16_t port, const char *token,
+                                     char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    if (tr_host_is_short_direct_token(token)) {
+        snprintf(out, cap, "http://%s:%u/t/%s", ip, (unsigned)port, token);
+    } else {
+        snprintf(out, cap, "http://%s:%u/?token=%s", ip, (unsigned)port, token);
+    }
 }
 
 void tr_host_generate_random_hex(char *out, size_t nbytes) {
@@ -317,9 +412,41 @@ static void cleanup_idle_virtual_display(tr_host_t *host) {
     pthread_mutex_unlock(&host->vdisp_mu);
 }
 
+static uint64_t run_update_check(tr_host_t *host, uint64_t now) {
+    tr_update_info_t info;
+    if (!tr_update_fetch(TAILREMOTE_VERSION, &host->update_stop, &info)) {
+        return now + 30ULL * 60ULL * 1000ULL;
+    }
+
+    char notify_ver[64] = {0};
+    pthread_mutex_lock(&host->mu);
+    if (!host->stopping) {
+        host->update = info;
+        if (info.available && info.latest[0] &&
+            strcmp(host->notified_update_version, info.latest) != 0) {
+            snprintf(host->notified_update_version, sizeof(host->notified_update_version),
+                     "%s", info.latest);
+            snprintf(notify_ver, sizeof(notify_ver), "%s", info.latest);
+        }
+    }
+    pthread_mutex_unlock(&host->mu);
+
+    if (notify_ver[0]) {
+        char body[192];
+        snprintf(body, sizeof(body),
+                 "TailRemote v%s is available. Click Update in the TailRemote panel to upgrade.",
+                 notify_ver);
+        (void)tr_omarchy_notify("TailRemote update available", body);
+    }
+    return now + 6ULL * 3600ULL * 1000ULL;
+}
+
 static void *reaper_thread_main(void *arg) {
     tr_host_t *host = (tr_host_t *)arg;
-    uint64_t last_ts_check_ms = tr_host_now_ms();
+    uint64_t start_ms = tr_host_now_ms();
+    uint64_t last_ts_check_ms = start_ms;
+    const char *upd_env = getenv("TAILREMOTE_UPDATE_URL");
+    uint64_t next_update_check_ms = start_ms + ((upd_env && upd_env[0]) ? 1000ULL : 5000ULL);
     bool ts_needs_recovery = false;
 
     pthread_mutex_lock(&host->mu);
@@ -342,7 +469,9 @@ static void *reaper_thread_main(void *arg) {
 
         struct timespec ts;
         clock_gettime(CLOCK_MONOTONIC, &ts);
-        ts.tv_sec += idle_pending ? 1 : (ts_needs_recovery ? 4 : 5);
+        uint64_t cur_ms = tr_host_now_ms();
+        bool update_soon = (next_update_check_ms <= cur_ms + 2000ULL);
+        ts.tv_sec += (idle_pending || update_soon) ? 1 : (ts_needs_recovery ? 4 : 5);
         pthread_cond_timedwait(&host->reaper_cv, &host->reaper_mu, &ts);
         if (host->reaper_stop) break;
         pthread_mutex_unlock(&host->reaper_mu);
@@ -354,6 +483,9 @@ static void *reaper_thread_main(void *arg) {
         if (ts_needs_recovery || periodic_check) {
             last_ts_check_ms = now;
             ts_needs_recovery = refresh_tailscale_state(host, periodic_check);
+        }
+        if (now >= next_update_check_ms) {
+            next_update_check_ms = run_update_check(host, tr_host_now_ms());
         }
 
         pthread_mutex_lock(&host->reaper_mu);
@@ -397,7 +529,10 @@ tr_host_t *tr_host_create(const tr_host_config_t *cfg) {
     if (cfg->direct_token && cfg->direct_token[0]) {
         snprintf(host->direct_token, sizeof(host->direct_token), "%s", cfg->direct_token);
     } else if (!host->direct_token[0]) {
-        tr_host_generate_random_hex(host->direct_token, 16);
+        if (tr_host_generate_direct_token(host->direct_token, sizeof(host->direct_token)) != 0) {
+            free(host);
+            return NULL;
+        }
     }
 
     pthread_mutex_init(&host->mu, NULL);
@@ -442,8 +577,8 @@ int tr_host_start(tr_host_t *host) {
     if (host->cfg.direct_mode) {
         char ips[4][64];
         size_t n = tr_tailscale_local_ipv4s(ips, 4);
-        snprintf(host->url, sizeof(host->url), "http://%s:%u/?token=%s",
-                 n > 0 ? ips[0] : "127.0.0.1", (unsigned)bound_port, host->direct_token);
+        tr_host_format_direct_share_url(n > 0 ? ips[0] : "127.0.0.1", bound_port,
+                                        host->direct_token, host->url, sizeof(host->url));
     } else if (host->ts.running && host->ts.url[0] && !host->cfg.no_serve) {
         char serr[256] = {0};
         if (tr_tailscale_serve_start(bound_port, host->cfg.https_port, serr, sizeof(serr)) == 0) {
@@ -479,6 +614,7 @@ int tr_host_start(tr_host_t *host) {
     }
 
     host->reaper_stop = false;
+    atomic_store(&host->update_stop, false);
     if (pthread_create(&host->reaper_thread, NULL, reaper_thread_main, host) == 0) {
         host->reaper_started = true;
     }
@@ -491,6 +627,7 @@ int tr_host_start(tr_host_t *host) {
 
 void tr_host_stop(tr_host_t *host) {
     if (!host) return;
+    atomic_store(&host->update_stop, true);
     pthread_mutex_lock(&host->mu);
     host->stopping = true;
     pthread_mutex_unlock(&host->mu);

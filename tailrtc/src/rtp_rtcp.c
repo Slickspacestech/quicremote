@@ -56,28 +56,27 @@ void tailrtc_rtp_sender_set_playout_delay(tailrtc_rtp_sender_t *sender,
     sender->playout_delay_ext_id = (ext_id >= 1u && ext_id <= 14u) ? ext_id : 0u;
 }
 
+void tailrtc_rtp_sender_set_playout_delay_bounds(tailrtc_rtp_sender_t *sender,
+                                                 unsigned min_10ms,
+                                                 unsigned max_10ms)
+{
+    if (!sender) {
+        return;
+    }
+    unsigned packed = ((min_10ms & 0xFFFu) << 12) | (max_10ms & 0xFFFu);
+    atomic_store_explicit(&sender->playout_delay_packed, packed, memory_order_relaxed);
+}
+
 void tailrtc_rtp_sender_update_playout_delay(tailrtc_rtp_sender_t *sender,
                                              double rtt_ms)
 {
     if (!sender || !(rtt_ms > 0.0)) {
         return;
     }
-    unsigned min_10ms;
-    unsigned max_10ms;
-    if (rtt_ms < 3.0) {
-        min_10ms = 0u;
-        max_10ms = 0u;
-    } else if (rtt_ms < 15.0) {
-        min_10ms = 0u;
-        max_10ms = 2u;
-    } else if (rtt_ms >= 20.0) {
-        min_10ms = 0u;
-        max_10ms = 10u;
-    } else {
-        return;
+    unsigned max_10ms = (rtt_ms < 3.0) ? 0u : (rtt_ms < 15.0) ? 2u : (rtt_ms >= 20.0) ? 10u : 0xFFFFu;
+    if (max_10ms <= 0xFFFu) {
+        tailrtc_rtp_sender_set_playout_delay_bounds(sender, 0u, max_10ms);
     }
-    unsigned packed = ((min_10ms & 0xFFFu) << 12) | (max_10ms & 0xFFFu);
-    atomic_store_explicit(&sender->playout_delay_packed, packed, memory_order_relaxed);
 }
 
 void tailrtc_rtp_sender_set_twcc(tailrtc_rtp_sender_t *sender,

@@ -115,7 +115,15 @@ static char *build_status_json(tr_host_t *host, const tailhttp_req_t *req, bool 
 
     tr_jb_kv_obj_begin(&jb, "update");
     tr_jb_kv_str(&jb, "current", TAILREMOTE_VERSION);
-    tr_jb_kv_str(&jb, "state", "idle");
+    if (host->update.available && host->update.latest[0]) {
+        tr_jb_kv_str(&jb, "latest", host->update.latest);
+        tr_jb_kv_str(&jb, "state", "available");
+        if (host->update.notes[0]) tr_jb_kv_str(&jb, "notes", host->update.notes);
+        if (host->update.release_url[0]) tr_jb_kv_str(&jb, "releaseUrl", host->update.release_url);
+        if (host->update.pkg_url[0]) tr_jb_kv_str(&jb, "pkgUrl", host->update.pkg_url);
+    } else {
+        tr_jb_kv_str(&jb, "state", "idle");
+    }
     tr_jb_obj_end(&jb);
 
     if (local && !host->cfg.direct_mode) {

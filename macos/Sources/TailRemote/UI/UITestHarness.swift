@@ -150,6 +150,16 @@ enum UITestHarness {
         pump(0.02)
         check(vc.directCard.portPill.accessibilityPerformPress(), "smoke-popover-close")
 
+        model.performBatch {
+            model.directEnabled = false
+            model.directError = "Port in use"
+        }
+        win.layoutIfNeeded()
+        check(!vc.directCard.portPill.isHidden, "smoke-disabled-port-visible")
+        check(vc.directCard.portPill.accessibilityPerformPress(), "smoke-disabled-popover-open")
+        pump(0.02)
+        check(vc.directCard.portPill.accessibilityPerformPress(), "smoke-disabled-popover-close")
+
         check(vc.tailscaleTabBtn.control.accessibilityPerformPress(), "smoke-tab-ts")
         win.layoutIfNeeded()
         check(model.shareTab == .tailscale && !vc.tailscaleCard.view.isHidden, "smoke-tab-ts-state")
@@ -212,10 +222,13 @@ enum UITestHarness {
             case 2:
                 let ready = (nextRand(&state) % 3) != 0
                 model.performBatch { model.screenRecording = ready; model.accessibility = ready }
+                if !ready { popoverOpen = false }
             case 3:
                 if isOpen && model.screenRecording && model.accessibility {
-                    let btn = (nextRand(&state) & 1) == 0 ? vc.tailscaleTabBtn.control : vc.directTabBtn.control
+                    let toTailscale = (nextRand(&state) & 1) == 0
+                    let btn = toTailscale ? vc.tailscaleTabBtn.control : vc.directTabBtn.control
                     _ = btn.accessibilityPerformPress()
+                    if toTailscale { popoverOpen = false }
                 }
             case 4:
                 let on = (nextRand(&state) & 1) == 1
@@ -226,10 +239,9 @@ enum UITestHarness {
                     model.directToken = on ? "fedcba9876543210fedcba9876543210" : ""
                     model.directInterfaces = noIf ? [] : ifaces
                     model.directError = hasErr ? "Port in use" : nil
-                    if !on { popoverOpen = false }
                 }
             case 5:
-                if isOpen && model.screenRecording && model.accessibility && model.shareTab == .direct && model.directEnabled {
+                if isOpen && model.screenRecording && model.accessibility && model.shareTab == .direct {
                     vc.directCard.togglePortPopover()
                     popoverOpen.toggle()
                 }

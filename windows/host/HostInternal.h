@@ -13,7 +13,14 @@ using Req = http::Request;
 using Res = http::Response;
 struct Active { std::string owner, displayID, hostIP; bool direct = false; std::shared_ptr<Session> session; };
 using SessionMap = tv::FlatMap<std::string, Active>;
-using AuthFailures = tv::FlatMap<std::string, std::vector<std::chrono::steady_clock::time_point>>;
+struct AuthFailures {
+    tv::FlatMap<std::string, std::vector<std::chrono::steady_clock::time_point>> byPeer;
+    std::vector<std::chrono::steady_clock::time_point> global;
+    void clear() {
+        byPeer.clear();
+        global.clear();
+    }
+};
 void reply(Res& res, const MutJsonDoc& body, int status = 200);
 void replyEmpty(Res& res, int status = 200);
 void replyError(Res& res, std::string_view msg, int status = 400);

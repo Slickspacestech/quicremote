@@ -89,6 +89,13 @@ typedef struct {
     bool qr_valid;
     char qr_url[300];
 
+    /* In-app update notification */
+    bool update_available;
+    char update_latest[64];
+    char update_notes[512];
+    char update_release_url[320];
+    char update_pkg_url[320];
+
     int64_t copied_until_ms;
     char toast_text[128];
     int64_t toast_until_ms;

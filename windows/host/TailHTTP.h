@@ -18,9 +18,7 @@ public:
     void sessionEnded();
     void noteCongestion();
     uint64_t reserveDeadlineNs(size_t bytes);
-    uint64_t reserveDelayNs(size_t bytes);
     void pace(size_t bytes, const std::atomic<bool>* abort = nullptr);
-    uint64_t currentCapBytesPerSec() const { return capBytesPerSec_.load(std::memory_order_acquire); }
 
 private:
     static uint64_t monotonicNowNs();

@@ -321,13 +321,6 @@ uint64_t TransferPacer::reserveDeadlineNs(size_t bytes) {
     return deadline;
 }
 
-uint64_t TransferPacer::reserveDelayNs(size_t bytes) {
-    const uint64_t target = reserveDeadlineNs(bytes);
-    if (target == 0) return 0;
-    const uint64_t now = monotonicNowNs();
-    return target > now ? (target - now) : 0ull;
-}
-
 void TransferPacer::pace(size_t bytes, const std::atomic<bool>* abort) {
     const uint64_t target = reserveDeadlineNs(bytes);
     if (target == 0) {

@@ -265,3 +265,186 @@ test('session-switch isolation prevents stale GET, POST, or Copy toast from clob
     clock.restore();
   }
 });
+
+test('non-secure HTTP host->viewer copy uses synchronous execCommand and falls back to selectable surface', async () => {
+  const clock = createFakeClock();
+  try {
+    const h = createClipboardHarness({ clipboard: null, execCommand: () => true });
+
+    // 1. Synchronous 1-click Copy via execCommand('copy')
+    await h.transfer.handleRemoteMessage({ type: 'clipboard-text', text: 'http-secret' });
+    await clock.advance(30);
+    const toast = h.els.get('transferToast');
+    const actionBtn = h.els.get('transferToastAction');
+    assert.equal(toast.hidden, false);
+    assert.equal(actionBtn.hidden, false);
+
+    // Click Copy: must execute synchronously without awaiting
+    globalThis.document.activeElement = actionBtn;
+    const focusBefore = h.stage.focusCount;
+    actionBtn.onclick();
+    assert.deepEqual(h.execCalls, [{ cmd: 'copy', text: 'http-secret' }]);
+    assert.equal(h.stage.focusCount, focusBefore + 1);
+    await clock.advance(250);
+    assert.equal(toast.hidden, true);
+
+    // Stale Copy click after session switch is a no-op
+    await h.transfer.handleRemoteMessage({ type: 'clipboard-text', text: 'sess-A-only' });
+    await clock.advance(30);
+    const staleClick = actionBtn.onclick;
+    h.setSession({ id: 'sess-B' });
+    h.execCalls.length = 0;
+    staleClick();
+    assert.equal(h.execCalls.length, 0);
+
+    // 2. When execCommand('copy') returns false, open selectable readonly textarea surface
+    h.setExecCommand(() => false);
+    await h.transfer.handleRemoteMessage({ type: 'clipboard-text', text: '<img src=x onerror=alert(1)>' });
+    await clock.advance(30);
+    actionBtn.onclick();
+    assert.equal(h.transfer.hasActionToast(), true);
+    const field = toast.children.find((c) => c.tagName === 'TEXTAREA');
+    assert.ok(field);
+    assert.equal(field.value, '<img src=x onerror=alert(1)>');
+    assert.equal(field.readOnly, true);
+    assert.equal(field.selected, true);
+
+    // Native copy event writes selected text to clipboardData before scrubbing textarea and restoring stage focus
+    const focusBeforeCopy = h.stage.focusCount;
+    const copiedPayload = [];
+    let copyPrevented = false;
+    field.dispatchEvent('copy', {
+      clipboardData: { setData: (type, data) => copiedPayload.push([type, data]) },
+      preventDefault() { copyPrevented = true; },
+    });
+    assert.deepEqual(copiedPayload, [['text/plain', '<img src=x onerror=alert(1)>']]);
+    assert.equal(copyPrevented, true);
+    assert.equal(field.value, '');
+    assert.equal(h.stage.focusCount, focusBeforeCopy + 1);
+    await clock.advance(250);
+    assert.equal(toast.hidden, true);
+
+    // Escape closes surface and scrubs textarea
+    await h.transfer.handleRemoteMessage({ type: 'clipboard-text', text: 'escape-me' });
+    await clock.advance(30);
+    actionBtn.onclick();
+    const escField = toast.children.find((c) => c.tagName === 'TEXTAREA');
+    assert.ok(escField);
+    escField.dispatchEvent('keydown', { key: 'Escape' });
+    assert.equal(escField.value, '');
+    await clock.advance(250);
+    assert.equal(toast.hidden, true);
+
+    // Explicit session reset scrubs open surface immediately without any subsequent clipboard message
+    await h.transfer.handleRemoteMessage({ type: 'clipboard-text', text: 'session-secret' });
+    await clock.advance(30);
+    actionBtn.onclick();
+    const sessField = toast.children.find((c) => c.tagName === 'TEXTAREA');
+    assert.ok(sessField);
+    h.setSession({ id: 'sess-C' });
+    h.transfer.resetSession();
+    assert.equal(sessField.value, '');
+    assert.equal(toast.children.includes(sessField), false);
+  } finally {
+    clock.restore();
+  }
+});
+
+test('secure context writeText rejection inside Copy click escalates to selectable surface instead of looping', async () => {
+  const clock = createFakeClock();
+  try {
+    const h = createClipboardHarness();
+    h.setWriteHandler(async () => { throw new Error('NotAllowedError'); });
+
+    await h.transfer.handleRemoteMessage({ type: 'clipboard-text', text: 'blocked-write' });
+    await clock.advance(30);
+    const toast = h.els.get('transferToast');
+    const actionBtn = h.els.get('transferToastAction');
+    assert.equal(actionBtn.hidden, false);
+
+    actionBtn.onclick();
+    await flushMicrotasks();
+    assert.equal(actionBtn.hidden, true);
+    assert.equal(h.transfer.hasActionToast(), true);
+    const field = toast.children.find((c) => c.tagName === 'TEXTAREA');
+    assert.ok(field);
+    assert.equal(field.value, 'blocked-write');
+
+    // A newer clipboard-text message immediately scrubs the stale copy surface and restores stage focus
+    h.setWriteHandler(async () => {});
+    const focusBeforeNew = h.stage.focusCount;
+    await h.transfer.handleRemoteMessage({ type: 'clipboard-text', text: 'fresh-auto-write' });
+    assert.equal(field.value, '');
+    assert.equal(toast.children.includes(field), false);
+    assert.equal(h.stage.focusCount, focusBeforeNew + 1);
+    await clock.advance(30);
+    assert.equal(h.writeCalls.at(-1), 'fresh-auto-write');
+  } finally {
+    clock.restore();
+  }
+});
+
+test('non-secure HTTP viewer->host paste shows rate-limited Paste toast and uploads native paste payload', async () => {
+  const clock = createFakeClock();
+  try {
+    const h = createClipboardHarness({ clipboard: null });
+    const toast = h.els.get('transferToast');
+    const actionBtn = h.els.get('transferToastAction');
+
+    // First Ctrl+V with unreadable local clipboard returns true with zero POSTs and shows Paste toast
+    assert.equal(await h.transfer.syncClipboardBeforePaste(undefined), true);
+    assert.equal(h.fetchCalls.length, 0);
+    assert.equal(toast.hidden, false);
+    assert.equal(actionBtn.hidden, false);
+
+    // Rate-limited within same focus cycle
+    h.transfer.hideToast();
+    await clock.advance(250);
+    assert.equal(await h.transfer.syncClipboardBeforePaste(undefined), true);
+    assert.equal(toast.hidden, true);
+
+    // Blur resets rate limit; next sync shows Paste toast again
+    h.blur();
+    h.show();
+    assert.equal(await h.transfer.syncClipboardBeforePaste(undefined), true);
+    assert.equal(toast.hidden, false);
+
+    // Click Paste -> opens contenteditable paste box -> native paste posts to /api/clipboard
+    actionBtn.onclick();
+    assert.equal(h.transfer.hasActionToast(), true);
+    const pasteBox = toast.children.find((c) => c.contentEditable === 'true');
+    assert.ok(pasteBox);
+    pasteBox.dispatchEvent('paste', {
+      clipboardData: {
+        files: [],
+        items: [],
+        getData: (type) => (type === 'text/plain' ? 'pasted from safari' : ''),
+      },
+    });
+    await flushMicrotasks();
+    assert.equal(h.fetchCalls.length, 1);
+    assert.equal(h.fetchCalls[0].method, 'POST');
+    assert.deepEqual(h.fetchCalls[0].body, { text: 'pasted from safari' });
+
+    // Image paste through manual surface uploads via XHR and commits to /api/clipboard
+    h.blur();
+    h.show();
+    assert.equal(await h.transfer.syncClipboardBeforePaste(undefined), true);
+    actionBtn.onclick();
+    const imgBox = toast.children.find((c) => c.contentEditable === 'true');
+    const pngFile = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], 'shot.png', { type: 'image/png' });
+    imgBox.dispatchEvent('paste', {
+      clipboardData: {
+        files: [pngFile],
+        items: [],
+        getData: () => '',
+      },
+    });
+    await flushMicrotasks(24);
+    assert.equal(h.xhrCalls.length, 1);
+    assert.equal(h.fetchCalls.length, 2);
+    assert.equal(Array.isArray(h.fetchCalls[1].body.files), true);
+  } finally {
+    clock.restore();
+  }
+});
