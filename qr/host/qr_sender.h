@@ -9,6 +9,7 @@
 #include "qr_quic.h"
 #include "qr_source.h"
 
+#include <algorithm>
 #include <atomic>
 #include <functional>
 #include <memory>
@@ -34,9 +35,12 @@ struct SenderConfig {
     // values need SeIncreaseBasePriorityPrivilege: the service has it, an elevated console can.
     int gpuThreadPriority = 0;
     bool showCursor = true; // draw the PC's pointer into the picture (SetShowCursor changes it)
-    // After a change settles, resend the still picture this many times every 250 ms (each one
-    // sharpens it), then every 2 s. -1 = every 250 ms for as long as nothing changes (upstream).
-    int stillRefines = 8;
+    // After a change settles, resend the still picture up to this many times every 250 ms (each
+    // one sharpens it), then every 2 s. -1 = every 250 ms for as long as nothing changes (upstream).
+    int stillRefines = 30;
+    // ...but stop once a resend comes out smaller than this many bytes: the encoder has nothing
+    // left to sharpen. -1 = 1 byte per 1000 pixels (about 2 KB at 1080p), 0 = never stop early.
+    int refineDoneBytes = -1;
     // A hardware encoder that keeps busy pictures well under their budget is asked for more, up
     // to RustDesk's hwcodec curve (2x below 2 Mbit/s). Closed loop: see VideoSender::boost_. Off:
     // on AMD's encoder busy pictures already fill their budget, and the loop chased easy ones.
@@ -132,6 +136,10 @@ public:
 private:
     void run();
     void adapt(uint64_t nowUs, void *encoder);
+    int64_t refineDoneBytes(int width, int height) const {
+        if (cfg_.refineDoneBytes >= 0) return cfg_.refineDoneBytes;
+        return std::max<int64_t>(512, (int64_t)width * height / 1000);
+    }
 
     Session &s_;
     uint64_t displayId_;

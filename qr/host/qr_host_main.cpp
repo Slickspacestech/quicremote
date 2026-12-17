@@ -10,7 +10,7 @@
 //           [--control | --secret HEX] [--log-input] [--copy-files PATH;PATH] [--log PATH]
 //           [--files-to DIR] [--no-bulk-pacing] [--displays-change S:N] [--audio-tone] [--no-encoder-warmup]
 //           [--no-notice] [--no-direct] [--no-scenario] [--quality-vs-speed N] [--no-direct-input]
-//           [--encoder-wait-ms N] [--hw-boost] [--still-refines N] [--no-encoder-probe]
+//           [--encoder-wait-ms N] [--hw-boost] [--still-refines N] [--refine-done-bytes N] [--no-encoder-probe]
 //           [--h264-profile high|main|baseline] [--key-budget N] [--max-qp N]
 //           [--ladder full|fps|off] [--bpp-target X] [--dump-y N DIR]
 //   qr_host --install-service ARGS | --uninstall-service      (see qr_service.h)
@@ -70,8 +70,11 @@
 // viewer scales back up, and goes back up a step after 10 busy seconds with room to spare.
 // --ladder off keeps the frame rate too. --max-qp N (0 = the encoder's own, the default) caps how coarse a
 // picture may get, bitrate or not, where the encoder takes it.
-// After a change, a still picture is resent 6 times quickly, then --still-refines times every
-// 250 ms (default 8; -1 = for as long as nothing changes, as upstream), then every 2 s.
+// After a change, a still picture is resent 6 times quickly, then up to --still-refines times
+// every 250 ms (default 30; -1 = for as long as nothing changes, as upstream), then every 2 s.
+// The 250 ms resends stop sooner once one comes out under --refine-done-bytes (default: 1 byte
+// per 1000 pixels, about 2 KB at 1080p; 0 = never sooner): the picture has stopped sharpening.
+// Build 29's fixed 8 is --still-refines 8 --refine-done-bytes 0.
 // --dump-y N DIR (tests): the luma of every Nth new picture, as the encoder gets it, to
 // DIR\<capture_us>.y, for the viewer's --psnr DIR on the same PC (qr_ycmp.h).
 //
@@ -212,7 +215,7 @@ struct Args {
     bool noFirewall = false;   // --no-firewall: leave the direct rule alone (tests on one PC)
     bool scenario = true, directInput = true, hwBoost = false; // encoder tuning (see the header)
     bool encoderProbe = true;  // --no-encoder-probe: pick encoders in this process (qr_encoder_probe.h)
-    int qualityVsSpeed = 50, encoderWaitMs = 1000, stillRefines = 8, keyBudgetFrames = 4, maxQp = 0;
+    int qualityVsSpeed = 50, encoderWaitMs = 1000, stillRefines = 30, refineDoneBytes = -1, keyBudgetFrames = 4, maxQp = 0;
     std::string h264Profile = "high"; // --h264-profile
     std::string ladder = "fps";       // --ladder
     double bppTarget = 0.04;          // --bpp-target
@@ -285,6 +288,7 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--quality-vs-speed") a.qualityVsSpeed = atoi(v.c_str());
         else if (k == "--encoder-wait-ms") a.encoderWaitMs = atoi(v.c_str());
         else if (k == "--still-refines") a.stillRefines = atoi(v.c_str());
+        else if (k == "--refine-done-bytes") a.refineDoneBytes = atoi(v.c_str());
         else if (k == "--h264-profile") a.h264Profile = v;
         else if (k == "--key-budget") a.keyBudgetFrames = atoi(v.c_str());
         else if (k == "--max-qp") a.maxQp = atoi(v.c_str());
@@ -300,7 +304,7 @@ bool parse(int argc, char **argv, Args &a) {
     }
     return (a.source == "desktop" || a.source == "synthetic") && a.fps > 0 && a.fps <= 240 && a.sourceFps >= 0 && a.sourceFps <= 1000 &&
            a.syntheticDisplays >= 1 && a.syntheticDisplays <= (int)QR_MAX_DISPLAYS && a.qualityVsSpeed >= -1 &&
-           a.qualityVsSpeed <= 100 && a.encoderWaitMs >= 0 && a.stillRefines >= -1 && a.keyBudgetFrames >= 0 && a.keyBudgetFrames <= 30 && a.maxQp >= 0 && a.maxQp <= 51 &&
+           a.qualityVsSpeed <= 100 && a.encoderWaitMs >= 0 && a.stillRefines >= -1 && a.refineDoneBytes >= -1 && a.keyBudgetFrames >= 0 && a.keyBudgetFrames <= 30 && a.maxQp >= 0 && a.maxQp <= 51 &&
            (a.h264Profile == "high" || a.h264Profile == "main" || a.h264Profile == "baseline") &&
            (a.ladder == "full" || a.ladder == "fps" || a.ladder == "off") && a.bppTarget > 0 && a.bppTarget < 1 &&
            (a.gpuPriority == "normal" || a.gpuPriority == "high" || a.gpuPriority == "realtime");
@@ -1441,6 +1445,7 @@ struct Host : SessionHandler {
             cfg.logAdapt = a.logAdapt;
             cfg.gpuThreadPriority = a.gpuPriority == "normal" ? 0 : 7;
             cfg.stillRefines = a.stillRefines;
+            cfg.refineDoneBytes = a.refineDoneBytes;
             cfg.boostLowRates = a.hwBoost;
             ParseLadderMode(a.ladder, cfg.ladder); // checked by parse
             cfg.bppTarget = a.bppTarget;
@@ -1955,7 +1960,7 @@ int main(int argc, char **argv) {
                              "               [--copy-files PATH;PATH] [--device-id N --grant-key HEX [--grant-key HEX]]\n"
                              "               [--platform-file PATH] [--control-pipe NAME] [--no-notice] [--no-direct]\n"
                              "               [--no-firewall] [--no-scenario] [--quality-vs-speed N] [--no-direct-input]\n"
-                             "               [--encoder-wait-ms N] [--hw-boost] [--still-refines N] [--no-encoder-probe]\n"
+                             "               [--encoder-wait-ms N] [--hw-boost] [--still-refines N] [--refine-done-bytes N] [--no-encoder-probe]\n"
                              "               [--h264-profile high|main|baseline] [--key-budget N] [--max-qp N]\n"
                              "               [--ladder full|fps|off] [--bpp-target X] [--dump-y N DIR]\n");
         return 2;

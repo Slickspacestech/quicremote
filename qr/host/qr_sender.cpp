@@ -86,8 +86,9 @@ double pct(std::vector<double> v, double p) {
 
 // After a change, resend the still picture a few times (this also flushes a frame an async
 // hardware encoder is still holding), then every 250 ms. Upstream's capture loop does the same,
-// for ever; here the 250 ms resends stop after refineRemaining (each one sharpens the picture,
-// and a handful is enough), then one every 2 s keeps an idle screen's stream alive.
+// for ever; here the 250 ms resends stop after refineRemaining, or sooner once one comes out
+// small (the encoder has nothing left to sharpen: see refineDoneBytes), then one every 2 s
+// keeps an idle screen's stream alive.
 uint64_t still_interval_us(int settleRemaining, int refineRemaining) {
     static const int kSettleMs[6] = {35, 50, 70, 95, 120, 150};
     if (settleRemaining > 0) return (uint64_t)kSettleMs[std::clamp(6 - settleRemaining, 0, 5)] * 1000;
@@ -455,6 +456,9 @@ void VideoSender::run() {
     bool idrMissed = false;
     uint64_t idrReopenUs = 0;
     int settle = 0, refine = 0, errors = 0;
+    // The size of the last still resend out of the encoder (without filler), -1 = none since the
+    // picture changed: a 250 ms resend this small means the picture has stopped sharpening.
+    int64_t lastRepeatBytes = -1;
     bool valid = false, dirty = false;
     SourceFrame frame;
     YDump ydump;
@@ -597,6 +601,7 @@ void VideoSender::run() {
             valid = dirty = true;
             settle = 6;
             refine = cfg_.stillRefines;
+            lastRepeatBytes = -1;
             errors = 0;
         } else if (f.nv12 || f.nv12Data) {
             frame = f; // same picture (the source may hand back a new texture pointer)
@@ -725,6 +730,7 @@ void VideoSender::run() {
                 qpSum_ += p.qp;
                 qpCount_++;
             }
+            if (sent && e.repeat) lastRepeatBytes = (int64_t)au.size();
             if (sent) {
                 stats_.encoded++;
                 stats_.bytes += au.size();
@@ -785,7 +791,13 @@ void VideoSender::run() {
         lastSentUs = now;
         if (dirty) nextCaptureUs = nextCaptureUs + frameUs > now ? nextCaptureUs + frameUs : now + frameUs;
         if (!dirty && settle > 0) settle--;
-        else if (!dirty && refine > 0) refine--;
+        else if (!dirty && refine > 0) {
+            refine--;
+            // An async encoder hands a resend back a frame or so later, so this is the size of
+            // the latest one out, which is near enough.
+            const int64_t doneBytes = refineDoneBytes(w, h);
+            if (refine > 0 && doneBytes > 0 && lastRepeatBytes >= 0 && lastRepeatBytes < doneBytes) refine = 0;
+        }
         dirty = false;
         adapt(NowUs(), enc.get());
     }

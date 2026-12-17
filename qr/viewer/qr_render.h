@@ -20,6 +20,10 @@ using Microsoft::WRL::ComPtr;
 // aspect ratio kept, centred.
 RECT FitRect(int outW, int outH, int srcW, int srcH);
 
+// The video processors' hint (a test switch, set before any picture is drawn): quality instead of
+// speed when scaling, which some drivers answer with a better filter (sharper text in Fit).
+void SetScalingQuality(bool quality);
+
 class Renderer {
 public:
     Renderer();

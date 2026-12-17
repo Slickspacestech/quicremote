@@ -77,6 +77,8 @@
 // and report how faithful the pictures were (qr_ycmp.h).
 // A picture the decoder says it patched over (a lost reference) is not shown, and decoding
 // starts again at the next keyframe; --no-corruption-check shows it anyway (an A/B switch).
+// --vp-quality: ask the GPU's video processor for quality rather than speed when it scales the
+// picture (Fit), an A/B switch for text sharpness.
 // --reconnect: a headless run reconnects after a lost connection as a window does (tests).
 //
 // Through a relay, the viewer also looks for a direct connection when the PC allows it
@@ -165,6 +167,7 @@ struct Args {
     std::string connect, relay, token, pin, name = "QuicRemote viewer", csv, secret;
     std::string psnrDir; // --psnr DIR (tests)
     bool corruptionCheck = true; // --no-corruption-check
+    bool vpQuality = false;      // --vp-quality
     std::string grantFile; // the platform's session token: raw bytes or hex
     std::string link, trustKey, registerLinks; // --link, --trust-key, --register-links
     bool unregisterLinks = false;
@@ -254,6 +257,7 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--privacy") a.privacy = true;
         else if (k == "--luma") a.luma = true;
         else if (k == "--no-corruption-check") a.corruptionCheck = false;
+        else if (k == "--vp-quality") a.vpQuality = true;
         else if (k == "--clip-picture") a.clipPicture = true;
         else if (k == "--reconnect") a.reconnect = true;
         else if (k == "--no-direct") a.noDirect = true;
@@ -1440,7 +1444,7 @@ int main(int argc, char **argv) {
                              "       [--headless --seconds N] [--same-clock] [--stamp] [--software-decode] [--decoder-copy | --no-decoder-copy]\n"
                              "       [--no-direct] [--relay-tcp] [--reconnect]\n"
                              "       [--bbr] [--name TEXT]\n"
-                             "       [--csv FILE] [--psnr DIR] [--no-corruption-check] [--secret HEX | --grant-file FILE] [--remote-cursor] [--no-clipboard]\n"
+                             "       [--csv FILE] [--psnr DIR] [--no-corruption-check] [--vp-quality] [--secret HEX | --grant-file FILE] [--remote-cursor] [--no-clipboard]\n"
                              "       [--input-test [--test-interval MS] [--send PATH]... [--get FOLDER] [--clip-picture]]\n"
                              "       [--device KEY] [--no-remember] [--send-at S] [--status-log] [--no-bulk-pacing]\n"
                              "       [--sound] [--sound-to-speaker] [--privacy] [--privacy-at S] [--privacy-off-at S] [--luma]\n"
@@ -1448,6 +1452,7 @@ int main(int argc, char **argv) {
                              "   or: QuicRemoteViewer --register-links HEX[,HEX] | --unregister-links\n");
         return 2;
     }
+    SetScalingQuality(a.vpQuality);
     if (!a.appName.empty()) g_appName = widen(a.appName);
     if (a.unregisterLinks || !a.registerLinks.empty()) {
         std::string err;

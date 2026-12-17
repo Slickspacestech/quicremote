@@ -17,6 +17,10 @@ RECT FitRect(int outW, int outH, int srcW, int srcH) {
     return dst;
 }
 
+static bool g_scalingQuality = false;
+
+void SetScalingQuality(bool quality) { g_scalingQuality = quality; }
+
 static bool fail(std::string &err, const char *what, HRESULT hr) {
     char buf[128];
     wsprintfA(buf, "%s failed (0x%08lx)", what, (unsigned long)hr);
@@ -101,7 +105,7 @@ Renderer::Proc *Renderer::procFor(UINT inW, UINT inH, UINT outW, UINT outH, std:
     cd.OutputWidth = outW;
     cd.OutputHeight = outH;
     cd.InputFrameRate = cd.OutputFrameRate = {60, 1};
-    cd.Usage = D3D11_VIDEO_USAGE_OPTIMAL_SPEED;
+    cd.Usage = g_scalingQuality ? D3D11_VIDEO_USAGE_OPTIMAL_QUALITY : D3D11_VIDEO_USAGE_OPTIMAL_SPEED;
     HRESULT hr;
     if (FAILED(hr = vdev_->CreateVideoProcessorEnumerator(&cd, &p->venum))) {
         fail(err, "CreateVideoProcessorEnumerator", hr);
