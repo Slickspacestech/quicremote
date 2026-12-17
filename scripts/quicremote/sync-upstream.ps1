@@ -43,11 +43,15 @@ git merge-base --is-ancestor $upstream $prev
 if ($LASTEXITCODE -eq 0) {
     Write-Host "upstream-rebranded already contains $upstream."
 } else {
-    git checkout --quiet --detach $upstream; Assert-Exit 'checkout upstream'
+    # Rebrand in a worktree of its own: in this checkout, upstream's .gitignore would let
+    # `git add -A` sweep up whatever main ignores (qr/.deps, build output) into the commit.
+    $work = Join-Path ([System.IO.Path]::GetTempPath()) ("qr-rebrand-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    git worktree add --quiet --detach $work $upstream; Assert-Exit 'worktree add'
     try {
+        Push-Location $work
         # Always main's tooling, so a fix to rebrand.py on main applies to the next sync.
         git checkout main -- scripts/quicremote; Assert-Exit 'restore tooling'
-        python scripts/quicremote/rebrand.py $root; Assert-Exit 'rebrand.py'
+        python scripts/quicremote/rebrand.py $work; Assert-Exit 'rebrand.py'
         git add -A; Assert-Exit 'git add'
         $tree = (git write-tree); Assert-Exit 'write-tree'
         $short = $upstream.Substring(0, 10)
@@ -55,7 +59,9 @@ if ($LASTEXITCODE -eq 0) {
         git branch -f upstream-rebranded $commit; Assert-Exit 'move upstream-rebranded'
         Write-Host "upstream-rebranded -> $commit (upstream $short)"
     } finally {
-        git checkout --quiet --force $startBranch
+        Pop-Location
+        git worktree remove --force $work
+        git checkout --quiet $startBranch
     }
 }
 
