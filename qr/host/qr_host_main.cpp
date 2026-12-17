@@ -34,6 +34,10 @@
 // carries the picture. A direct listener nobody used goes after 20 s. --no-direct offers none;
 // --no-firewall leaves the rule alone (tests on one PC, where loopback needs none).
 //
+// Every 2 s while a viewer streams, the log has a line per display (fps, bitrate, encode and
+// ACK times) and a "net" line per viewer connection: msquic's RTT, packets lost and coming back,
+// and how long the acknowledged frames waited on congestion, pacing, flow control or stream credit.
+//
 // Sound: a viewer with the secret may turn on the PC's sound (AUDIO); it is off at the start of
 // every session and nothing is captured until then (qr_audio_sender.h). --audio-tone sends a
 // test tone instead of the speaker, and allows sound with the synthetic source too.
@@ -1578,6 +1582,47 @@ struct Host : SessionHandler {
     std::vector<std::shared_ptr<VideoSender>> retired;
     uint64_t idleReports = 0; // printStats: idle passes since a viewer was last streaming
     AudioStats lastAudio;     // printStats: the audio counters at the last pass
+    std::map<const Session *, LinkStats> lastNet; // printStats: each connection's counters at the last pass
+
+    // Main thread, while a viewer streams: what QUIC sees on each viewer connection since the
+    // last pass. A slow picture is then either the path (RTT, losses, ACKs that come back late)
+    // or the sending (frames waiting on congestion, pacing, flow control or stream credit).
+    void printNet() {
+        struct Row {
+            Session *s;
+            bool direct, standby;
+        };
+        std::vector<Row> rows;
+        {
+            std::lock_guard lock(mu);
+            for (const auto &e : sessions)
+                if (e.perms && !e.refused && !e.s->closed()) rows.push_back({e.s, e.direct, e.standby->load()});
+        }
+        std::map<const Session *, LinkStats> now;
+        for (const auto &r : rows) { // outside mu: GetParam waits for msquic's thread
+            LinkStats cur;
+            if (!r.s->Stats(cur)) continue;
+            LinkStats was;
+            if (auto it = lastNet.find(r.s); it != lastNet.end() && it->second.sentPackets <= cur.sentPackets) was = it->second;
+            now[r.s] = cur;
+            auto d = [](uint64_t a, uint64_t b) { return a >= b ? a - b : 0; };
+            const uint64_t frames = d(cur.ackedFrames, was.ackedFrames);
+            auto avg = [&](uint64_t a, uint64_t b) { return frames ? (double)d(a, b) / (double)frames / 1000.0 : 0.0; };
+            std::printf("net %s%s | rtt %.1f ms (min %.1f, var %.1f) cwnd %u KB mtu %u | sent %llu pkts, lost %llu, back %llu pkts "
+                        "(%llu acks) | %llu frames acked, waited avg: congestion %.1f, pacing %.1f, flow %.1f, stream ids %.1f, "
+                        "stream flow %.1f, scheduling %.1f ms | congestion events %u, persistent %u\n",
+                        r.direct ? "direct" : "relayed", r.standby ? " (standby)" : "", cur.rttUs / 1000.0, cur.minRttUs / 1000.0,
+                        cur.rttVarUs / 1000.0, cur.cwnd / 1024, (unsigned)cur.mtu,
+                        (unsigned long long)d(cur.sentPackets, was.sentPackets), (unsigned long long)d(cur.lostPackets, was.lostPackets),
+                        (unsigned long long)d(cur.recvPackets, was.recvPackets), (unsigned long long)d(cur.recvAcks, was.recvAcks),
+                        (unsigned long long)frames, avg(cur.waitCongestionUs, was.waitCongestionUs), avg(cur.waitPacingUs, was.waitPacingUs),
+                        avg(cur.waitConnFlowUs, was.waitConnFlowUs), avg(cur.waitStreamIdsUs, was.waitStreamIdsUs),
+                        avg(cur.waitStreamFlowUs, was.waitStreamFlowUs), avg(cur.waitSchedulingUs, was.waitSchedulingUs),
+                        cur.congestionEvents - std::min(cur.congestionEvents, was.congestionEvents),
+                        cur.persistentCongestion - std::min(cur.persistentCongestion, was.persistentCongestion));
+        }
+        lastNet.swap(now);
+    }
 
     // Main thread: stop senders of closed sessions, then let the sessions go.
     void reap() {
@@ -1737,6 +1782,8 @@ struct Host : SessionHandler {
                         st.bitrate / 1e6, st.encodeMsP50, st.encodeMsP95, st.ackMsP50, st.ackMsP95, (unsigned long long)st.skipped,
                         total, core, st.error.empty() ? "" : " | ", st.error.c_str());
         }
+        if (!snds.empty()) printNet();
+        else lastNet.clear();
         if (au) {
             const AudioStats st = au->Stats();
             if (st.on || st.packets != lastAudio.packets)

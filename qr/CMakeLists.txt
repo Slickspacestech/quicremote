@@ -12,7 +12,7 @@ project(QuicRemoteCore LANGUAGES C CXX)
 
 # The test kit's build number is the minor version: bump it with each kit (status reports it,
 # so the platform knows what a PC's host can do).
-set(QR_VERSION "0.26.0")
+set(QR_VERSION "0.27.0")
 
 option(QR_BUILD_TESTS "Build QuicRemote core tests" ON)
 option(QR_ASAN "Build with AddressSanitizer" OFF)

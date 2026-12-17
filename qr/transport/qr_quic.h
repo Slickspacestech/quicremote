@@ -78,6 +78,13 @@ struct LinkStats {
     uint16_t mtu = 0;
     uint64_t sentPackets = 0, lostPackets = 0, sentBytes = 0, recvBytes = 0;
     uint32_t congestionEvents = 0;
+    uint32_t persistentCongestion = 0; // every packet of a whole stretch lost
+    uint64_t recvPackets = 0, recvAcks = 0; // what came back: packets, and ACK frames among them
+    // Frame streams the peer acknowledged in full, and the time those streams waited to go out
+    // (msquic's QUIC_STREAM_STATISTICS at each one's last acknowledgement), summed over them.
+    uint64_t ackedFrames = 0;
+    uint64_t waitCongestionUs = 0, waitPacingUs = 0, waitConnFlowUs = 0, waitStreamIdsUs = 0, waitStreamFlowUs = 0,
+             waitSchedulingUs = 0;
 };
 
 // Frames the host has queued that the viewer has not fully acknowledged yet.
@@ -165,6 +172,9 @@ private:
     uint64_t appError_ = 0;
     std::atomic<uint32_t> maxDatagram_{0}; // 0 until the peer allows datagrams
     std::atomic<int> datagramsOut_{0};
+    // LinkStats' frame-stream waits (host side), added up on msquic's thread.
+    std::atomic<uint64_t> ackedFrames_{0}, waitCongestionUs_{0}, waitPacingUs_{0}, waitConnFlowUs_{0}, waitStreamIdsUs_{0},
+        waitStreamFlowUs_{0}, waitSchedulingUs_{0};
 };
 
 // Host side: listens on a UDP port and accepts viewer sessions.

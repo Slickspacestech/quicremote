@@ -342,6 +342,16 @@ bool Session::Stats(LinkStats &out) {
     out.sentBytes = q.SendTotalBytes;
     out.recvBytes = q.RecvTotalBytes;
     out.congestionEvents = q.SendCongestionCount;
+    out.persistentCongestion = q.SendPersistentCongestionCount;
+    out.recvPackets = q.RecvTotalPackets;
+    out.recvAcks = q.RecvValidAckFrames;
+    out.ackedFrames = ackedFrames_.load();
+    out.waitCongestionUs = waitCongestionUs_.load();
+    out.waitPacingUs = waitPacingUs_.load();
+    out.waitConnFlowUs = waitConnFlowUs_.load();
+    out.waitStreamIdsUs = waitStreamIdsUs_.load();
+    out.waitStreamFlowUs = waitStreamFlowUs_.load();
+    out.waitSchedulingUs = waitSchedulingUs_.load();
     return true;
 }
 
@@ -422,6 +432,21 @@ QUIC_STATUS Session::OnStreamEvent(HQUIC stream, QUIC_STREAM_EVENT *ev) {
                 seq = st->seq;
                 sentUs = st->sentUs;
                 bytes = st->bytes;
+            }
+        }
+        if (report && ev->SEND_SHUTDOWN_COMPLETE.Graceful) {
+            // Where the frame waited before it left: on msquic's own thread, so inline.
+            QUIC_STREAM_STATISTICS ss;
+            memset(&ss, 0, sizeof ss);
+            uint32_t len = sizeof ss;
+            if (QUIC_SUCCEEDED(g_api->GetParam(stream, QUIC_PARAM_STREAM_STATISTICS, &len, &ss))) {
+                ackedFrames_++;
+                waitCongestionUs_ += ss.ConnBlockedByCongestionControlUs;
+                waitPacingUs_ += ss.ConnBlockedByPacingUs;
+                waitConnFlowUs_ += ss.ConnBlockedByFlowControlUs;
+                waitStreamIdsUs_ += ss.StreamBlockedByIdFlowControlUs;
+                waitStreamFlowUs_ += ss.StreamBlockedByFlowControlUs;
+                waitSchedulingUs_ += ss.ConnBlockedBySchedulingUs;
             }
         }
         if (report) handler_->OnFrameAcked(*this, displayId, seq, sentUs, bytes, ev->SEND_SHUTDOWN_COMPLETE.Graceful != 0);
