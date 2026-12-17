@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 #
 # Standalone for now:
-#   cmake -S qr -B <build> -A x64 [-DQR_ASAN=ON]
+#   cmake -S qr -B <build> -A x64|ARM64 [-DQR_ASAN=ON]
 #   cmake --build <build> --config Release
 #   ctest --test-dir <build> -C Release --output-on-failure
 # The host build (windows/CMakeLists.txt) will add_subdirectory() this when the
@@ -69,11 +69,19 @@ if(QR_TRANSPORT AND WIN32)
   set(QR_MSQUIC_VERSION "2.6.5")
   set(QR_MSQUIC_SHA256 "60b524e059bd6be05838171866f3da9f8b16746fbb4d07688836ee113415c20a")
   set(QR_MSQUIC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/.deps/msquic-openssl-${QR_MSQUIC_VERSION}")
+  # The package carries x64, x86 and arm64 builds; the compiler's target picks one. Both x64 and
+  # arm64 are extracted (the stamp says so), so one checkout builds either.
+  if(CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "ARM64")
+    set(QR_MSQUIC_ARCH arm64)
+  else()
+    set(QR_MSQUIC_ARCH x64)
+  endif()
+  set(_qr_msquic_stamp "${QR_MSQUIC_SHA256} x64 arm64")
   set(_qr_stamp "")
   if(EXISTS "${QR_MSQUIC_DIR}/.stamp")
     file(READ "${QR_MSQUIC_DIR}/.stamp" _qr_stamp)
   endif()
-  if(NOT _qr_stamp STREQUAL QR_MSQUIC_SHA256)
+  if(NOT _qr_stamp STREQUAL _qr_msquic_stamp)
     set(_qr_pkg "${QR_MSQUIC_DIR}.nupkg")
     set(_qr_tmp "${QR_MSQUIC_DIR}.extract")
     set(_qr_url "https://api.nuget.org/v3-flatcontainer/microsoft.native.quic.msquic.openssl/${QR_MSQUIC_VERSION}/microsoft.native.quic.msquic.openssl.${QR_MSQUIC_VERSION}.nupkg")
@@ -100,17 +108,19 @@ if(QR_TRANSPORT AND WIN32)
     file(ARCHIVE_EXTRACT INPUT "${_qr_pkg}" DESTINATION "${_qr_tmp}")
     file(MAKE_DIRECTORY "${QR_MSQUIC_DIR}/lib" "${QR_MSQUIC_DIR}/bin")
     file(COPY "${_qr_tmp}/build/native/include" DESTINATION "${QR_MSQUIC_DIR}")
-    file(COPY "${_qr_tmp}/build/native/lib/x64" DESTINATION "${QR_MSQUIC_DIR}/lib")
-    file(COPY "${_qr_tmp}/build/native/bin/x64" DESTINATION "${QR_MSQUIC_DIR}/bin")
+    foreach(_qr_arch x64 arm64)
+      file(COPY "${_qr_tmp}/build/native/lib/${_qr_arch}" DESTINATION "${QR_MSQUIC_DIR}/lib")
+      file(COPY "${_qr_tmp}/build/native/bin/${_qr_arch}" DESTINATION "${QR_MSQUIC_DIR}/bin")
+    endforeach()
     file(COPY "${_qr_tmp}/LICENSE" "${_qr_tmp}/THIRD-PARTY-NOTICES" DESTINATION "${QR_MSQUIC_DIR}")
     file(REMOVE_RECURSE "${_qr_tmp}")
     file(REMOVE "${_qr_pkg}")
-    file(WRITE "${QR_MSQUIC_DIR}/.stamp" "${QR_MSQUIC_SHA256}")
+    file(WRITE "${QR_MSQUIC_DIR}/.stamp" "${_qr_msquic_stamp}")
   endif()
   add_library(msquic SHARED IMPORTED)
   set_target_properties(msquic PROPERTIES
-    IMPORTED_LOCATION "${QR_MSQUIC_DIR}/bin/x64/msquic.dll"
-    IMPORTED_IMPLIB "${QR_MSQUIC_DIR}/lib/x64/msquic.lib"
+    IMPORTED_LOCATION "${QR_MSQUIC_DIR}/bin/${QR_MSQUIC_ARCH}/msquic.dll"
+    IMPORTED_IMPLIB "${QR_MSQUIC_DIR}/lib/${QR_MSQUIC_ARCH}/msquic.lib"
     INTERFACE_INCLUDE_DIRECTORIES "${QR_MSQUIC_DIR}/include")
 
   add_library(qr_transport STATIC transport/qr_quic.cpp transport/qr_cert.cpp transport/qr_relay_bind.cpp transport/qr_direct.cpp)
@@ -123,7 +133,7 @@ if(QR_TRANSPORT AND WIN32)
   # Every program that loads msquic gets the DLL next to it.
   function(qr_with_msquic target)
     add_custom_command(TARGET ${target} POST_BUILD
-      COMMAND ${CMAKE_COMMAND} -E copy_if_different "${QR_MSQUIC_DIR}/bin/x64/msquic.dll" "$<TARGET_FILE_DIR:${target}>")
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different "${QR_MSQUIC_DIR}/bin/${QR_MSQUIC_ARCH}/msquic.dll" "$<TARGET_FILE_DIR:${target}>")
   endfunction()
 
   add_executable(qr_spike tools/qr_spike.cpp)

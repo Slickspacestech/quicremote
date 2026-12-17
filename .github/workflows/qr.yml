@@ -2,8 +2,10 @@ name: QuicRemote core
 
 # qr/: the QUIC protocol, transport, host, viewer and measurement tools (they also build
 # upstream's windows/host/media). Release build + tests, and the same tests under
-# AddressSanitizer (the transport is mostly lifetime and threading code). Nothing here
-# needs a GPU: the media code is only built, not run.
+# AddressSanitizer (the transport is mostly lifetime and threading code), and an ARM64 build
+# on an ARM64 runner (tests run natively; its viewer is kept as an artifact for Windows on ARM
+# technicians, whose x64 viewer runs emulated). Nothing here needs a GPU: the media code is
+# only built, not run.
 
 on:
   push:
@@ -29,7 +31,7 @@ concurrency:
 jobs:
   test:
     name: ${{ matrix.name }}
-    runs-on: windows-latest
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
@@ -37,9 +39,18 @@ jobs:
           - name: Release
             config: Release
             asan: 'OFF'
+            arch: x64
+            runner: windows-latest
           - name: ASan
             config: Debug
             asan: 'ON'
+            arch: x64
+            runner: windows-latest
+          - name: ARM64
+            config: Release
+            asan: 'OFF'
+            arch: ARM64
+            runner: windows-11-arm
     steps:
       - uses: actions/checkout@v4
 
@@ -59,7 +70,7 @@ jobs:
 
       - name: Configure
         shell: pwsh
-        run: cmake -S qr -B build -A x64 -DQR_ASAN=${{ matrix.asan }} -DQR_TRANSPORT=ON
+        run: cmake -S qr -B build -A ${{ matrix.arch }} -DQR_ASAN=${{ matrix.asan }} -DQR_TRANSPORT=ON
 
       - name: Build
         shell: pwsh
@@ -70,3 +81,15 @@ jobs:
         run: |
           ctest --test-dir build -C ${{ matrix.config }} --output-on-failure --timeout 120
           if ($LASTEXITCODE -ne 0) { throw 'qr tests failed' }
+
+      - name: Keep the ARM64 viewer
+        if: matrix.arch == 'ARM64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: quicremote-viewer-arm64
+          path: |
+            build/Release/QuicRemoteViewer.exe
+            build/Release/QuicRemoteViewerW.exe
+            build/Release/msquic.dll
+          if-no-files-found: error
+          retention-days: 30

@@ -64,6 +64,8 @@ ctest --test-dir "$env:LOCALAPPDATA\QuicRemoteBuild\qr" -C Release --output-on-f
 
 ASan: `-G "Visual Studio 17 2022" -DQR_ASAN=ON`, Debug, with that MSVC's `bin\Hostx64\x64` on `PATH` for the ASan runtime DLL. Here only the VS 2022 Build Tools carry the ASan libraries. CI runs both (`.github/workflows/qr.yml`).
 
+ARM64: `-A ARM64`. The msquic package carries an arm64 build, and the compiler's target (`CMAKE_CXX_COMPILER_ARCHITECTURE_ID`) picks which one is imported; both are extracted. The x64 viewer runs emulated on Windows on ARM, where its D3D11/Media Foundation path is far too slow (over a second behind on a Snapdragon X Elite), so ARM technicians need the native viewer. This machine's MSVC has no ARM64 compiler: CI's ARM64 job builds and tests on a `windows-11-arm` runner and keeps the viewer as the `quicremote-viewer-arm64` artifact.
+
 Transport facts that each cost a debugging session:
 
 - **msquic is the OpenSSL build**, not Schannel. Schannel QUIC needs Windows 11 or Server 2022, and hosts include Windows 10 and Server 2016/2019 terminal servers. Schannel also refuses a PKCS#12 credential. The OpenSSL build is one `msquic.dll` with OpenSSL linked in (Apache-2.0; ship `THIRD-PARTY-NOTICES`).
