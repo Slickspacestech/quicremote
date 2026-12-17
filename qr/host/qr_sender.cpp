@@ -345,7 +345,8 @@ void VideoSender::adapt(uint64_t now, void *encoderPtr) {
             if (usedBps > 0) target = std::min(target, usedBps * 0.85);
             next = std::max(cfg_.minBitrate, (int)std::max(target, bitrate_ * 0.7));
             why = queueing ? "queueing" : heavyLoss ? "heavy loss" : longStall ? "stalled" : "skipped captures";
-            if (perFrameBits > 0 && producedBps > 1.25 * next && next < thinBps && now >= noFpsCutUntilUs_) {
+            if (cfg_.ladder != LadderMode::Off && perFrameBits > 0 && producedBps > 1.25 * next && next < thinBps &&
+                now >= noFpsCutUntilUs_) {
                 nextFps = kMinFps;
                 for (int step : kFpsSteps)
                     if (step <= fps_ && perFrameBits * step <= next) {
@@ -406,6 +407,17 @@ void VideoSender::adapt(uint64_t now, void *encoderPtr) {
     if (cfg_.logAdapt && nextFps != fps_)
         std::fprintf(stderr, "adapt %d -> %d pictures/s (encoder made %.2f Mbit/s, %.0f kbit a picture, for %.2f)\n", fps_, nextFps,
                      producedBps / 1e6, perFrameBits / 1e3, next / 1e6);
+    // The picture's size follows the bitrate settled on (qr_ladder.h); the sender thread reopens
+    // the capture at the new size after this step.
+    if (cfg_.ladder == LadderMode::Full) {
+        // Busy: the encoder made most of its budget (its pictures are what the link carries).
+        const int want = ladder_.Update(now, next, producedBps >= 0.6 * bitrate_);
+        if (want != scaleWanted_) {
+            std::fprintf(stderr, "adapt picture size %d%% -> %d%% (%.2f Mbit/s lately: %.3f bits per pixel at %d%%, target %.3f)\n", scale_,
+                         want, ladder_.Average() / 1e6, ladder_.Bpp(scale_, ladder_.Average()), scale_, cfg_.bppTarget);
+            scaleWanted_ = want;
+        }
+    }
     if (next != bitrate_ || nextFps != fps_ || nextBoost != boost_) {
         if (nextFps != fps_) fpsChangedUs_ = now;
         bitrate_ = next;
@@ -465,6 +477,13 @@ void VideoSender::run() {
             src.reset();
             errors = 0;
         }
+        if (scaleWanted_ != scale_) { // the ladder moved: capture again at the new size (a new encoder, a keyframe)
+            const double px = (double)scale_ * scale_;
+            scale_ = scaleWanted_;
+            pictureBits_ *= (double)scale_ * scale_ / px; // the frame-rate climb's yardstick, at the new size
+            src.reset();
+            errors = 0;
+        }
         if (!src) {
             // Capture where the screen's input is: the sign-in screen and UAC prompts are the
             // Winlogon desktop, and a source on the wrong desktop sees nothing (DXGI) or a stale
@@ -480,7 +499,7 @@ void VideoSender::run() {
                 std::fflush(stdout);
             }
             lastDeskError = ds.mismatch ? ds.lastError : 0;
-            src = open_(err);
+            src = open_(err, scale_);
             if (!src) {
                 setError(err.empty() ? "cannot open the display" : err);
                 if (++errors > 15) break;
@@ -499,10 +518,21 @@ void VideoSender::run() {
             valid = dirty = false;
             keyPending_ = true;
             idrOwedPts = -1;
+            // A ladder for this display's size: made once, kept across its own size changes.
+            if (src->NativeWidth() != ladderW_ || src->NativeHeight() != ladderH_) {
+                ladderW_ = src->NativeWidth();
+                ladderH_ = src->NativeHeight();
+                ScaleLadder::Tuning t;
+                t.bppTarget = cfg_.bppTarget;
+                ladder_ = ScaleLadder(ladderW_, ladderH_, cfg_.ladder == LadderMode::Full, t);
+                scaleWanted_ = ladder_.Pct();
+            }
             std::lock_guard lock(mu_);
             stats_.source = shownSource = src->Name();
             stats_.width = src->Width();
             stats_.height = src->Height();
+            stats_.scalePct = scale_;
+            stats_.scaleChanges = ladder_.Changes();
         }
 
         uint64_t now = NowUs();

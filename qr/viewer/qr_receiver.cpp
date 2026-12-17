@@ -7,6 +7,7 @@
 #include <objbase.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -953,6 +954,14 @@ void Receiver::handle(Stream &st, H264Decoder &decoder, Pending &f) {
     if (f.h.flags & QR_FRAME_REPEAT) repeats_++;
     width_ = w;
     height_ = h;
+    // The host steps the picture down on a thin link (qr_ladder.h): say so in the title.
+    reducedPct_ = 100;
+    for (const auto &d : displays_)
+        if (d.id == st.id && d.width > 0 && w > 0 && w + 2 < d.width) reducedPct_ = (int)std::lround(100.0 * w / d.width);
+    if (reducedPct_ < 100 && !(f.h.flags & QR_FRAME_REPEAT)) {
+        reduced_++;
+        smallestPct_ = std::min(smallestPct_, reducedPct_);
+    }
 }
 
 void Receiver::RecordShown(const Picture &p, uint64_t shownUs) {
@@ -1153,8 +1162,9 @@ std::string Receiver::Title() {
     if (!winStartUs_) winStartUs_ = now;
     double secs = (double)(now - winStartUs_) / 1e6;
     if (secs >= 1.0) {
-        char size[32], buf[256];
-        if (streams > 1) snprintf(size, sizeof size, "%d displays", streams);
+        char size[48], buf[288];
+        if (streams > 1) snprintf(size, sizeof size, "%d displays%s", streams, reducedPct_ < 100 ? ", reduced" : "");
+        else if (reducedPct_ < 100) snprintf(size, sizeof size, "%dx%d, reduced to %d%%", width_, height_, reducedPct_);
         else snprintf(size, sizeof size, "%dx%d", width_, height_);
         snprintf(buf, sizeof buf, "%s  %.0f fps  %.1f Mbit/s  delay %.0f ms (p95 %.0f)  rtt %.0f ms  %s", size, (double)winFrames_ / secs,
                  (double)winBytes_ * 8 / secs / 1e6, ms(pct(winShown_, 0.5)), ms(pct(winShown_, 0.95)),
@@ -1248,6 +1258,11 @@ std::string Receiver::Report() {
              (unsigned long long)decodeErrors_, (unsigned long long)drawErrors_, (unsigned long long)concealed_,
              (unsigned long long)keyRequests_, lastError_.empty() ? "" : ", last: ", lastError_.c_str());
     r += buf;
+    if (reduced_) {
+        snprintf(buf, sizeof buf, "reduced     %llu new pictures below their display's size (down to %d%%)\n", (unsigned long long)reduced_,
+                 smallestPct_);
+        r += buf;
+    }
     snprintf(buf, sizeof buf,
              "recovery    %llu jumps to a keyframe, %llu times a second behind, %llu frames skipped, %llu late frames dropped, "
              "%llu restarts\n",

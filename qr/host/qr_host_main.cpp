@@ -11,7 +11,8 @@
 //           [--files-to DIR] [--no-bulk-pacing] [--displays-change S:N] [--audio-tone] [--no-encoder-warmup]
 //           [--no-notice] [--no-direct] [--no-scenario] [--quality-vs-speed N] [--no-direct-input]
 //           [--encoder-wait-ms N] [--hw-boost] [--still-refines N] [--no-encoder-probe]
-//           [--h264-profile high|main|baseline] [--key-budget N] [--dump-y N DIR]
+//           [--h264-profile high|main|baseline] [--key-budget N] [--max-qp N]
+//           [--ladder full|fps|off] [--bpp-target X] [--dump-y N DIR]
 //   qr_host --install-service ARGS | --uninstall-service      (see qr_service.h)
 //
 // --control: let a viewer drive the mouse and keyboard, paste keystrokes, share the clipboard
@@ -61,6 +62,14 @@
 // starts again with a new encoder). Each viewer connection numbers a display's frames on one
 // line that a replacement sender carries on (a re-subscribe, a moved display); a sender being
 // retired sends nothing more. A frame that cannot be sent is followed by a keyframe.
+// On a thin link the frame rate gives way (60, 30, 20, 15, 10) and the picture keeps its size,
+// as WebRTC does for screen content and RustDesk always does: static text stays sharp.
+// --ladder full (an experiment, for side-by-side tests) lets the size give way too (qr_ladder.h):
+// while busy pictures get under --bpp-target bits per pixel (default 0.04, counted at 30
+// pictures a second) for a second, it captures at 75% or 50% of the display's size, which the
+// viewer scales back up, and goes back up a step after 10 busy seconds with room to spare.
+// --ladder off keeps the frame rate too. --max-qp N (0 = the encoder's own, the default) caps how coarse a
+// picture may get, bitrate or not, where the encoder takes it.
 // After a change, a still picture is resent 6 times quickly, then --still-refines times every
 // 250 ms (default 8; -1 = for as long as nothing changes, as upstream), then every 2 s.
 // --dump-y N DIR (tests): the luma of every Nth new picture, as the encoder gets it, to
@@ -107,6 +116,7 @@
 #include "qr_files.h"
 #include "qr_input.h"
 #include "qr_relay_bind.h"
+#include "qr_ladder.h"
 #include "qr_sender.h"
 #include "qr_service.h"
 
@@ -202,8 +212,10 @@ struct Args {
     bool noFirewall = false;   // --no-firewall: leave the direct rule alone (tests on one PC)
     bool scenario = true, directInput = true, hwBoost = false; // encoder tuning (see the header)
     bool encoderProbe = true;  // --no-encoder-probe: pick encoders in this process (qr_encoder_probe.h)
-    int qualityVsSpeed = 50, encoderWaitMs = 1000, stillRefines = 8, keyBudgetFrames = 4;
+    int qualityVsSpeed = 50, encoderWaitMs = 1000, stillRefines = 8, keyBudgetFrames = 4, maxQp = 0;
     std::string h264Profile = "high"; // --h264-profile
+    std::string ladder = "fps";       // --ladder
+    double bppTarget = 0.04;          // --bpp-target
     int dumpYEvery = 0;        // --dump-y N DIR (tests)
     std::string dumpYDir;
     uintptr_t controlHandle = 0; // from the service: its end of the control pipe (qr_ctl.h)
@@ -275,6 +287,9 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--still-refines") a.stillRefines = atoi(v.c_str());
         else if (k == "--h264-profile") a.h264Profile = v;
         else if (k == "--key-budget") a.keyBudgetFrames = atoi(v.c_str());
+        else if (k == "--max-qp") a.maxQp = atoi(v.c_str());
+        else if (k == "--ladder") a.ladder = v;
+        else if (k == "--bpp-target") a.bppTarget = atof(v.c_str());
         else if (k == "--dump-y") {
             a.dumpYEvery = atoi(v.c_str());
             if (a.dumpYEvery < 1 || !val(a.dumpYDir)) return false;
@@ -285,8 +300,9 @@ bool parse(int argc, char **argv, Args &a) {
     }
     return (a.source == "desktop" || a.source == "synthetic") && a.fps > 0 && a.fps <= 240 && a.sourceFps >= 0 && a.sourceFps <= 1000 &&
            a.syntheticDisplays >= 1 && a.syntheticDisplays <= (int)QR_MAX_DISPLAYS && a.qualityVsSpeed >= -1 &&
-           a.qualityVsSpeed <= 100 && a.encoderWaitMs >= 0 && a.stillRefines >= -1 && a.keyBudgetFrames >= 0 && a.keyBudgetFrames <= 30 &&
+           a.qualityVsSpeed <= 100 && a.encoderWaitMs >= 0 && a.stillRefines >= -1 && a.keyBudgetFrames >= 0 && a.keyBudgetFrames <= 30 && a.maxQp >= 0 && a.maxQp <= 51 &&
            (a.h264Profile == "high" || a.h264Profile == "main" || a.h264Profile == "baseline") &&
+           (a.ladder == "full" || a.ladder == "fps" || a.ladder == "off") && a.bppTarget > 0 && a.bppTarget < 1 &&
            (a.gpuPriority == "normal" || a.gpuPriority == "high" || a.gpuPriority == "realtime");
 }
 
@@ -544,7 +560,7 @@ struct Host : SessionHandler {
 
     VideoSender::OpenSource openFor(const DisplayInfo &di) {
         tv::Display d = di.display;
-        return [d](std::string &err) { return OpenDesktopSource(d, err); };
+        return [d](std::string &err, int scalePct) { return OpenDesktopSource(d, err, scalePct); };
     }
 
     // Main thread, every 2 s: list the displays again; when anything changed, stop the senders
@@ -576,7 +592,7 @@ struct Host : SessionHandler {
         std::vector<DisplayInfo> before = displays;
         if (synthetic) syntheticCount = count;
         else displays = now;
-        if (!synthetic && a.encoderWarmup) WarmEncoders(now, a.fps, a.vbvFrames); // a new display or size
+        if (!synthetic && a.encoderWarmup) WarmEncoders(now, a.fps, a.vbvFrames, a.ladder == "full"); // a new display or size
         qr_msg m;
         memset(&m, 0, sizeof m);
         m.type = QR_MSG_DISPLAYS;
@@ -1400,7 +1416,11 @@ struct Host : SessionHandler {
                 so.height = a.height;
                 so.fps = a.sourceFps ? a.sourceFps : a.fps;
                 so.stamp = a.stamp;
-                open = [so](std::string &err) { return OpenSyntheticSource(so, err); };
+                open = [so](std::string &err, int scalePct) {
+                    SyntheticOptions o = so;
+                    o.scalePct = scalePct;
+                    return OpenSyntheticSource(o, err);
+                };
             } else {
                 {
                     std::lock_guard lock(mu);
@@ -1422,6 +1442,8 @@ struct Host : SessionHandler {
             cfg.gpuThreadPriority = a.gpuPriority == "normal" ? 0 : 7;
             cfg.stillRefines = a.stillRefines;
             cfg.boostLowRates = a.hwBoost;
+            ParseLadderMode(a.ladder, cfg.ladder); // checked by parse
+            cfg.bppTarget = a.bppTarget;
             cfg.dumpYEvery = a.dumpYEvery;
             cfg.dumpYDir = a.dumpYDir;
             std::shared_ptr<FrameLine> line;
@@ -1842,20 +1864,22 @@ struct Host : SessionHandler {
         if (!snds.empty()) idleReports = 0;
         for (const auto &[id, snd] : snds) {
             SenderStats st = snd->Stats();
-            char cap[32] = "", which[32] = "", boost[24] = "", keys[160] = "", qp[24] = "";
+            char cap[32] = "", which[32] = "", boost[24] = "", keys[160] = "", qp[24] = "", scaled[24] = "";
             if (st.fpsCap && st.fpsCap < a.fps) std::snprintf(cap, sizeof cap, " (max %d)", st.fpsCap);
             if (st.boost > 1.01) std::snprintf(boost, sizeof boost, ", asked x%.2f", st.boost);
             if (snds.size() > 1) std::snprintf(which, sizeof which, "display %llu: ", (unsigned long long)id);
             if (st.qp >= 0) std::snprintf(qp, sizeof qp, " qp %.1f", st.qp);
+            if (st.scalePct < 100) std::snprintf(scaled, sizeof scaled, " (%d%%)", st.scalePct);
             int k = std::snprintf(keys, sizeof keys, " | keyframes %llu (asked %llu)", (unsigned long long)st.keyframes,
                                   (unsigned long long)st.keyAsks);
             if (st.noIdr || st.idrReopens)
                 k += std::snprintf(keys + k, sizeof keys - k, ", %llu without an IDR, %llu reopens", (unsigned long long)st.noIdr,
                                    (unsigned long long)st.idrReopens);
             if (st.sendFailures) std::snprintf(keys + k, sizeof keys - k, ", %llu not sent", (unsigned long long)st.sendFailures);
-            std::printf("%s%s %dx%d via %s | %.0f fps%s %.2f Mbit/s (target %.1f%s)%s | encode p50 %.1f p95 %.1f ms | ack p50 %.1f p95 %.1f ms | "
+            std::printf("%s%s %dx%d%s via %s | %.0f fps%s %.2f Mbit/s (target %.1f%s)%s | encode p50 %.1f p95 %.1f ms | ack p50 %.1f p95 %.1f ms | "
                         "skipped %llu%s | cpu %.1f%% (%.0f%% of a core)%s%s\n",
-                        which, st.source.c_str(), st.width, st.height, st.encoder.empty() ? "-" : st.encoder.c_str(), st.fps, cap, st.mbps,
+                        which, st.source.c_str(), st.width, st.height, scaled, st.encoder.empty() ? "-" : st.encoder.c_str(), st.fps, cap,
+                        st.mbps,
                         st.bitrate / 1e6, boost, qp, st.encodeMsP50, st.encodeMsP95, st.ackMsP50, st.ackMsP95, (unsigned long long)st.skipped,
                         keys, total, core, st.error.empty() ? "" : " | ", st.error.c_str());
         }
@@ -1932,7 +1956,8 @@ int main(int argc, char **argv) {
                              "               [--platform-file PATH] [--control-pipe NAME] [--no-notice] [--no-direct]\n"
                              "               [--no-firewall] [--no-scenario] [--quality-vs-speed N] [--no-direct-input]\n"
                              "               [--encoder-wait-ms N] [--hw-boost] [--still-refines N] [--no-encoder-probe]\n"
-                             "               [--h264-profile high|main|baseline] [--key-budget N] [--dump-y N DIR]\n");
+                             "               [--h264-profile high|main|baseline] [--key-budget N] [--max-qp N]\n"
+                             "               [--ladder full|fps|off] [--bpp-target X] [--dump-y N DIR]\n");
         return 2;
     }
     if (!a.log.empty()) LogTo(a.log);
@@ -1943,6 +1968,7 @@ int main(int argc, char **argv) {
         t.waitMs = (unsigned)a.encoderWaitMs;
         t.directInput = a.directInput;
         t.keyBudgetFrames = a.keyBudgetFrames;
+        t.maxQp = a.maxQp;
         ParseH264Profile(a.h264Profile, t.h264Profile); // checked by parse
         tv::setEncoderTuning(t);
         // Encoder picks in a child process (qr_encoder_probe.h), cached beside the log: the
@@ -1998,7 +2024,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     host.nameDisplays(host.displays);
-    if (a.source == "desktop" && a.encoderWarmup) WarmEncoders(host.displays, a.fps, a.vbvFrames);
+    if (a.source == "desktop" && a.encoderWarmup) WarmEncoders(host.displays, a.fps, a.vbvFrames, a.ladder == "full");
     if (!QuicInit(err)) {
         std::fprintf(stderr, "QuicInit: %s\n", err.c_str());
         return 1;

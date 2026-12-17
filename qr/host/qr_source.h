@@ -27,8 +27,11 @@ public:
     virtual ~FrameSource() = default;
     virtual ID3D11Device *Device() const = 0;
     virtual UINT Vendor() const = 0;
-    virtual int Width() const = 0;
+    virtual int Width() const = 0;  // of the pictures it makes
     virtual int Height() const = 0;
+    // The display's own size: Width/Height when the pictures aren't scaled down (qr_ladder.h).
+    virtual int NativeWidth() const { return Width(); }
+    virtual int NativeHeight() const { return Height(); }
     virtual const char *Name() const = 0;
     // Waits up to timeoutMs. Frame: out holds a new picture. NoChange: out still holds the last
     // one (re-encoding it is fine). Recreate: open the source again (mode change, desktop switch).
@@ -57,15 +60,19 @@ struct DisplayInfo {
 // Monitors, in tv::displays() order, numbered from 1.
 bool ListDisplays(std::vector<DisplayInfo> &out, std::string &err);
 
-std::unique_ptr<FrameSource> OpenDesktopSource(const tv::Display &display, std::string &err);
+// scalePct: the pictures at that percent of the display's size (qr_ladder.h ScaledSize), scaled
+// in the capture's colour pass; 100 = as the display is.
+std::unique_ptr<FrameSource> OpenDesktopSource(const tv::Display &display, std::string &err, int scalePct = 100);
 
 // Picks the encoder for each display's adapter and size on a background thread, so the first
 // viewer's picture doesn't wait while upstream opens every candidate and measures it on 16
 // frames (it keeps the choice for the process). Each adapter and size once per process.
-void WarmEncoders(const std::vector<DisplayInfo> &displays, int fps, int vbvFrames);
+// ladderSizes: also the smaller sizes qr_ladder.h may step down to, so a step costs no pick.
+void WarmEncoders(const std::vector<DisplayInfo> &displays, int fps, int vbvFrames, bool ladderSizes);
 
 struct SyntheticOptions {
-    int width = 1920, height = 1080;
+    int width = 1920, height = 1080; // the scene's size (the "display")
+    int scalePct = 100;              // pictures at this percent of it, scaled as the desktop's are
     int fps = 60;          // how often the scene is redrawn
     bool stamp = true;     // timestamp barcode bottom-left (it changes every frame)
     int stampCell = 12;

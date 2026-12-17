@@ -35,7 +35,7 @@ LINKS = {
 }
 
 FIELDS = ["link", "side", "run", "mbps", "pics_per_s", "drawn_p50", "drawn_p95", "stamp_p50", "stamp_p95",
-          "frames", "keyframes", "keys_asked", "gaps", "jumps", "sheds", "concealed", "decode_errors", "psnr_p5", "psnr_p50", "psnr_min",
+          "frames", "keyframes", "keys_asked", "gaps", "jumps", "sheds", "concealed", "reduced", "reduced_min", "decode_errors", "psnr_p5", "psnr_p50", "psnr_min",
           "psnr_under30", "psnr_n", "still_p5", "still_min", "still_under30"]
 
 
@@ -59,6 +59,7 @@ def parse_report(text):
     grab(r"^problems\s+(\d+) decode errors, \d+ draw errors, (\d+) concealed pictures, (\d+) keyframes asked for",
          ["decode_errors", "concealed", "keys_asked"], int)
     grab(r"^recovery\s+(\d+) jumps to a keyframe, (\d+) times a second behind", ["jumps", "sheds"], int)
+    grab(r"^reduced\s+(\d+) new pictures below their display's size \(down to (\d+)%\)", ["reduced", "reduced_min"], int)
     grab(r"^psnr new\s+p5\s+([\d.]+) dB\s+p50\s+([\d.]+) dB\s+min\s+([\d.]+) dB\s+(\d+) under 30 dB\s+\((\d+)\)",
          ["psnr_p5", "psnr_p50", "psnr_min", "psnr_under30", "psnr_n"])
     if not re.search(r"^psnr still.*\(0\)\s*$", text, re.M):  # no still pictures: leave the columns empty
@@ -191,7 +192,7 @@ def main():
                               flush=True)
 
     print("\nmedians")
-    keys = ["mbps", "drawn_p50", "drawn_p95", "keyframes", "keys_asked", "gaps", "jumps", "psnr_p5", "psnr_min", "psnr_under30",
+    keys = ["mbps", "drawn_p50", "drawn_p95", "keyframes", "keys_asked", "gaps", "jumps", "reduced", "psnr_p5", "psnr_min", "psnr_under30",
             "still_p5"]
     print(f"{'link':8} {'side':5} " + " ".join(f"{k:>12}" for k in keys))
     for link in links:

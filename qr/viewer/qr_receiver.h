@@ -244,6 +244,9 @@ private:
     std::atomic<bool> drawFailed_{false};
     uint64_t drawErrors_ = 0;
     int width_ = 0, height_ = 0; // the last picture's size (any display), for the title
+    int reducedPct_ = 100;       // that picture's width in percent of its display's (qr_ladder.h), for the title
+    uint64_t reduced_ = 0;       // new pictures smaller than their display
+    int smallestPct_ = 100;
     std::string cursorShape_ = "default";
     std::string status_;
     std::vector<std::string> notes_;

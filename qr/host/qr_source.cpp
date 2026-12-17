@@ -1,6 +1,8 @@
 // Frame sources for the QuicRemote host. SPDX-License-Identifier: AGPL-3.0-or-later
 #include "qr_source.h"
 
+#include "qr_ladder.h"
+
 #include "qr_encoder_probe.h"
 #include "qr_quic.h"
 #include "qr_stamp.h"
@@ -200,6 +202,8 @@ public:
     UINT Vendor() const override { return vendor; }
     int Width() const override { return desk->width(); }
     int Height() const override { return desk->height(); }
+    int NativeWidth() const override { return std::max<int>(2, (bounds.right - bounds.left) & ~1); }
+    int NativeHeight() const override { return std::max<int>(2, (bounds.bottom - bounds.top) & ~1); }
     const char *Name() const override { return desk->captureMode(); }
     void SetShowCursor(bool show) override { showCursor = show; }
     void SetTarget(ID3D11Texture2D *target) override { desk->setConvertTarget(target); }
@@ -239,9 +243,14 @@ public:
 };
 } // namespace
 
-std::unique_ptr<FrameSource> OpenDesktopSource(const tv::Display &display, std::string &err) {
+std::unique_ptr<FrameSource> OpenDesktopSource(const tv::Display &display, std::string &err, int scalePct) {
     auto s = std::make_unique<DesktopSource>();
-    s->desk = tv::Desktop::create(display, &err);
+    int tw = 0, th = 0; // the display's own size
+    if (scalePct > 0 && scalePct < 100) {
+        tw = ScaledSize(display.bounds.right - display.bounds.left, scalePct);
+        th = ScaledSize(display.bounds.bottom - display.bounds.top, scalePct);
+    }
+    s->desk = tv::Desktop::create(display, &err, tw, th);
     if (!s->desk) return nullptr;
     s->vendor = display.vendor;
     s->bounds = display.bounds;
@@ -262,7 +271,7 @@ std::mutex g_warmMu;
 std::set<std::tuple<LONG, DWORD, LONG, LONG>> g_warmed; // adapter LUID, width, height
 } // namespace
 
-void WarmEncoders(const std::vector<DisplayInfo> &displays, int fps, int vbvFrames) {
+void WarmEncoders(const std::vector<DisplayInfo> &displays, int fps, int vbvFrames, bool ladderSizes) {
     struct Job {
         tv::Display d;
         LONG w, h;
@@ -274,9 +283,13 @@ void WarmEncoders(const std::vector<DisplayInfo> &displays, int fps, int vbvFram
             const tv::Display &d = di.display;
             DXGI_ADAPTER_DESC1 ad{};
             if (!d.adapter || FAILED(d.adapter->GetDesc1(&ad))) continue;
-            const LONG w = d.bounds.right - d.bounds.left, h = d.bounds.bottom - d.bounds.top;
-            if (w < 2 || h < 2 || !g_warmed.insert({ad.AdapterLuid.HighPart, ad.AdapterLuid.LowPart, w, h}).second) continue;
-            jobs.push_back({d, w, h});
+            const LONG fullW = d.bounds.right - d.bounds.left, fullH = d.bounds.bottom - d.bounds.top;
+            for (int pct : ScaleLadder::kSteps) { // the full size first: it is the one a viewer gets first
+                if (pct < 100 && !ladderSizes) break;
+                const LONG w = pct < 100 ? ScaledSize(fullW, pct) : fullW, h = pct < 100 ? ScaledSize(fullH, pct) : fullH;
+                if (w < 2 || h < 2 || !g_warmed.insert({ad.AdapterLuid.HighPart, ad.AdapterLuid.LowPart, w, h}).second) continue;
+                jobs.push_back({d, w, h});
+            }
         }
     }
     if (jobs.empty()) return;
@@ -389,6 +402,7 @@ public:
     std::vector<std::wstring> doc = make_document();
     uint64_t startUs = 0, nextUs = 0;
     uint64_t lastKey = ~0ull;
+    int outW = 0, outH = 0; // the pictures' size (o.width x o.height scaled by o.scalePct)
     SourceFrame last;
     // SetTarget: the scene is copied into the encoder's texture, as the desktop's video-processor
     // path does (no saving here: it puts the encoder's no-copy path under the headless tests).
@@ -396,8 +410,10 @@ public:
 
     ID3D11Device *Device() const override { return dev.Get(); }
     UINT Vendor() const override { return vendor; }
-    int Width() const override { return o.width; }
-    int Height() const override { return o.height; }
+    int Width() const override { return outW; }
+    int Height() const override { return outH; }
+    int NativeWidth() const override { return o.width; }
+    int NativeHeight() const override { return o.height; }
     const char *Name() const override { return "synthetic"; }
     void SetTarget(ID3D11Texture2D *t) override {
         target.Reset();
@@ -406,7 +422,7 @@ public:
         t->GetDevice(&d);
         D3D11_TEXTURE2D_DESC td{};
         t->GetDesc(&td);
-        if (d.Get() == dev.Get() && td.Format == DXGI_FORMAT_NV12 && (int)td.Width == o.width && (int)td.Height == o.height &&
+        if (d.Get() == dev.Get() && td.Format == DXGI_FORMAT_NV12 && (int)td.Width == outW && (int)td.Height == outH &&
             td.ArraySize == 1)
             target = t;
     }
@@ -442,6 +458,8 @@ public:
         if (FAILED(hr = dev->CreateTexture2D(&td, nullptr, &bgra))) return err = hr_text("CreateTexture2D(BGRA)", hr), false;
         td.Format = DXGI_FORMAT_NV12;
         td.BindFlags = D3D11_BIND_RENDER_TARGET;
+        td.Width = (UINT)outW; // the pictures, scaled down by the video processor below
+        td.Height = (UINT)outH;
         if (FAILED(hr = dev->CreateTexture2D(&td, nullptr, &nv12))) return err = hr_text("CreateTexture2D(NV12)", hr), false;
 
         if (FAILED(hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2d.GetAddressOf())))
@@ -471,8 +489,10 @@ public:
         if (FAILED(hr = dev.As(&vdev)) || FAILED(hr = ctx.As(&vctx))) return err = hr_text("video device", hr), false;
         D3D11_VIDEO_PROCESSOR_CONTENT_DESC cd{};
         cd.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
-        cd.InputWidth = cd.OutputWidth = (UINT)o.width;
-        cd.InputHeight = cd.OutputHeight = (UINT)o.height;
+        cd.InputWidth = (UINT)o.width;
+        cd.InputHeight = (UINT)o.height;
+        cd.OutputWidth = (UINT)outW;
+        cd.OutputHeight = (UINT)outH;
         cd.InputFrameRate = cd.OutputFrameRate = {(UINT)o.fps, 1};
         cd.Usage = D3D11_VIDEO_USAGE_OPTIMAL_SPEED;
         if (FAILED(hr = vdev->CreateVideoProcessorEnumerator(&cd, &venum))) return err = hr_text("CreateVideoProcessorEnumerator", hr), false;
@@ -498,6 +518,10 @@ public:
             vctx->VideoProcessorSetOutputColorSpace(vp.Get(), &yuv);
         }
         vctx->VideoProcessorSetStreamAutoProcessingMode(vp.Get(), 0, FALSE);
+        const RECT src{0, 0, o.width, o.height}, dst{0, 0, outW, outH};
+        vctx->VideoProcessorSetStreamSourceRect(vp.Get(), 0, TRUE, &src);
+        vctx->VideoProcessorSetStreamDestRect(vp.Get(), 0, TRUE, &dst);
+        vctx->VideoProcessorSetOutputTargetRect(vp.Get(), TRUE, &dst);
         startUs = nextUs = NowUs();
         return true;
     }
@@ -662,6 +686,9 @@ std::unique_ptr<FrameSource> OpenSyntheticSource(const SyntheticOptions &o, std:
     s->o = o;
     s->o.width &= ~1;
     s->o.height &= ~1;
+    const int pct = o.scalePct > 0 && o.scalePct < 100 ? o.scalePct : 100;
+    s->outW = pct < 100 ? ScaledSize(s->o.width, pct) : s->o.width;
+    s->outH = pct < 100 ? ScaledSize(s->o.height, pct) : s->o.height;
     if (!s->init(err)) return nullptr;
     return s;
 }

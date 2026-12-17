@@ -143,6 +143,7 @@ struct EncoderTuning {
     bool directInput = false;     // inputTarget(): the source draws into the encoder's own textures
     H264Profile h264Profile = H264Profile::Baseline; // what the host's callers ask selectEncoder for
     int keyBudgetFrames = 0;      // a forced keyframe may use this many frames' worth of bits (0 or 1: one frame's)
+    int maxQp = 0;                // CODECAPI_AVEncVideoMaxQP: no picture coarser than this, bitrate or not (0: the encoder's own)
 };
 void setEncoderTuning(const EncoderTuning& tuning);
 EncoderTuning encoderTuning();

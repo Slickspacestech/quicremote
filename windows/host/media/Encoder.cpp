@@ -439,6 +439,7 @@ bool Encoder::open(ID3D11Device* device, const std::string& backend, int w, int 
     QR_SET(CODECAPI_AVEncCommonQualityVsSpeed,
            static_cast<UINT32>(!software_ && tuning.qualityVsSpeed >= 0 ? std::min(tuning.qualityVsSpeed, 100) : 50));
     if (tuning.displayRemoting) QR_SET(CODECAPI_AVScenarioInfo, eAVScenarioInfo_DisplayRemoting);
+    if (tuning.maxQp > 0) QR_SET(CODECAPI_AVEncVideoMaxQP, static_cast<UINT32>(tuning.maxQp)); // QuicRemote
 
     ComPtr<IMFMediaType> outType;
     if (!requireHr(MFCreateMediaType(&outType), "Create output media type", err) ||
@@ -508,6 +509,7 @@ bool Encoder::open(ID3D11Device* device, const std::string& backend, int w, int 
     }
     setBool(codecApi_.Get(), CODECAPI_AVLowLatencyMode, true);
     if (tuning.displayRemoting) QR_SET(CODECAPI_AVScenarioInfo, eAVScenarioInfo_DisplayRemoting);
+    if (tuning.maxQp > 0) QR_SET(CODECAPI_AVEncVideoMaxQP, static_cast<UINT32>(tuning.maxQp)); // QuicRemote
     applyBitrate(targetBitrate_);
 
     MFT_OUTPUT_STREAM_INFO streamInfo{};

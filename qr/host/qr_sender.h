@@ -5,6 +5,7 @@
 // it lowers the bitrate. Encoded frames are never dropped, so the decoder never loses a
 // reference; the viewer asks for a keyframe if it ever has to skip.
 #pragma once
+#include "qr_ladder.h"
 #include "qr_quic.h"
 #include "qr_source.h"
 
@@ -40,6 +41,11 @@ struct SenderConfig {
     // to RustDesk's hwcodec curve (2x below 2 Mbit/s). Closed loop: see VideoSender::boost_. Off:
     // on AMD's encoder busy pictures already fill their budget, and the loop chased easy ones.
     bool boostLowRates = false;
+    // What gives way on a thin link (qr_ladder.h): the frame rate only (the default), picture
+    // size and frame rate, or nothing. bppTarget: the bits per pixel (at 30 pictures a second)
+    // under which the picture steps down in size (Full).
+    LadderMode ladder = LadderMode::Fps;
+    double bppTarget = 0.04;
     // Tests (--dump-y N DIR): the luma of every Nth new picture, as the encoder gets it, written
     // to DIR\<capture_us>.y for the viewer's --psnr on the same PC (qr_ycmp.h). 0 = off.
     int dumpYEvery = 0;
@@ -76,6 +82,8 @@ private:
 struct SenderStats {
     std::string source, encoder, error;
     int width = 0, height = 0, bitrate = 0;
+    int scalePct = 100;        // the pictures' size, in percent of the display's (qr_ladder.h)
+    uint64_t scaleChanges = 0;
     int fpsCap = 0; // the frame rate rate control allows now (below SenderConfig::fps on a thin link)
     double boost = 1; // the encoder is asked for bitrate x boost (SenderConfig::boostLowRates)
     uint64_t encoded = 0, repeats = 0, keyframes = 0, bytes = 0;
@@ -94,7 +102,8 @@ struct SenderStats {
 
 class VideoSender {
 public:
-    using OpenSource = std::function<std::unique_ptr<FrameSource>(std::string &err)>;
+    // scalePct: the size to capture at, in percent of the display's (100 = its own).
+    using OpenSource = std::function<std::unique_ptr<FrameSource>(std::string &err, int scalePct)>;
     // s must be held (Session::Retain) for as long as this object lives; the destructor stops
     // the thread. Never destroy it from an msquic callback. line: the display's frame numbers
     // on this connection (nullptr: its own, from 0); the new sender claims it.
@@ -173,6 +182,10 @@ private:
     // the link carries.
     double boost_ = 1;
     bool hwEncoder_ = false; // the open encoder is a hardware one
+    // Picture size (sender thread only): what the ladder wants, what the source was opened at,
+    // and the display's own size the ladder was made for.
+    ScaleLadder ladder_;
+    int scaleWanted_ = 100, scale_ = 100, ladderW_ = 0, ladderH_ = 0;
     void applyBitrate(void *encoder);
 };
 

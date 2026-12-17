@@ -127,17 +127,10 @@ ViewLayout ViewWindow::layout(int w, int h, const std::vector<RemoteDisplay> &sh
     if (scale == ViewScale::Fit) {
         L.scale = std::min(w / cw, h / ch);
     } else {
-        // One picture pixel per screen pixel. Pictures are the display's size unless the host
-        // scaled them; the first display with a picture says by how much.
+        // One of the PC's pixels per screen pixel. A picture the host sent smaller on a thin
+        // link (qr_ladder.h) is scaled back up to its display's size, so the view keeps its
+        // size when the host steps the picture down or back up.
         L.scale = 1;
-        std::lock_guard lock(view_.mu_);
-        for (const auto &d : shown) {
-            auto it = view_.pictures_.find(d.id);
-            if (it != view_.pictures_.end() && it->second.p.width > 0 && d.width > 0) {
-                L.scale = (double)it->second.p.width / d.width;
-                break;
-            }
-        }
     }
     const double sw = cw * L.scale, sh = ch * L.scale;
     L.scrollX = sw > w + 0.5;

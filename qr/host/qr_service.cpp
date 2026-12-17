@@ -19,6 +19,7 @@
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <mutex>
 #include <thread>
@@ -697,6 +698,45 @@ void Rotate(const std::wstring &path, uint64_t maxBytes) {
     MoveFileExW(path.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING);
 }
 
+// host-flags.txt beside the logs: tuning flags added to the host's, for side-by-side tests on
+// a PC without installing the service again (read when the service starts; the last of a flag
+// given twice wins). Only the tuning flags below are taken, anything else is logged and left
+// out; the folder is SYSTEM's and Administrators' only, as installing the service is.
+std::wstring ExtraHostFlags(const std::wstring &data) {
+    static const struct {
+        const char *name;
+        bool value;
+    } kAllowed[] = {{"--ladder", true},         {"--bpp-target", true},      {"--max-qp", true},          {"--key-budget", true},
+                    {"--h264-profile", true},   {"--quality-vs-speed", true}, {"--still-refines", true},  {"--vbv-frames", true},
+                    {"--encoder-wait-ms", true}, {"--no-direct-input", false}, {"--no-scenario", false},   {"--hw-boost", false},
+                    {"--log-adapt", false}};
+    if (data.empty()) return {};
+    FILE *f = nullptr;
+    if (_wfopen_s(&f, (data + L"\\host-flags.txt").c_str(), L"rb") != 0 || !f) return {};
+    char buf[4096];
+    const size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    std::vector<std::string> tokens;
+    for (char *ctx = nullptr, *t = strtok_s(buf, " \t\r\n", &ctx); t; t = strtok_s(nullptr, " \t\r\n", &ctx)) tokens.push_back(t);
+    std::wstring out;
+    std::string taken, ignored;
+    for (size_t i = 0; i < tokens.size(); i++) {
+        const auto *a = std::find_if(std::begin(kAllowed), std::end(kAllowed), [&](const auto &k) { return tokens[i] == k.name; });
+        if (a == std::end(kAllowed) || (a->value && (i + 1 >= tokens.size() || tokens[i + 1].rfind("--", 0) == 0))) {
+            ignored += " " + tokens[i];
+            continue;
+        }
+        std::string flag = tokens[i];
+        if (a->value) flag += " " + tokens[++i];
+        taken += " " + flag;
+        out += L" " + std::wstring(flag.begin(), flag.end());
+    }
+    if (!taken.empty()) Log("host-flags.txt:%s", taken.c_str());
+    if (!ignored.empty()) Log("host-flags.txt: not a tuning flag, left out:%s", ignored.c_str());
+    return out;
+}
+
 void WINAPI ServiceMain(DWORD, LPWSTR *) {
     gStatusHandle = RegisterServiceCtrlHandlerExW(kServiceName, Control, nullptr);
     if (!gStatusHandle) return;
@@ -772,6 +812,7 @@ void WINAPI ServiceMain(DWORD, LPWSTR *) {
         args += L" --secret " + std::wstring(hex.begin(), hex.end());
         Log("control-secret %s", hex.c_str());
     }
+    args += ExtraHostFlags(data);
     args += L" --log " + QuoteArg(data + L"\\host.txt") + L" --stop-event " + stopName + L" --sas-event " + sasName;
     if (!data.empty()) args += L" --platform-file " + QuoteArg(PlatformFile());
     Report(SERVICE_RUNNING);
