@@ -112,9 +112,19 @@ jobs:
           # FFmpeg's own source for this build, beside the binaries (LGPL).
           git init -q src
           git -C src fetch -q --depth 1 https://github.com/FFmpeg/FFmpeg "$FFMPEG_COMMIT"
-          git -C src archive --format=tar --prefix="ffmpeg-$FFMPEG_TAG/" FETCH_HEAD | xz -9 > "dist/ffmpeg-$FFMPEG_TAG-source.tar.xz"
+          # With QuicRemote's patches applied, and the patch files in quicremote-patches/.
+          git -C src checkout -q FETCH_HEAD
+          mkdir -p src/quicremote-patches
+          for p in qr/deps/ffmpeg/patches/*.patch; do
+            [ -e "$p" ] || continue
+            git -C src apply --whitespace=nowarn "$GITHUB_WORKSPACE/$p"
+            cp "$p" src/quicremote-patches/
+          done
+          git -C src add -A
+          git -C src -c user.name=build -c user.email=build@localhost commit -q --allow-empty -m "QuicRemote patches"
+          git -C src archive --format=tar --prefix="ffmpeg-$FFMPEG_TAG/" HEAD | xz -9 > "dist/ffmpeg-$FFMPEG_TAG-source.tar.xz"
           (cd dist && sha256sum ffmpeg-*.zip "ffmpeg-$FFMPEG_TAG-source.tar.xz" > SHA256SUMS.txt && cat SHA256SUMS.txt)
           gh release create "$tag" dist/*.zip "dist/ffmpeg-$FFMPEG_TAG-source.tar.xz" dist/SHA256SUMS.txt \
             --target "$GITHUB_SHA" --prerelease --latest=false \
             --title "FFmpeg $FFMPEG_TAG for QuicRemote (build $QR_FFMPEG_REV)" \
-            --notes "A minimal LGPL build of FFmpeg $FFMPEG_TAG (commit $FFMPEG_COMMIT), made by qr/deps/ffmpeg/build.sh at $GITHUB_SHA. x64: H.264/HEVC decoders with d3d11va, NVENC/AMF/QSV/Media Foundation encoders. arm64: the decoders only. Each zip's BUILD.txt has the configure line; FFmpeg's source is attached. Not a QuicRemote release."
+            --notes "A minimal LGPL build of FFmpeg $FFMPEG_TAG (commit $FFMPEG_COMMIT) with QuicRemote's patches (qr/deps/ffmpeg/patches), made by qr/deps/ffmpeg/build.sh at $GITHUB_SHA. x64: H.264/HEVC decoders with d3d11va, NVENC/AMF/QSV/Media Foundation encoders. arm64: the decoders only. Each zip's BUILD.txt has the configure line; FFmpeg's source is attached. Not a QuicRemote release."

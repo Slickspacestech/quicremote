@@ -88,6 +88,14 @@ fi
 
 echo "== FFmpeg $FFMPEG_TAG"
 fetch https://github.com/FFmpeg/FFmpeg "$FFMPEG_COMMIT" "$work/src/ffmpeg"
+# QuicRemote's own changes, each a small patch in patches/ (applied in name order; the release's
+# source archive carries them applied, plus the patch files).
+patches=("$here"/patches/*.patch)
+for p in "${patches[@]}"; do
+  [ -e "$p" ] || continue
+  echo "   patch $(basename "$p")"
+  git -C "$work/src/ffmpeg" apply --whitespace=nowarn "$p"
+done
 
 args=(
   --toolchain=msvc --prefix="$prefix_w"
@@ -142,6 +150,9 @@ cp "$work/src/ffmpeg/LICENSE.md" "$out/licenses/FFmpeg-LICENSE.md"
     echo "AMF headers       $AMF_TAG  $AMF_COMMIT"
     echo "libvpl            $LIBVPL_TAG  $LIBVPL_COMMIT (static)"
   fi
+  for p in "${patches[@]}"; do
+    [ -e "$p" ] && echo "patch             $(basename "$p")  $(sha256sum "$p" | cut -d' ' -f1)"
+  done
   echo
   echo "configure: ${args[*]}"
   echo
