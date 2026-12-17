@@ -78,11 +78,22 @@
 // Through a relay, the viewer also looks for a direct connection when the PC allows it
 // (qr_direct_path.h): the session moves onto it, and back to the relay if it fails, and the
 // title says which carries it. --no-direct stays on the relay.
+//
+// Through a relay, msquic talks to a local proxy (qr_relay_proxy.h), which reaches the relay
+// over UDP or, when this PC's network merges UDP datagrams (a Wi-Fi driver doing receive
+// segment coalescing on UDP), over a TCP leg on the relay's port. Merging seen on a direct path
+// (its packets stop decrypting) moves the session back to the relay, onto TCP, and direct
+// connections are not tried again. --relay-tcp uses TCP from the start.
+//
+// Started without a console (the windowed build, from a link), the output goes to
+// %TEMP%\QuicRemote\viewer.txt (the previous run's to viewer.prev.txt), with a status line
+// every 10 s.
 #include "qr_direct_path.h"
 #include "qr_grant.h"
 #include "qr_link.h"
 #include "qr_receiver.h"
 #include "qr_relay_bind.h"
+#include "qr_relay_proxy.h"
 #include "qr_view.h"
 
 #include <d3d10.h>
@@ -119,6 +130,33 @@ void KeepFineTimers() {
     SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof state);
     timeBeginPeriod(1);
 }
+// No console and no redirect (the windowed build, started from a link): the output goes to
+// %TEMP%\QuicRemote\viewer.txt, the previous run's kept as viewer.prev.txt. A second viewer
+// running at once writes viewer-<pid>.txt. True when it does.
+bool LogToFileIfNoConsole() {
+    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (h && h != INVALID_HANDLE_VALUE && GetFileType(h) != FILE_TYPE_UNKNOWN) return false;
+    wchar_t tmp[MAX_PATH];
+    const DWORD n = GetTempPathW(MAX_PATH, tmp);
+    if (n == 0 || n >= MAX_PATH - 40) return false;
+    const std::wstring dir = std::wstring(tmp) + L"QuicRemote";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    std::wstring path = dir + L"\\viewer.txt";
+    if (!MoveFileExW(path.c_str(), (dir + L"\\viewer.prev.txt").c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        const DWORD e = GetLastError();
+        if (e == ERROR_SHARING_VIOLATION || e == ERROR_ACCESS_DENIED) path = dir + L"\\viewer-" + std::to_wstring(GetCurrentProcessId()) + L".txt";
+    }
+    FILE *f = nullptr;
+    if (_wfreopen_s(&f, path.c_str(), L"w", stdout) != 0) return false;
+    _wfreopen_s(&f, path.c_str(), L"a", stderr);
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    setvbuf(stderr, nullptr, _IONBF, 0);
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    std::printf("QuicRemote viewer %s, started %04u-%02u-%02u %02u:%02u:%02u\n", QR_VERSION, t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    return true;
+}
+
 struct Args {
     std::string connect, relay, token, pin, name = "QuicRemote viewer", csv, secret;
     std::string grantFile; // the platform's session token: raw bytes or hex
@@ -136,6 +174,7 @@ struct Args {
     bool privacy = false, luma = false;
     bool reconnect = false; // --reconnect: reconnect headless too (tests); a window always does
     bool noDirect = false;  // --no-direct: a relayed session stays on the relay
+    bool relayTcp = false;  // --relay-tcp: reach the relay over TCP from the start
     int privacyAt = 0, privacyOffAt = 0; // --privacy-at S / --privacy-off-at S (tests)
     int testIntervalMs = 20;
     int sasAt = 0;                 // --sas-at S: send Ctrl+Alt+Del S seconds after connecting (tests)
@@ -211,6 +250,7 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--clip-picture") a.clipPicture = true;
         else if (k == "--reconnect") a.reconnect = true;
         else if (k == "--no-direct") a.noDirect = true;
+        else if (k == "--relay-tcp") a.relayTcp = true;
         else if (k == "--no-remember") a.remember = false;
         else if (k == "--status-log") a.statusLog = true;
         else if (k == "--no-bulk-pacing") FileSender::Pacing = false;
@@ -1374,6 +1414,7 @@ class ReconnectBox {
 } // namespace
 
 int main(int argc, char **argv) {
+    const bool logFile = LogToFileIfNoConsole();
     Args a;
     if (!parse(argc, argv, a)) {
         bool linkGiven = false; // most likely from a browser: no console to read the usage on
@@ -1389,6 +1430,7 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "usage: QuicRemoteViewer (--connect H:P | --relay H:P --token HEX) --pin HEX [--display N]\n"
                              "       [--layout one|all|windows] [--scale fit|actual]\n"
                              "       [--headless --seconds N] [--same-clock] [--stamp] [--software-decode] [--decoder-copy | --no-decoder-copy]\n"
+                             "       [--no-direct] [--relay-tcp] [--reconnect]\n"
                              "       [--bbr] [--name TEXT]\n"
                              "       [--csv FILE] [--secret HEX | --grant-file FILE] [--remote-cursor] [--no-clipboard]\n"
                              "       [--input-test [--test-interval MS] [--send PATH]... [--get FOLDER] [--clip-picture]]\n"
@@ -1553,7 +1595,10 @@ int main(int argc, char **argv) {
     // the PC listens again on its own registered port and lets the same token back in.
     const bool reconnect = ((hwnd && !a.seconds) || a.reconnect) && !a.inputTest;
     const auto reconnectFor = a.relay.empty() ? std::chrono::seconds(300) : std::chrono::seconds(120);
-    uint16_t relayPort = 0; // the local port the relay has registered for this viewer
+    // Through a relay: msquic's datagrams go by the proxy, which keeps the registered socket (and
+    // the TCP leg) for the whole run, reconnects included.
+    std::unique_ptr<RelayProxy> proxy;
+    bool udpMangled = false; // merging seen: no more direct paths
     ReconnectBox box;
     const auto start = std::chrono::steady_clock::now();
     auto lostAt = start;
@@ -1624,31 +1669,40 @@ int main(int argc, char **argv) {
             break;
         }
         localPort = 0;
+        std::string connectHost = host;
+        uint16_t connectPort = port;
         if (!a.relay.empty()) {
-            std::vector<uint8_t> token;
-            Endpoint ep;
-            RelayBindResult r;
-            if (relayPort && ParseHex(a.token, token) && ResolveEndpoint(a.relay, ep, err)) {
-                // Reconnecting: from the registered port. A good token refreshes the registration;
-                // an expired one is refused, and the relay still has it.
-                if (!RelayBind(ep, token.data(), token.size(), relayPort, r, err))
-                    std::printf("relay: %s; reconnecting from port %u anyway\n", err.c_str(), relayPort);
-                r.local_port = relayPort;
-            } else if (!ParseHex(a.token, token) || !ResolveEndpoint(a.relay, ep, err) || !RelayBind(ep, token.data(), token.size(), 0, r, err)) {
-                std::fprintf(stderr, "relay bind failed: %s\n", err.empty() ? "bad --token" : err.c_str());
-                linkTrouble = "The relay didn't take the session (" + (err.empty() ? std::string("bad token") : err) + ").";
-                rx.Stop();
-                g_ui.view.Detach();
-                g_receiver = nullptr;
-                rc = 1;
-                break;
+            if (proxy) {
+                // Reconnecting: the proxy still holds the registered socket. A good token refreshes
+                // the registration; an expired one is refused, and the relay still has it.
+                proxy->Rebind();
+            } else {
+                RelayProxy::Config pc;
+                RelayBindResult r;
+                pc.forceTcp = a.relayTcp;
+                pc.log = [](const std::string &line) {
+                    std::printf("%s\n", line.c_str());
+                    std::fflush(stdout);
+                };
+                proxy = std::make_unique<RelayProxy>();
+                if (!ParseHex(a.token, pc.token) || !ResolveEndpoint(a.relay, pc.relay, err) || !proxy->Start(std::move(pc), r, err)) {
+                    std::fprintf(stderr, "relay bind failed: %s\n", err.empty() ? "bad --token" : err.c_str());
+                    linkTrouble = "The relay didn't take the session (" + (err.empty() ? std::string("bad token") : err) + ").";
+                    proxy.reset();
+                    rx.Stop();
+                    g_ui.view.Detach();
+                    g_receiver = nullptr;
+                    rc = 1;
+                    break;
+                }
             }
-            localPort = relayPort = r.local_port;
+            connectHost = "127.0.0.1";
+            connectPort = proxy->LoopbackPort();
         }
         Client client;
         TransportSettings ts;
         ts.bbr = a.bbr;
-        if (!client.Connect(host, port, localPort, pin.data(), &rx, ts, err)) {
+        if (!client.Connect(connectHost, connectPort, localPort, pin.data(), &rx, ts, err)) {
             std::fprintf(stderr, "connect: %s\n", err.c_str());
             rx.Stop();
             g_ui.view.Detach();
@@ -1663,7 +1717,8 @@ int main(int argc, char **argv) {
         // The receiver carrying the session: the relayed one, or a direct path's (qr_direct_path.h).
         Receiver *act = &rx;
         std::unique_ptr<DirectPath> direct;
-        if (!a.relay.empty() && !a.noDirect) {
+        if (proxy && proxy->Merged()) udpMangled = true;
+        if (!a.relay.empty() && !a.noDirect && !udpMangled) {
             DirectPath::Config dc;
             std::vector<uint8_t> token;
             if (ParseHex(a.token, token) && ResolveEndpoint(a.relay, dc.relay, err)) {
@@ -1688,6 +1743,8 @@ int main(int argc, char **argv) {
             std::fflush(stdout);
         };
         auto lastPing = std::chrono::steady_clock::now();
+        auto lastLogLine = lastPing, lastLinkCheck = lastPing;
+        uint64_t directDecryptBase = UINT64_MAX; // the direct connection's undecryptable count when it took over
         std::string lastTitle;
         bool connected = false, sasSent = false, filesSent = false, privacySent = false, privacyOffSent = false;
         std::string lastStatusLine;
@@ -1773,6 +1830,36 @@ int main(int argc, char **argv) {
                     break;
                 }
             }
+            if (direct && proxy && proxy->Merged() && !udpMangled) {
+                // The relayed connection saw merged datagrams: a direct path is UDP too.
+                udpMangled = true;
+                if (act != &rx && !rx.Finished()) carryTo(&rx, "the session moved back to the relay: this PC's network merges UDP packets");
+                direct->Drop("this PC's network merges UDP packets");
+                direct->Stop();
+                direct.reset();
+                std::printf("direct connections off: this PC's network merges UDP packets\n");
+            }
+            if (direct && act != &rx && !rx.Finished()) {
+                // Merging on the direct path: its packets stop decrypting. (Link() waits for
+                // msquic's thread: twice a second is enough.)
+                LinkStats ls;
+                const auto t = std::chrono::steady_clock::now();
+                if (t - lastLinkCheck >= std::chrono::milliseconds(500) && (lastLinkCheck = t, act->Link(ls))) {
+                    if (directDecryptBase == UINT64_MAX) directDecryptBase = ls.recvDecryptFailures;
+                    if (ls.recvDecryptFailures - directDecryptBase >= 3) {
+                        udpMangled = true;
+                        std::printf("the direct connection: %llu undecryptable datagrams: this PC's network merges UDP packets\n",
+                                    (unsigned long long)(ls.recvDecryptFailures - directDecryptBase));
+                        carryTo(&rx, "the session moved back to the relay: this PC's network merges UDP packets");
+                        direct->Drop("this PC's network merges UDP packets");
+                        direct->Stop();
+                        direct.reset();
+                        if (proxy) proxy->UseTcp("the direct connection showed this PC's network merges UDP packets");
+                    }
+                }
+            } else {
+                directDecryptBase = UINT64_MAX;
+            }
             if (direct) {
                 direct->Tick(rx);
                 if (Receiver *d = direct->Ready()) {
@@ -1794,11 +1881,14 @@ int main(int argc, char **argv) {
                 act->SendPing();
                 if (act != &rx && !rx.Finished()) rx.SendPing(); // the standby: is it still there?
                 lastPing = now;
-                if (a.statusLog && act->Connected()) {
+                const std::string relayLabel = proxy && act == &rx ? proxy->Label() : "";
+                if ((a.statusLog || (logFile && now - lastLogLine >= std::chrono::seconds(10))) && act->Connected()) {
                     const std::string line = act->Title() + (direct && act != &rx ? "  " + direct->Label() : "") +
+                                             (relayLabel.empty() ? "" : "  " + relayLabel) +
                                              (act->Status().empty() ? "" : "  |  " + act->Status());
-                    if (line != lastStatusLine) {
+                    if (line != lastStatusLine || !a.statusLog) {
                         lastStatusLine = line;
+                        lastLogLine = now;
                         std::printf("%5.1f s  %s\n", std::chrono::duration<double>(now - start).count(), line.c_str());
                         std::fflush(stdout);
                     }
@@ -1806,6 +1896,7 @@ int main(int argc, char **argv) {
                 if (hwnd) {
                     std::string t = act->Title(), status = act->Status();
                     if (direct && act != &rx) t += "  " + direct->Label();
+                    if (!relayLabel.empty()) t += "  " + relayLabel;
                     if (!status.empty()) t = status + "  |  " + t;
                     if (!CanControl() && act->Connected() && act->Permissions()) t = "view only  |  " + t;
                     if (t != lastTitle) {
@@ -1837,6 +1928,12 @@ int main(int argc, char **argv) {
         if (hwnd) UpdateMenu();
         std::printf("%s", rx.Report().c_str());
         if (direct && direct->Rx()) std::printf("the direct connection: %s", direct->Rx()->Report().c_str());
+        if (proxy) {
+            const RelayProxy::Counters c = proxy->Stats();
+            std::printf("relay proxy %llu/%llu datagrams up (UDP/TCP), %llu/%llu down, %llu merged, %llu dropped%s\n",
+                        (unsigned long long)c.upUdp, (unsigned long long)c.upTcp, (unsigned long long)c.downUdp, (unsigned long long)c.downTcp,
+                        (unsigned long long)c.merged, (unsigned long long)c.dropped, proxy->OnTcp() ? "; on TCP" : "");
+        }
         direct.reset();
         if (why) {
             // Refused by the PC, or ended by the platform: say why, and don't knock again (a

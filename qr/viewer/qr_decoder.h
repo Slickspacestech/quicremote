@@ -35,6 +35,11 @@ public:
     bool Hardware() const { return hardware_; }
     bool LowLatency() const { return lowLatency_; }
     bool CopiesOut() const { return copyOut_; }
+    // A copied-out picture failed to draw: hand out the decoder's own surfaces from now on.
+    void StopCopyOut() {
+        copyOut_ = false;
+        ring_.clear();
+    }
 
 private:
     bool setOutputType(std::string &err);

@@ -35,4 +35,11 @@ struct RelayBindResult {
 bool RelayBind(const Endpoint &relay, const uint8_t *token, size_t tokenLen, uint16_t localPort,
                RelayBindResult &out, std::string &err, int attempts = 5, int timeoutMs = 400);
 
+// The exchange alone, on a UDP socket the caller has bound and keeps (the relay proxy).
+bool RelayBindOn(SOCKET s, const Endpoint &relay, const uint8_t *token, size_t tokenLen, RelayBindResult &out,
+                 std::string &err, int attempts = 5, int timeoutMs = 400);
+
+// Is a the same address and port as b?
+bool SameEndpoint(const sockaddr_storage &a, const sockaddr_storage &b);
+
 } // namespace qr

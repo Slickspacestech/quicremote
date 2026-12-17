@@ -191,15 +191,27 @@ bool H264Decoder::copyOut(DecodedFrame &f, std::string &err) {
         td.Height = sd.Height;
         td.MipLevels = td.ArraySize = td.SampleDesc.Count = 1;
         td.Format = sd.Format;
-        td.Usage = D3D11_USAGE_DEFAULT; // no bind flags, like the software path's pool, which the renderer takes everywhere
-        ring_.assign(4, nullptr);
-        for (auto &t : ring_) {
-            const HRESULT hr = dev_->CreateTexture2D(&td, nullptr, &t);
-            if (FAILED(hr)) {
-                ring_.clear();
-                copyOut_ = false; // keep the decoder's surface, as before
-                return true;
-            }
+        td.Usage = D3D11_USAGE_DEFAULT;
+        // The decoder's own bind flags first: a driver may refuse a video processor input view
+        // on a texture without them (0.28 drew black on an Adreno that way). Then shader
+        // resource, then none (the software path's pool, which the renderer takes everywhere).
+        const UINT keep = D3D11_BIND_DECODER | D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+        bool made = false;
+        for (UINT flags : {sd.BindFlags & keep, (UINT)D3D11_BIND_SHADER_RESOURCE, 0u}) {
+            td.BindFlags = flags;
+            ring_.assign(4, nullptr);
+            made = true;
+            for (auto &t : ring_)
+                if (FAILED(dev_->CreateTexture2D(&td, nullptr, &t))) {
+                    made = false;
+                    break;
+                }
+            if (made) break;
+        }
+        if (!made) {
+            ring_.clear();
+            copyOut_ = false; // keep the decoder's surface, as before
+            return true;
         }
     }
     ComPtr<ID3D11Texture2D> dst = ring_[ringNext_++ % ring_.size()];

@@ -138,6 +138,10 @@ public:
     // From the sink, after the picture reached the screen (not for pictures replaced before).
     void RecordShown(const Picture &p, uint64_t shownUs);
     void RecordReplaced(); // a picture the sink never drew: a newer one came first
+    // A picture failed to draw (err from the renderer): recorded, and copy-out turned off.
+    void DrawFailed(const std::string &err);
+    // The connection's transport counters; false when not connected.
+    bool Link(LinkStats &out);
 
     // Input, from the window's thread. The host ignores what it didn't grant; the viewer
     // doesn't send it in the first place.
@@ -229,6 +233,8 @@ private:
     uint64_t firstUs_ = 0, lastUs_ = 0;
     int64_t firstPictureUs_ = 0;
     std::string decoderName_, lastError_, refusedWhy_;
+    std::atomic<bool> drawFailed_{false};
+    uint64_t drawErrors_ = 0;
     int width_ = 0, height_ = 0; // the last picture's size (any display), for the title
     std::string cursorShape_ = "default";
     std::string status_;

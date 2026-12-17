@@ -836,7 +836,28 @@ void Receiver::decodeLoop(Stream &st, H264Decoder &decoder) {
     }
 }
 
+void Receiver::DrawFailed(const std::string &err) {
+    const bool first = !drawFailed_.exchange(true);
+    std::lock_guard lock(smu_);
+    drawErrors_++;
+    if (first) {
+        lastError_ = "draw: " + err;
+        std::printf("a picture failed to draw (%s)%s\n", err.c_str(), decoderName_.find("copied out") != std::string::npos ? "; copy-out off" : "");
+        std::fflush(stdout);
+    }
+}
+
+bool Receiver::Link(LinkStats &out) {
+    Session *sp = session_;
+    return connected_ && sp && sp->Stats(out);
+}
+
 void Receiver::handle(Stream &st, H264Decoder &decoder, Pending &f) {
+    if (drawFailed_ && decoder.CopiesOut()) {
+        decoder.StopCopyOut();
+        std::lock_guard lock(smu_);
+        decoderName_ = "DXVA (copy-out off: a picture failed to draw)";
+    }
     // Remember the frame's header: a decoder may hand a picture back later than the frame that
     // carried it, and each picture is measured against its own capture time (its ts is its seq).
     Stream::Meta &mine = st.meta[f.h.seq & 63u];
@@ -891,7 +912,7 @@ void Receiver::handle(Stream &st, H264Decoder &decoder, Pending &f) {
                 dev_->CreateTexture2D(&td, nullptr, &st.offTarget);
             }
             if (st.offTarget) {
-                st.offscreen.DrawTo(st.offTarget.Get(), d.tex.Get(), d.slice, w, h, err);
+                if (!st.offscreen.DrawTo(st.offTarget.Get(), d.tex.Get(), d.slice, w, h, err)) DrawFailed(err);
                 ctx_->Flush();
             }
             if (o_.luma && p.known && NowUs() - st.lastLumaUs >= 1000000) {
@@ -1128,8 +1149,8 @@ std::string Receiver::Report() {
     snprintf(buf, sizeof buf, "decoder lag %llu frames gave no picture at once, %llu pictures came out after a later frame\n",
              (unsigned long long)held_, (unsigned long long)lagged_);
     r += buf;
-    snprintf(buf, sizeof buf, "problems    %llu decode errors, %llu gaps skipped%s%s\n", (unsigned long long)decodeErrors_,
-             (unsigned long long)gaps_, lastError_.empty() ? "" : ", last: ", lastError_.c_str());
+    snprintf(buf, sizeof buf, "problems    %llu decode errors, %llu draw errors, %llu gaps skipped%s%s\n", (unsigned long long)decodeErrors_,
+             (unsigned long long)drawErrors_, (unsigned long long)gaps_, lastError_.empty() ? "" : ", last: ", lastError_.c_str());
     r += buf;
     r += sound;
     return r;

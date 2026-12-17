@@ -225,6 +225,7 @@ void ViewWindow::renderLoop() {
             fy = fy_;
         }
         std::vector<Picture> pics, fresh;
+        std::string drawErr;
         {
             std::lock_guard lock(view_.mu_);
             for (const auto &d : shown) {
@@ -256,14 +257,16 @@ void ViewWindow::renderLoop() {
                 const double kx = p.width / std::max(1.0, r - l), ky = p.height / std::max(1.0, b - t);
                 RECT src{(LONG)std::lround((vis.left - l) * kx), (LONG)std::lround((vis.top - t) * ky), (LONG)std::lround((vis.right - l) * kx),
                          (LONG)std::lround((vis.bottom - t) * ky)};
-                renderer_.DrawPicture(p.frame.tex.Get(), p.frame.slice, src, vis, err);
+                if (!renderer_.DrawPicture(p.frame.tex.Get(), p.frame.slice, src, vis, err) && drawErr.empty()) drawErr = err;
             }
             renderer_.Present();
         }
         const uint64_t shownUs = NowUs();
         std::lock_guard lock(view_.mu_);
-        if (view_.rx_)
+        if (view_.rx_) {
+            if (!drawErr.empty()) view_.rx_->DrawFailed(drawErr); // black otherwise, and nobody would know
             for (const auto &p : fresh) view_.rx_->RecordShown(p, shownUs);
+        }
     }
 }
 

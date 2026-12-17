@@ -29,6 +29,21 @@
  * PUNCH goes from an end's fresh port straight to the other end's addresses, to open its own NAT
  * and firewall to their replies; nobody answers it. If one reaches a QUIC socket, its first byte
  * says it isn't QUIC and it is dropped.
+ *
+ * TCP legs (build 29). Some networks mangle UDP: one Wi-Fi driver merges back-to-back datagrams
+ * of one flow (receive segment coalescing applied to UDP) and hands the socket one datagram
+ * holding several QUIC packets, which QUIC drops (a short header carries no length). An end can
+ * also reach the relay over TCP on the same port number, as a stream of frames:
+ *
+ *   frame = length(2, big-endian, 1..65535) | datagram(length)
+ *
+ * The first frame is a BIND, answered by a framed BOUND or REJECT (the relay closes after a
+ * REJECT); every later frame is a datagram, forwarded like one from a UDP source. A role may hold
+ * a UDP address and a TCP leg at once: the relay sends to it over the leg it last sent a data
+ * packet on (the TCP leg if it has no UDP address), so an end moves to TCP just by sending
+ * through it. QuicRemote's viewer binds its TCP leg at the start, while the token is fresh, and
+ * moves to it when a datagram from the relay is bigger than any single one could be
+ * (QR_RELAY_MAX_DATAGRAM): see qr_relay_proxy.h.
  */
 #pragma once
 #include <stddef.h>
@@ -45,6 +60,8 @@ extern "C" {
 #define QR_RELAY_PROBE_LEN QR_RELAY_BIND_LEN
 #define QR_RELAY_SEEN_LEN (4u + 8u + 1u + 16u + 2u)
 #define QR_RELAY_PUNCH_LEN (4u + 8u)
+/* No datagram the relay forwards is bigger: one from it that is was merged on the way in. */
+#define QR_RELAY_MAX_DATAGRAM 1500u
 
 enum { QR_RELAY_BIND = 0x01, QR_RELAY_BOUND = 0x02, QR_RELAY_REJECT = 0x03, QR_RELAY_PROBE = 0x04, QR_RELAY_SEEN = 0x05, QR_RELAY_PUNCH = 0x06 };
 enum { QR_RELAY_ROLE_HOST = 0x01, QR_RELAY_ROLE_VIEWER = 0x02 };

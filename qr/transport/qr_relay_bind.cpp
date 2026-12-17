@@ -57,7 +57,7 @@ bool ResolveEndpoint(const std::string &hostport, Endpoint &out, std::string &er
     return true;
 }
 
-static bool sameAddr(const sockaddr_storage &a, const sockaddr_storage &b) {
+bool SameEndpoint(const sockaddr_storage &a, const sockaddr_storage &b) {
     if (a.ss_family != b.ss_family) return false;
     if (a.ss_family == AF_INET) {
         auto &x = (const sockaddr_in &)a;
@@ -73,12 +73,6 @@ bool RelayBind(const Endpoint &relay, const uint8_t *token, size_t tokenLen, uin
                RelayBindResult &out, std::string &err, int attempts, int timeoutMs) {
     EnsureWinsock();
     out = RelayBindResult{};
-    uint8_t nonce[8];
-    uint8_t packet[QR_RELAY_BIND_LEN];
-    if (!RandomBytes(nonce, sizeof nonce) || qr_relay_build_bind(packet, nonce, token, tokenLen) != 0) {
-        err = "bad relay token (must be 58 bytes)";
-        return false;
-    }
     SOCKET s = socket(relay.addr.ss_family, SOCK_DGRAM, IPPROTO_UDP);
     if (s == INVALID_SOCKET) {
         err = "socket failed";
@@ -88,8 +82,6 @@ bool RelayBind(const Endpoint &relay, const uint8_t *token, size_t tokenLen, uin
     BOOL off = FALSE;
     DWORD ret = 0;
     WSAIoctl(s, SIO_UDP_CONNRESET, &off, sizeof off, nullptr, 0, &ret, nullptr, nullptr);
-    DWORD tmo = (DWORD)timeoutMs;
-    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tmo, sizeof tmo);
 
     sockaddr_storage local{};
     local.ss_family = relay.addr.ss_family;
@@ -101,8 +93,26 @@ bool RelayBind(const Endpoint &relay, const uint8_t *token, size_t tokenLen, uin
         closesocket(s);
         return false;
     }
+    const bool ok = RelayBindOn(s, relay, token, tokenLen, out, err, attempts, timeoutMs);
+    closesocket(s);
+    return ok;
+}
+
+bool RelayBindOn(SOCKET s, const Endpoint &relay, const uint8_t *token, size_t tokenLen, RelayBindResult &out,
+                 std::string &err, int attempts, int timeoutMs) {
+    out = RelayBindResult{};
+    uint8_t nonce[8];
+    uint8_t packet[QR_RELAY_BIND_LEN];
+    if (!RandomBytes(nonce, sizeof nonce) || qr_relay_build_bind(packet, nonce, token, tokenLen) != 0) {
+        err = "bad relay token (must be 58 bytes)";
+        return false;
+    }
+    sockaddr_storage local{};
+    int llen = sizeof local;
     getsockname(s, (sockaddr *)&local, &llen);
     out.local_port = ntohs(local.ss_family == AF_INET ? ((sockaddr_in &)local).sin_port : ((sockaddr_in6 &)local).sin6_port);
+    DWORD tmo = (DWORD)timeoutMs;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tmo, sizeof tmo);
 
     bool done = false;
     for (int i = 0; i < attempts && !done; i++) {
@@ -118,7 +128,7 @@ bool RelayBind(const Endpoint &relay, const uint8_t *token, size_t tokenLen, uin
             int n = recvfrom(s, (char *)buf, sizeof buf, 0, (sockaddr *)&from, &flen);
             if (n <= 0) break; // timeout: resend
             qr_relay_reply r;
-            if (!sameAddr(from, relay.addr) || qr_relay_parse_reply(buf, (size_t)n, &r) != 0) continue;
+            if (!SameEndpoint(from, relay.addr) || qr_relay_parse_reply(buf, (size_t)n, &r) != 0) continue;
             if (memcmp(r.nonce, nonce, sizeof nonce) != 0) continue;
             if (r.kind == QR_RELAY_REJECT) {
                 out.reject_code = r.code;
@@ -135,7 +145,8 @@ bool RelayBind(const Endpoint &relay, const uint8_t *token, size_t tokenLen, uin
             break;
         }
     }
-    closesocket(s);
+    tmo = 0;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tmo, sizeof tmo);
     if (!done && err.empty()) err = "relay did not answer";
     return done && out.reject_code == 0;
 }

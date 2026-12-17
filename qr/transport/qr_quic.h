@@ -80,6 +80,9 @@ struct LinkStats {
     uint32_t congestionEvents = 0;
     uint32_t persistentCongestion = 0; // every packet of a whole stretch lost
     uint64_t recvPackets = 0, recvAcks = 0; // what came back: packets, and ACK frames among them
+    // Datagrams msquic threw away on arrival: undecryptable (a network that merges datagrams
+    // hands it several packets as one, which never decrypts), and dropped for other reasons.
+    uint64_t recvDecryptFailures = 0, recvDropped = 0;
     // Frame streams the peer acknowledged in full, and the time those streams waited to go out
     // (msquic's QUIC_STREAM_STATISTICS at each one's last acknowledgement), summed over them.
     uint64_t ackedFrames = 0;

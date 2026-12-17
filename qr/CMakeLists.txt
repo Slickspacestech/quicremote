@@ -12,7 +12,7 @@ project(QuicRemoteCore LANGUAGES C CXX)
 
 # The test kit's build number is the minor version: bump it with each kit (status reports it,
 # so the platform knows what a PC's host can do).
-set(QR_VERSION "0.28.0")
+set(QR_VERSION "0.29.0")
 
 option(QR_BUILD_TESTS "Build QuicRemote core tests" ON)
 option(QR_ASAN "Build with AddressSanitizer" OFF)
@@ -123,7 +123,7 @@ if(QR_TRANSPORT AND WIN32)
     IMPORTED_IMPLIB "${QR_MSQUIC_DIR}/lib/${QR_MSQUIC_ARCH}/msquic.lib"
     INTERFACE_INCLUDE_DIRECTORIES "${QR_MSQUIC_DIR}/include")
 
-  add_library(qr_transport STATIC transport/qr_quic.cpp transport/qr_cert.cpp transport/qr_relay_bind.cpp transport/qr_direct.cpp)
+  add_library(qr_transport STATIC transport/qr_quic.cpp transport/qr_cert.cpp transport/qr_relay_bind.cpp transport/qr_relay_proxy.cpp transport/qr_direct.cpp)
   target_include_directories(qr_transport PUBLIC transport)
   # BBR congestion control is a preview feature of the msquic API.
   target_compile_definitions(qr_transport PUBLIC QUIC_API_ENABLE_PREVIEW_FEATURES)
@@ -302,6 +302,12 @@ if(QR_BUILD_TESTS)
     qr_strict(test_direct)
     qr_with_msquic(test_direct)
     add_test(NAME test_direct COMMAND test_direct)
+
+    add_executable(test_relay_proxy tests/test_relay_proxy.cpp)
+    target_link_libraries(test_relay_proxy PRIVATE qr_transport ws2_32)
+    qr_strict(test_relay_proxy)
+    qr_with_msquic(test_relay_proxy)
+    add_test(NAME test_relay_proxy COMMAND test_relay_proxy)
 
     add_executable(test_audio tests/test_audio.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../shared/TailOpus.c)
     target_include_directories(test_audio PRIVATE common ${CMAKE_CURRENT_SOURCE_DIR}/../shared)

@@ -345,6 +345,8 @@ bool Session::Stats(LinkStats &out) {
     out.persistentCongestion = q.SendPersistentCongestionCount;
     out.recvPackets = q.RecvTotalPackets;
     out.recvAcks = q.RecvValidAckFrames;
+    out.recvDecryptFailures = q.RecvDecryptionFailures;
+    out.recvDropped = q.RecvDroppedPackets;
     out.ackedFrames = ackedFrames_.load();
     out.waitCongestionUs = waitCongestionUs_.load();
     out.waitPacingUs = waitPacingUs_.load();
