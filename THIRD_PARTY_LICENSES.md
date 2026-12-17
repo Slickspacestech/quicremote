@@ -15,10 +15,10 @@ QuicRemote's own programs (`qr/`: `qr_host`, `QuicRemoteViewer`) add:
 | **MsQuic** (`msquic.dll`, shipped beside the programs) | host, viewer | MIT | https://github.com/microsoft/msquic |
 | **OpenSSL** (linked into that `msquic.dll`) | host, viewer | Apache-2.0 | https://github.com/openssl/openssl |
 | **libopus** (statically linked, decoder only) | viewer | BSD-3-Clause (the notice below) | https://opus-codec.org |
-| **FFmpeg** libavcodec + libavutil (`avcodec-63.dll`, `avutil-61.dll`, shipped beside the viewer as replaceable shared libraries; built by `qr/deps/ffmpeg/build.sh`, release `ffmpeg-n9.1-qr1` carries the binaries, the exact source and the configure line) | viewer | LGPL-2.1-or-later | https://ffmpeg.org |
-| **libvpl** (Intel Video Processing Library dispatcher, statically linked into the x64 `avcodec-63.dll`) | viewer | MIT | https://github.com/intel/libvpl |
-| **nv-codec-headers** (NVIDIA Video Codec SDK headers, compiled into the x64 `avcodec-63.dll`) | viewer | MIT | https://github.com/FFmpeg/nv-codec-headers |
-| **AMF headers** (AMD Advanced Media Framework, compiled into the x64 `avcodec-63.dll`) | viewer | MIT | https://github.com/GPUOpen-LibrariesAndSDKs/AMF |
+| **FFmpeg** libavcodec + libavutil (`avcodec-63.dll`, `avutil-61.dll`, shipped beside the viewer and the host as replaceable shared libraries; built by `qr/deps/ffmpeg/build.sh`, release `ffmpeg-n9.1-qr2` carries the binaries, the exact source and the configure line) | viewer, host | LGPL-2.1-or-later | https://ffmpeg.org |
+| **libvpl** (Intel Video Processing Library dispatcher, statically linked into the x64 `avcodec-63.dll`) | viewer, host | MIT | https://github.com/intel/libvpl |
+| **nv-codec-headers** (NVIDIA Video Codec SDK headers, compiled into the x64 `avcodec-63.dll`) | viewer, host | MIT | https://github.com/FFmpeg/nv-codec-headers |
+| **AMF headers** (AMD Advanced Media Framework, compiled into the x64 `avcodec-63.dll`) | viewer, host | MIT | https://github.com/GPUOpen-LibrariesAndSDKs/AMF |
 
 ### Optional Runtime Downloads (Not Bundled)
 

@@ -709,7 +709,8 @@ std::wstring ExtraHostFlags(const std::wstring &data) {
     } kAllowed[] = {{"--ladder", true},         {"--bpp-target", true},      {"--max-qp", true},          {"--key-budget", true},
                     {"--h264-profile", true},   {"--quality-vs-speed", true}, {"--still-refines", true},  {"--vbv-frames", true},
                     {"--encoder-wait-ms", true}, {"--no-direct-input", false}, {"--no-scenario", false},   {"--hw-boost", false},
-                    {"--refine-done-bytes", true}, {"--log-adapt", false},       {"--codec", true}};
+                    {"--refine-done-bytes", true}, {"--log-adapt", false},       {"--codec", true},
+                    {"--ffmpeg-encoders", true}};
     if (data.empty()) return {};
     FILE *f = nullptr;
     if (_wfopen_s(&f, (data + L"\\host-flags.txt").c_str(), L"rb") != 0 || !f) return {};
@@ -1002,7 +1003,14 @@ int InstallService(const std::vector<std::wstring> &hostArgs) {
         return 1;
     }
     if (_wcsicmp(dir.c_str(), from.c_str()) != 0) {
-        for (const wchar_t *name : {L"qr_host.exe", L"msquic.dll"}) {
+        std::vector<const wchar_t *> names{L"qr_host.exe", L"msquic.dll"};
+#ifdef QR_FFMPEG
+        // FFmpeg's DLLs when they're beside us: without them the host encodes with Media
+        // Foundation only (qr_video_encoder.h).
+        for (const wchar_t *dll : {QR_AVCODEC_DLL, QR_AVUTIL_DLL})
+            if (GetFileAttributesW((from + L"\\" + dll).c_str()) != INVALID_FILE_ATTRIBUTES) names.push_back(dll);
+#endif
+        for (const wchar_t *name : names) {
             const std::wstring src = from + L"\\" + name, dst = dir + L"\\" + name;
             bool copied = false;
             for (int i = 0; i < 25 && !(copied = CopyFileW(src.c_str(), dst.c_str(), FALSE) != FALSE); i++) Sleep(200); // a host still exiting

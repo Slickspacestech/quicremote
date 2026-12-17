@@ -12,16 +12,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 #include "qr_decoder.h"
+#include "qr_ffmpeg.h"
 
 struct AVCodecContext;
 struct AVPacket;
 struct AVFrame;
 
 namespace qr {
-
-// Loads FFmpeg's DLLs from the viewer's folder, once. False, with the reason, when they're
-// missing or don't match the headers this viewer was built with.
-bool FfmpegLoaded(std::string *why = nullptr);
 
 // Whether this GPU decodes codec (QR_CODEC_H264 or QR_CODEC_HEVC) through a D3D11 video decoder
 // with NV12 output, which is what FFmpeg's d3d11va needs.

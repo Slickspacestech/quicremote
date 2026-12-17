@@ -193,9 +193,9 @@ if(QR_TRANSPORT AND WIN32)
   set(QR_FFMPEG_DIR "" CACHE PATH "An unpacked ffmpeg-<tag>-qr<rev>-<arch> zip, instead of fetching")
   set(QR_FFMPEG_DLLS "")
   if(QR_FFMPEG)
-    set(QR_FFMPEG_RELEASE "ffmpeg-n9.1-qr1")
-    set(QR_FFMPEG_SHA256_x64 "5fd48a5a9ea0ac9069c0df61fe05ba5e8fe65d82be841072ec7414064f1a505e")
-    set(QR_FFMPEG_SHA256_arm64 "b4b4571a6c4cd6caebeb427b6895e0b894b1c94123fc0d72c230a706c72a1f19")
+    set(QR_FFMPEG_RELEASE "ffmpeg-n9.1-qr2")
+    set(QR_FFMPEG_SHA256_x64 "f64cac91ff4f9cc4bb2cad80786728d305ee54e04a7fdcf97b72b934bc36346d")
+    set(QR_FFMPEG_SHA256_arm64 "6159a6995be0df5828b23be9c2220f3f3e1a3d8ae6647864ed5fa1888460af99")
     set(_qr_ffarch ${QR_MSQUIC_ARCH})
     if(NOT QR_FFMPEG_DIR)
       set(_qr_ffdir "${CMAKE_CURRENT_SOURCE_DIR}/.deps/${QR_FFMPEG_RELEASE}-${_qr_ffarch}")
@@ -246,7 +246,8 @@ if(QR_TRANSPORT AND WIN32)
     target_include_directories(qr_ffmpeg INTERFACE "${QR_FFMPEG_DIR}/include")
     target_compile_definitions(qr_ffmpeg INTERFACE QR_FFMPEG=1 QR_AVCODEC_DLL=L"${_qr_avcodec_name}" QR_AVUTIL_DLL=L"${_qr_avutil_name}")
     target_link_libraries(qr_ffmpeg INTERFACE "${_qr_avcodec_lib}" "${_qr_avutil_lib}" delayimp)
-    target_link_options(qr_ffmpeg INTERFACE "/DELAYLOAD:${_qr_avcodec_name}" "/DELAYLOAD:${_qr_avutil_name}")
+    # /IGNORE:4199: a program that links qr_common but never calls FFmpeg (most tests) is fine.
+    target_link_options(qr_ffmpeg INTERFACE "/DELAYLOAD:${_qr_avcodec_name}" "/DELAYLOAD:${_qr_avutil_name}" "/IGNORE:4199")
     set(QR_FFMPEG_DLLS "${_qr_avcodec_dll}" "${_qr_avutil_dll}")
     message(STATUS "FFmpeg: ${QR_FFMPEG_DIR} (${_qr_avcodec_name}, ${_qr_avutil_name})")
   endif()
@@ -255,6 +256,18 @@ if(QR_TRANSPORT AND WIN32)
     if(QR_FFMPEG_DLLS)
       add_custom_command(TARGET ${target} POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different ${QR_FFMPEG_DLLS} "$<TARGET_FILE_DIR:${target}>")
+    endif()
+  endfunction()
+  # The programs that ship get the licences of what ships beside them, in licenses\ (the
+  # installers fold them into one notices file): msquic's, and FFmpeg's with what it carries.
+  function(qr_with_licenses target)
+    set(_dir "$<TARGET_FILE_DIR:${target}>/licenses")
+    add_custom_command(TARGET ${target} POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E make_directory "${_dir}/msquic"
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different "${QR_MSQUIC_DIR}/LICENSE" "${QR_MSQUIC_DIR}/THIRD-PARTY-NOTICES" "${_dir}/msquic")
+    if(QR_FFMPEG_DLLS)
+      add_custom_command(TARGET ${target} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory "${QR_FFMPEG_DIR}/licenses" "${_dir}/ffmpeg")
     endif()
   endfunction()
 
@@ -277,13 +290,16 @@ if(QR_TRANSPORT AND WIN32)
   target_link_libraries(qr_upstream_media PUBLIC advapi32 d3d11 d3dcompiler dxgi shcore windowsapp mfplat mfuuid ole32 oleaut32 user32 gdi32)
 
   # ---- shared by host and viewer: clipboard sharing, file transfer ----
-  add_library(qr_common STATIC common/qr_clipboard.cpp common/qr_files.cpp)
+  add_library(qr_common STATIC common/qr_clipboard.cpp common/qr_files.cpp common/qr_ffmpeg.cpp)
   target_include_directories(qr_common PUBLIC common)
   target_link_libraries(qr_common PUBLIC qr_transport windowscodecs shlwapi shell32 ole32 user32)
+  if(QR_FFMPEG)
+    target_link_libraries(qr_common PUBLIC qr_ffmpeg) # delay-loaded: nothing loads until FfmpegLoaded()
+  endif()
   qr_strict(qr_common)
 
   # ---- host: frame sources, the capture -> encode -> QUIC sender, qr_host ----
-  add_library(qr_host_core STATIC host/qr_source.cpp host/qr_sender.cpp host/qr_input.cpp host/qr_service.cpp host/qr_audio_sender.cpp host/qr_privacy.cpp host/qr_grant.cpp host/qr_ask.cpp host/qr_ctl.cpp host/qr_notice.cpp host/qr_brand.cpp host/qr_platform.cpp host/qr_carry.cpp host/qr_firewall.cpp host/qr_encoder_probe.cpp)
+  add_library(qr_host_core STATIC host/qr_source.cpp host/qr_sender.cpp host/qr_input.cpp host/qr_service.cpp host/qr_audio_sender.cpp host/qr_privacy.cpp host/qr_grant.cpp host/qr_ask.cpp host/qr_ctl.cpp host/qr_notice.cpp host/qr_brand.cpp host/qr_platform.cpp host/qr_carry.cpp host/qr_firewall.cpp host/qr_encoder_probe.cpp host/qr_video_encoder.cpp host/qr_ffencoder.cpp)
   target_include_directories(qr_host_core PUBLIC host)
   target_link_libraries(qr_host_core PUBLIC qr_transport qr_common qr_upstream_media qr_bench d2d1 dwrite wtsapi32 advapi32 msimg32 windowscodecs ole32 oleaut32 bcrypt)
   qr_strict(qr_host_core)
@@ -292,6 +308,8 @@ if(QR_TRANSPORT AND WIN32)
   target_link_libraries(qr_host PRIVATE qr_host_core winmm)
   qr_strict(qr_host)
   qr_with_msquic(qr_host)
+  qr_with_ffmpeg(qr_host)
+  qr_with_licenses(qr_host)
 
   # ---- viewer: decoder, renderer, session, QuicRemoteViewer ----
   add_library(qr_viewer_core STATIC viewer/qr_decoder.cpp viewer/qr_ffdecoder.cpp viewer/qr_render.cpp viewer/qr_receiver.cpp
@@ -309,6 +327,7 @@ if(QR_TRANSPORT AND WIN32)
   qr_strict(QuicRemoteViewer)
   qr_with_msquic(QuicRemoteViewer)
   qr_with_ffmpeg(QuicRemoteViewer)
+  qr_with_licenses(QuicRemoteViewer)
 
   # The same viewer without a console, for links: a browser that opens QuicRemoteViewer.exe
   # leaves a console window beside the viewer. Installers register this one; the console build
@@ -320,6 +339,7 @@ if(QR_TRANSPORT AND WIN32)
   qr_strict(QuicRemoteViewerW)
   qr_with_msquic(QuicRemoteViewerW)
   qr_with_ffmpeg(QuicRemoteViewerW)
+  qr_with_licenses(QuicRemoteViewerW)
 
   # ---- measurement tools: network impairment proxy, glass-to-glass stamp + reader ----
   add_executable(qr_impair tools/qr_impair.cpp)
@@ -449,6 +469,7 @@ if(QR_BUILD_TESTS)
     target_link_libraries(test_encoder_probe PRIVATE qr_host_core)
     qr_strict(test_encoder_probe)
     qr_with_msquic(test_encoder_probe)
+    qr_with_ffmpeg(test_encoder_probe)
     add_test(NAME test_encoder_probe COMMAND test_encoder_probe)
 
     add_executable(test_files tests/test_files.cpp)

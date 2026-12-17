@@ -91,7 +91,9 @@ int main(int argc, char **argv) {
     std::string text = ReadAll(file);
     const std::string first = LineFor(text, 640, 480);
     CHECK(!first.empty());
-    CHECK(first.rfind(sig + "|640x480|30|h264\t", 0) == 0);
+    // The default --ffmpeg-encoders (nvidia) is part of the key: a verdict from a host that
+    // couldn't try FFmpeg's encoders isn't reused by one that can.
+    CHECK(first.rfind(sig + "|640x480|30|h264|ff-nvidia\t", 0) == 0);
     const bool hardware = first.find("\th264_mf\t") != std::string::npos;
     std::printf("first pick: %s\n", first.c_str());
 

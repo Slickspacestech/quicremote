@@ -468,6 +468,63 @@ What the table says:
     the first few.
   - Check the stop on Intel before relying on it.
 
+## HEVC and FFmpeg's encoders (Phase 5d)
+
+**Setup.** The same laptop and scene as build 30 (Ryzen 5 5600H, AMD Radeon, synthetic 1080p60,
+every 10th picture compared), FFmpeg `n9.1-qr2`, 2026-12-17.
+
+**HEVC against H.264, both from AMD's Media Foundation encoder** (5 interleaved runs, 20 s).
+H264F is H.264 decoded by the viewer's FFmpeg decoder instead of Media Foundation's.
+
+| Link | H.264 Mbit/s | drawn p50 | p5 / min dB | H264F p5 / min | HEVC Mbit/s | drawn p50 | p5 / min dB |
+|---|---|---|---|---|---|---|---|
+| direct | 8.6 | 15.4 | 60.6 / 55.6 | 61.3 / 55.6 | 8.0 | 14.1 | 55.4 / 50.1 |
+| loss1 | 6.9 | 39.6 | 55.4 / 52.2 | 55.6 / 51.5 | 5.9 | 37.5 | 49.9 / 43.6 |
+| cap5 | 3.0 | 64.6 | 48.9 / 41.9 | 48.2 / 29.0 | 2.9 | 59.4 | 42.2 / 32.6 |
+| cap2 | 1.6 | 94.9 | 41.2 / 35.0 | 43.2 / 38.4 | 1.4 | 96.0 | 31.3 / 24.6 |
+| steps | 3.1 | 39.3 | 43.8 / 30.4 | 40.8 / 29.8 | 2.7 | 43.9 | 36.0 / 27.9 |
+| spike | 7.2 | 38.8 | 58.2 / 54.9 | 57.6 / 53.2 | 6.6 | 37.4 | 51.5 / 46.2 |
+| wifi | 4.5 | 76.6 | 51.9 / 41.6 | 52.2 / 50.1 | 4.5 | 69.3 | 49.2 / 43.5 |
+
+- AMD's HEVC is 1–7 ms faster to the screen, and **3–10 dB worse** on every link, worst on the
+  thin ones. `--codec h264` stays the default; HEVC is for a GPU whose HEVC encoder measures
+  better.
+- The FFmpeg decoder draws H.264 as Media Foundation's does.
+
+**AMD's encoder through FFmpeg (`h264_amf`), rate control** (1 run, 10 s; `--ffmpeg-opts`):
+
+| AMF setting | direct Mbit/s | direct p5 / min dB | cap2 p5 / min dB |
+|---|---|---|---|
+| Media Foundation (for comparison) | 7.5 | 59.9 / 55.6 | 41.7 / 40.2 |
+| `rc=cbr`, the hwcodec setting | 4.5 | 39.1 / 23.1 | 34.5 / 23.1 |
+| `rc=cbr` with `--vbv-frames 4` | 4.3 | 37.6 / 34.8 | 31.2 / 26.7 |
+| `rc=vbr_latency` | 4.7 | 43.6 / 27.0 | 35.0 / 27.0 |
+| `quality=quality`, `--vbv-frames 4` | 4.2 | 45.6 / 35.4 | 40.3 / 35.4 |
+| `enforce_hrd=0` | 4.5 | 43.3 / 43.0 | 42.6 / 40.2 |
+| **`rc=hqcbr`** | 8.9 | **57.0 / 55.6** | **40.0 / 39.7** |
+
+- Plain CBR keeps every picture inside a one-frame buffer, so it uses half the bitrate and the
+  first keyframe comes out at 23 dB. AMD's Media Foundation encoder sizes its keyframes by the
+  bitrate and ignores the buffer (build 30), which is why it never showed this.
+- High-quality CBR matches Media Foundation, so it is the AMF default.
+
+**Media Foundation against FFmpeg AMF (`hqcbr`), H.264 and HEVC** (3 runs, 15 s):
+
+| Link | MF H.264 p5 / min | AMF H.264 p5 / min | MF HEVC p5 / min | AMF HEVC p5 / min |
+|---|---|---|---|---|
+| direct | 60.6 / 55.6 | 60.2 / 55.6 | 55.4 / 49.6 | 55.0 / 49.8 |
+| cap5 | 51.1 / 42.4 | 49.7 / 45.6 | 49.8 / 33.5 | 44.4 / 39.2 |
+| cap2 | 41.7 / 39.1 | 40.1 / 39.7 | 34.4 / 26.8 | 37.6 / 36.1 |
+| wifi | 50.4 / 48.7 | 52.4 / 51.4 | 47.4 / 43.9 | 46.2 / 37.9 |
+
+- AMF and Media Foundation are within ~2 dB of each other. AMF's worst pictures are better on
+  the thin links, and its drawn p95 on `cap2` was 262 ms against 375.
+- AMF opens in ~30 ms; Media Foundation's pick took 0.5–3.5 s here. Both encode at about the
+  same speed.
+- So on AMD, FFmpeg brings no better picture. It stays opt-in (`--ffmpeg-encoders all`), and the
+  default drives only NVIDIA's encoder through FFmpeg (NVENC: numbers to follow from a laptop
+  with an RTX 3060).
+
 ## Open items
 
 - **Thin links.** The frame rate now steps down (item 11), and build 30 waits for a frame in

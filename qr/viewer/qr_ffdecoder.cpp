@@ -1,9 +1,9 @@
 // FFmpeg's H.264/HEVC decoders on the GPU (d3d11va). SPDX-License-Identifier: AGPL-3.0-or-later
 #include "qr_ffdecoder.h"
 
+#include "qr_ffmpeg.h"
 #include "qr_wire.h"
 
-#include <mutex>
 
 #ifdef QR_FFMPEG
 #pragma warning(push, 0)
@@ -38,10 +38,6 @@ bool GpuDecodes(ID3D11Device *dev, int codec) {
 
 #ifndef QR_FFMPEG
 
-bool FfmpegLoaded(std::string *why) {
-    if (why) *why = "this viewer was built without FFmpeg";
-    return false;
-}
 FfDecoder::~FfDecoder() = default;
 bool FfDecoder::Open(ID3D11Device *, int, std::string &err) {
     err = "this viewer was built without FFmpeg";
@@ -54,47 +50,6 @@ bool FfDecoder::Decode(const uint8_t *, size_t, int64_t, std::vector<DecodedFram
 bool FfDecoder::receive(std::vector<DecodedFrame> &, std::string &) { return false; }
 
 #else
-
-static std::string averr(const char *what, int code) {
-    char msg[AV_ERROR_MAX_STRING_SIZE] = {};
-    av_strerror(code, msg, sizeof msg);
-    return std::string(what) + " failed (" + msg + ")";
-}
-
-bool FfmpegLoaded(std::string *why) {
-    static std::once_flag once;
-    static bool loaded = false;
-    static std::string reason;
-    std::call_once(once, [] {
-        // Full paths in the viewer's own folder: never the current directory or PATH. avcodec's
-        // own import of avutil then finds the avutil already loaded, and the delay-load helper
-        // finds both by name when the first FFmpeg function is called.
-        wchar_t exe[MAX_PATH];
-        const DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
-        if (n == 0 || n >= MAX_PATH) {
-            reason = "can't find the viewer's folder";
-            return;
-        }
-        std::wstring dir(exe, n);
-        dir.resize(dir.find_last_of(L"\\/") + 1);
-        for (const wchar_t *name : {QR_AVUTIL_DLL, QR_AVCODEC_DLL}) {
-            if (!LoadLibraryExW((dir + name).c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH)) {
-                char buf[160];
-                wsprintfA(buf, "%ls isn't next to the viewer (error %lu)", name, GetLastError());
-                reason = buf;
-                return;
-            }
-        }
-        if ((avcodec_version() >> 16) != LIBAVCODEC_VERSION_MAJOR || (avutil_version() >> 16) != LIBAVUTIL_VERSION_MAJOR) {
-            reason = "FFmpeg's DLLs are another version than this viewer was built with";
-            return;
-        }
-        av_log_set_level(AV_LOG_FATAL); // a damaged frame is counted and resynced, not printed per macroblock
-        loaded = true;
-    });
-    if (!loaded && why) *why = reason;
-    return loaded;
-}
 
 // Only the GPU's surfaces: a picture FFmpeg would decode in software is the Media Foundation
 // decoder's job, and a format list without D3D11 fails the open.
@@ -144,7 +99,7 @@ bool FfDecoder::Open(ID3D11Device *dev, int codec, std::string &err) {
     int r = av_hwdevice_ctx_init(hw);
     if (r < 0) {
         av_buffer_unref(&hw);
-        err = averr("FFmpeg d3d11va device", r);
+        err = FfError("FFmpeg d3d11va device", r);
         return false;
     }
     ctx_->hw_device_ctx = hw; // ours to give
@@ -155,7 +110,7 @@ bool FfDecoder::Open(ID3D11Device *dev, int codec, std::string &err) {
     // and a picture waiting to be drawn must never leave the decoder without a free surface.
     ctx_->extra_hw_frames = 6;
     if ((r = avcodec_open2(ctx_, c, nullptr)) < 0) {
-        err = averr("Open FFmpeg's decoder", r);
+        err = FfError("Open FFmpeg's decoder", r);
         return false;
     }
     return true;
@@ -184,7 +139,7 @@ bool FfDecoder::Decode(const uint8_t *data, size_t n, int64_t ts, std::vector<De
     }
     av_packet_unref(pkt_);
     if (r < 0) {
-        err = averr("FFmpeg decode", r);
+        err = FfError("FFmpeg decode", r);
         return false;
     }
     return receive(out, err);
@@ -195,7 +150,7 @@ bool FfDecoder::receive(std::vector<DecodedFrame> &out, std::string &err) {
         const int r = avcodec_receive_frame(ctx_, frame_);
         if (r == AVERROR(EAGAIN) || r == AVERROR_EOF) return true;
         if (r < 0) {
-            err = averr("FFmpeg decode", r);
+            err = FfError("FFmpeg decode", r);
             return false;
         }
         if (frame_->format != AV_PIX_FMT_D3D11 || !frame_->data[0]) {

@@ -4,6 +4,7 @@
 #include "media/DesktopSync.h"
 #include "media/Encoder.h"
 #include "qr_h264.h"
+#include "qr_video_encoder.h"
 #include "qr_ycmp.h"
 
 #include <windows.h>
@@ -217,7 +218,7 @@ SenderStats VideoSender::Stats() {
 // Below that frame rate each picture may use the budget of the ones not sent, so the link still
 // carries about bitrate_.
 void VideoSender::applyBitrate(void *encoderPtr) {
-    if (auto *encoder = static_cast<tv::Encoder *>(encoderPtr))
+    if (auto *encoder = static_cast<VideoEncoder *>(encoderPtr))
         encoder->setBitrate((int)std::min<double>((double)bitrate_ * boost_ * std::max(1, cfg_.fps) / std::max(1, fps_), 100000000.0));
 }
 
@@ -252,7 +253,7 @@ void VideoSender::applyBitrate(void *encoderPtr) {
 // being made would fit the budget at the higher rate.
 void VideoSender::adapt(uint64_t now, void *encoderPtr) {
     if (!cfg_.adapt || now - lastAdaptUs_ < 250000) return;
-    auto *encoder = static_cast<tv::Encoder *>(encoderPtr);
+    auto *encoder = static_cast<VideoEncoder *>(encoderPtr);
     double secs = lastAdaptUs_ ? (double)(now - lastAdaptUs_) / 1e6 : 0.25;
     lastAdaptUs_ = now;
     LinkStats ls;
@@ -437,7 +438,7 @@ void VideoSender::run() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     HANDLE pace = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     std::unique_ptr<FrameSource> src;
-    std::unique_ptr<tv::Encoder> enc;
+    std::unique_ptr<VideoEncoder> enc; // Media Foundation's or FFmpeg's (qr_video_encoder.h)
     const void *encInput = nullptr; // InputOf the pictures enc was opened for
     std::string impl;
     std::vector<std::string> failed;
@@ -653,12 +654,13 @@ void VideoSender::run() {
             // behind it. One every two minutes stays as a backstop.
             tv::setH264GopFrames(cfg_.fps * 120);
             tv::setVbvFrames(cfg_.vbvFrames);
+            SetEncoderRateBuffer(cfg_.fps * 120, cfg_.vbvFrames);
             const int encBitrate = (int)std::min<int64_t>((int64_t)bitrate_ * std::max(1, cfg_.fps) / std::max(1, fps_), 100000000);
             const uint64_t pickStartUs = NowUs();
             const tv::H264Profile profile = tv::encoderTuning().h264Profile;
             auto pick = [&](tv::VideoCodec codec) {
-                return frame.nv12 ? tv::selectEncoder(frame.nv12, src->Vendor(), codec, cfg_.fps, encBitrate, impl, failed, &err, profile)
-                                  : tv::selectSoftwareEncoder(src->Width(), src->Height(), codec, cfg_.fps, encBitrate, impl, failed,
+                return frame.nv12 ? SelectEncoder(frame.nv12, src->Vendor(), codec, cfg_.fps, encBitrate, impl, failed, &err, profile)
+                                  : SelectSoftwareEncoder(src->Width(), src->Height(), codec, cfg_.fps, encBitrate, impl, failed,
                                                               &err, profile);
             };
             if (!hevcOff) {

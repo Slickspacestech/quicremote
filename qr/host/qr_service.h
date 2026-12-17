@@ -11,7 +11,8 @@
 // child, so a viewer's --pin and --secret keep working across a sign-out. The certificate goes
 // through an inherited pipe, never a file or a command line.
 //
-//   qr_host --install-service HOST-ARGS   copy qr_host.exe and msquic.dll to
+//   qr_host --install-service HOST-ARGS   copy qr_host.exe and msquic.dll (and FFmpeg's DLLs
+//                                         when they're beside it) to
 //                                         %ProgramFiles%\QuicRemote, register the service to
 //                                         run HOST-ARGS, start it (administrator)
 //   qr_host --uninstall-service           stop and remove it (the files stay)

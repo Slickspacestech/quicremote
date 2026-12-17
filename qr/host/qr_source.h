@@ -77,6 +77,7 @@ struct SyntheticOptions {
     bool stamp = true;     // timestamp barcode bottom-left (it changes every frame)
     bool blink = true;     // the caret blinks while idle (false: the idle seconds are still)
     int stampCell = 12;
+    unsigned vendor = 0;   // the first GPU of this PCI vendor (0x10DE, 0x1002, 0x8086); 0: the first GPU
 };
 std::unique_ptr<FrameSource> OpenSyntheticSource(const SyntheticOptions &o, std::string &err);
 

@@ -2,6 +2,7 @@
 #include "qr_encoder_probe.h"
 
 #include "media/Encoder.h"
+#include "qr_video_encoder.h"
 
 #include <windows.h>
 #include <d3d11.h>
@@ -285,11 +286,21 @@ void ProbeEncoders(IDXGIAdapter1 *adapter, int width, int height, int fps, int v
                              : profile == tv::H264Profile::High ? "|h264-high"
                              : profile == tv::H264Profile::Main ? "|h264-main"
                                                                 : "|h264";
-    const std::string key = GpuSignature(adapter) + "|" + std::to_string(width) + "x" + std::to_string(height) + "|" + std::to_string(fps) + profileTag;
+    // Which of FFmpeg's encoders may be picked is part of it too (--ffmpeg-encoders): a verdict
+    // from before they were candidates would never try them.
+    const FfEncoders ff = GetFfEncoders();
+    const char *ffTag = ff == FfEncoders::All ? "|ff-all" : ff == FfEncoders::Nvidia ? "|ff-nvidia" : "";
+    const std::string key = GpuSignature(adapter) + "|" + std::to_string(width) + "x" + std::to_string(height) + "|" + std::to_string(fps) +
+                            profileTag + ffTag;
     auto apply = [&](const Entry &e) {
-        for (const auto &b : e.bad) tv::markEncoderBad(d.AdapterLuid, b);
-        if (!e.choice.empty() && e.choice != "-")
-            tv::seedEncoderChoice(d.AdapterLuid, width, height, fps, codec, profile, e.choice);
+        for (const auto &b : e.bad) {
+            if (IsFfEncoderLabel(b)) MarkFfBad(d.AdapterLuid, b);
+            else tv::markEncoderBad(d.AdapterLuid, b);
+        }
+        if (!e.choice.empty() && e.choice != "-") {
+            SeedFfChoice(d.AdapterLuid, width, height, fps, codec, e.choice); // a Media Foundation pick rules FFmpeg's out
+            if (!IsFfEncoderLabel(e.choice)) tv::seedEncoderChoice(d.AdapterLuid, width, height, fps, codec, profile, e.choice);
+        }
     };
     auto describe = [](const Entry &e) {
         std::string s = e.choice == "-" ? "no hardware pick" : e.choice;
@@ -370,6 +381,11 @@ int RunEncoderProbe(int argc, char **argv, std::function<void(const std::string 
             else if (c != "h264") return 2;
         }
         else if (k == "--quality-vs-speed") t.qualityVsSpeed = atoi(argv[++i]);
+        else if (k == "--ffmpeg-encoders") {
+            FfEncoders which;
+            if (!ParseFfEncoders(argv[++i], which)) return 2;
+            SetFfEncoders(which);
+        }
         else if (k == "--encoder-wait-ms") t.waitMs = (unsigned)atoi(argv[++i]);
         else if (k == "--h264-profile") {
             if (!ParseH264Profile(argv[++i], t.h264Profile)) return 2;
@@ -382,6 +398,7 @@ int RunEncoderProbe(int argc, char **argv, std::function<void(const std::string 
     tv::setEncoderTuning(t);
     tv::setH264GopFrames(fps * 120); // as the sender sets them before it picks
     tv::setVbvFrames(vbv);
+    SetEncoderRateBuffer(fps * 120, vbv);
     ComPtr<IDXGIFactory1> factory;
     if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return 3;
     ComPtr<IDXGIAdapter1> adapter;
@@ -412,15 +429,18 @@ int RunEncoderProbe(int argc, char **argv, std::function<void(const std::string 
         td.BindFlags = D3D11_BIND_RENDER_TARGET;
         if (FAILED(dev->CreateTexture2D(&td, nullptr, &tex))) return 6;
     }
-    tv::setEncoderObserver([test](const std::string &label, const char *stage, const std::string &detail) {
+    auto observe = [test](const std::string &label, const char *stage, const std::string &detail) {
         std::printf("probe\t%s\t%s\t%s\n", stage, label.c_str(), detail.c_str());
         if (test) test(label, stage);
-    });
+    };
+    tv::setEncoderObserver(observe);
+    SetFfObserver(observe); // FFmpeg's candidates (qr_video_encoder.h) report the same stages
     std::string impl, err;
-    auto enc = tv::selectEncoder(tex.Get(), ad.VendorId, codec, fps, 6000000, impl, skip, &err, tv::encoderTuning().h264Profile);
+    auto enc = SelectEncoder(tex.Get(), ad.VendorId, codec, fps, 6000000, impl, skip, &err, tv::encoderTuning().h264Profile);
     std::printf("probe\tchoice\t%s\t%s\n", enc ? impl.c_str() : "", enc ? "" : err.c_str());
     enc.reset();
     tv::setEncoderObserver(nullptr);
+    SetFfObserver(nullptr);
     return 0;
 }
 

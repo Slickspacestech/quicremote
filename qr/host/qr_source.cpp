@@ -6,6 +6,7 @@
 #include "qr_encoder_probe.h"
 #include "qr_quic.h"
 #include "qr_stamp.h"
+#include "qr_video_encoder.h"
 
 #include "media/Encoder.h"
 
@@ -332,8 +333,9 @@ void WarmEncoders(const std::vector<DisplayInfo> &displays, int fps, int vbvFram
                 ProbeEncoders(j.d.adapter.Get(), (int)j.w, (int)j.h, fps, vbvFrames, codec); // seeds the pick below (or does nothing)
                 tv::setH264GopFrames(fps * 120); // as the sender sets them before it picks
                 tv::setVbvFrames(vbvFrames);
+                SetEncoderRateBuffer(fps * 120, vbvFrames);
                 std::string impl, err;
-                auto enc = tv::selectEncoder(tex.Get(), j.d.vendor, codec, fps, 6000000, impl, {}, &err, tv::encoderTuning().h264Profile);
+                auto enc = SelectEncoder(tex.Get(), j.d.vendor, codec, fps, 6000000, impl, {}, &err, tv::encoderTuning().h264Profile);
                 std::fprintf(stderr, "encoder warm-up: %ls %ldx%ld %s: %s in %llu ms\n", j.d.name.c_str(), j.w, j.h,
                              codec == tv::VideoCodec::H265 ? "HEVC" : "H.264", enc ? impl.c_str() : ("none (" + err + ")").c_str(),
                              (unsigned long long)((NowUs() - c0) / 1000));
@@ -440,11 +442,16 @@ public:
         for (UINT i = 0; factory->EnumAdapters1(i, &adapter) == S_OK; i++) {
             DXGI_ADAPTER_DESC1 d{};
             adapter->GetDesc1(&d);
-            if (!(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+            if (!(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) && (!o.vendor || d.VendorId == o.vendor)) {
                 vendor = d.VendorId;
                 break;
             }
             adapter.Reset();
+        }
+        if (!adapter && o.vendor) {
+            char buf[64];
+            std::snprintf(buf, sizeof buf, "no GPU of vendor 0x%04X", o.vendor);
+            return err = buf, false;
         }
         const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
         hr = adapter ? D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags, nullptr, 0, D3D11_SDK_VERSION, &dev,

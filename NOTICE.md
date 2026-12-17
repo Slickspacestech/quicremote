@@ -24,9 +24,9 @@ Third-party components and their licences are listed in
   its `LICENSE` and `THIRD-PARTY-NOTICES`, which go into any package that includes `msquic.dll`.
 
 - **FFmpeg** (https://ffmpeg.org) libavcodec and libavutil, LGPL 2.1 or later, as shared
-  libraries beside the viewer (`avcodec-63.dll`, `avutil-61.dll`) that can be replaced with any
+  libraries beside the viewer and the host (`avcodec-63.dll`, `avutil-61.dll`) that can be replaced with any
   compatible build. `qr/deps/ffmpeg/build.sh` builds them in CI from pinned sources, and the
-  `ffmpeg-n9.1-qr1` release holds the binaries, the exact FFmpeg source and every licence they
+  `ffmpeg-n9.1-qr2` release holds the binaries, the exact FFmpeg source and every licence they
   carry (in the x64 build also libvpl, nv-codec-headers and the AMF headers, all MIT).
 "TailRemote" is the name of the upstream project. QuicRemote is not affiliated with or endorsed by
 its author.

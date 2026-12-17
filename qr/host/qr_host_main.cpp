@@ -5,7 +5,7 @@
 //
 //   qr_host [--source desktop|synthetic] [--port N | --relay H:P --token HEX]
 //           [--fps 60] [--bitrate 6000000] [--fixed-bitrate] [--size 1920x1080] [--no-stamp] [--displays N]
-//           [--max-bitrate 20000000] [--vbv-frames 1] [--capture-min-ms MS] [--source-fps N]
+//           [--max-bitrate 20000000] [--vbv-frames 1] [--capture-min-ms MS] [--source-fps N] [--synthetic-gpu nvidia|amd|intel]
 //           [--once] [--seconds N] [--bbr] [--log-adapt] [--gpu-priority normal|high|realtime]
 //           [--control | --secret HEX] [--log-input] [--copy-files PATH;PATH] [--log PATH]
 //           [--files-to DIR] [--no-bulk-pacing] [--displays-change S:N] [--audio-tone] [--no-encoder-warmup]
@@ -13,6 +13,7 @@
 //           [--encoder-wait-ms N] [--hw-boost] [--still-refines N] [--refine-done-bytes N] [--no-encoder-probe]
 //           [--h264-profile high|main|baseline] [--key-budget N] [--max-qp N]
 //           [--ladder full|fps|off] [--bpp-target X] [--dump-y N DIR] [--codec h264|hevc]
+//           [--ffmpeg-encoders off|nvidia|all] [--ffmpeg-opts NAME=VALUE,...]
 //   qr_host --install-service ARGS | --uninstall-service      (see qr_service.h)
 //
 // --control: let a viewer drive the mouse and keyboard, paste keystrokes, share the clipboard
@@ -73,6 +74,11 @@
 // --codec hevc: HEVC to a viewer that says it decodes it (one with the FFmpeg decoder and a GPU
 // that decodes HEVC), from the PC's hardware HEVC encoder, which costs fewer bits for the same
 // picture than H.264. Without one, or to an older viewer, H.264 as before. Default h264.
+// --ffmpeg-encoders: which GPU vendors' own encoders are driven through FFmpeg (qr_ffencoder.h)
+// ahead of Media Foundation's: nvidia (the default: NVENC, where NVIDIA's Media Foundation
+// encoder won't start under the service on some drivers), all (AMD's AMF too) or off. Intel's
+// always use Media Foundation. FFmpeg's DLLs sit next to the host; without them, Media Foundation.
+// --ffmpeg-opts: tests only, more of FFmpeg's encoder options over ours (e.g. rc=vbr_latency).
 // After a change, a still picture is resent 6 times quickly, then up to --still-refines times
 // every 250 ms (default 30; -1 = for as long as nothing changes, as upstream), then every 2 s.
 // The 250 ms resends stop sooner once one comes out under --refine-done-bytes (default: 1 byte
@@ -103,7 +109,8 @@
 // screen that refreshes faster than the host sends. --displays N: the synthetic source offers N
 // displays side by side (default 1), for testing a viewer that shows several at once.
 // --steady-caret: the synthetic scene's caret doesn't blink, so its idle seconds (with
-// --no-stamp) are a still screen, for testing still refinement.
+// --no-stamp) are a still screen, for testing still refinement. --synthetic-gpu: draw the scene
+// on that vendor's GPU instead of the first one, to test its encoder on a PC with two.
 //
 // A viewer may stream several displays at once (WELCOME's QR_FEATURE_DISPLAYS, SUBSCRIBE ADD):
 // each gets its own capture, encoder and rate control.
@@ -130,6 +137,7 @@
 
 #include "media/Encoder.h"
 #include "qr_encoder_probe.h"
+#include "qr_video_encoder.h"
 
 #include <bcrypt.h>
 #include <shellapi.h>
@@ -211,6 +219,7 @@ struct Args {
     std::string stopEvent, sasEvent;  // from the service: when to exit; how to ask for Ctrl+Alt+Del
     uintptr_t certHandle = 0;         // from the service: the pipe with the certificate
     bool steadyCaret = false;
+    std::string syntheticGpu;         // --synthetic-gpu
     bool fixed = false, stamp = true, once = false, bbr = false, logAdapt = false, control = false, logInput = false;
     bool audioTone = false;
     bool encoderWarmup = true; // pick each display's encoder at start, not when the first viewer comes
@@ -225,6 +234,8 @@ struct Args {
     std::string h264Profile = "high"; // --h264-profile
     std::string ladder = "fps";       // --ladder
     std::string codec = "h264";       // --codec
+    std::string ffmpegEncoders = "nvidia"; // --ffmpeg-encoders
+    std::string ffmpegOpts;          // --ffmpeg-opts
     double bppTarget = 0.04;          // --bpp-target
     int dumpYEvery = 0;        // --dump-y N DIR (tests)
     std::string dumpYDir;
@@ -302,6 +313,9 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--max-qp") a.maxQp = atoi(v.c_str());
         else if (k == "--ladder") a.ladder = v;
         else if (k == "--codec") a.codec = v;
+        else if (k == "--ffmpeg-encoders") a.ffmpegEncoders = v;
+        else if (k == "--ffmpeg-opts") a.ffmpegOpts = v;
+        else if (k == "--synthetic-gpu") a.syntheticGpu = v;
         else if (k == "--bpp-target") a.bppTarget = atof(v.c_str());
         else if (k == "--dump-y") {
             a.dumpYEvery = atoi(v.c_str());
@@ -317,6 +331,8 @@ bool parse(int argc, char **argv, Args &a) {
            (a.h264Profile == "high" || a.h264Profile == "main" || a.h264Profile == "baseline") &&
            (a.ladder == "full" || a.ladder == "fps" || a.ladder == "off") && a.bppTarget > 0 && a.bppTarget < 1 &&
            (a.codec == "h264" || a.codec == "hevc") &&
+           (a.syntheticGpu.empty() || a.syntheticGpu == "nvidia" || a.syntheticGpu == "amd" || a.syntheticGpu == "intel") &&
+           (a.ffmpegEncoders == "off" || a.ffmpegEncoders == "nvidia" || a.ffmpegEncoders == "all") &&
            (a.gpuPriority == "normal" || a.gpuPriority == "high" || a.gpuPriority == "realtime");
 }
 
@@ -1431,6 +1447,7 @@ struct Host : SessionHandler {
                 so.fps = a.sourceFps ? a.sourceFps : a.fps;
                 so.stamp = a.stamp;
                 so.blink = !a.steadyCaret;
+                so.vendor = a.syntheticGpu == "nvidia" ? 0x10DE : a.syntheticGpu == "amd" ? 0x1002 : a.syntheticGpu == "intel" ? 0x8086 : 0;
                 open = [so](std::string &err, int scalePct) {
                     SyntheticOptions o = so;
                     o.scalePct = scalePct;
@@ -1967,14 +1984,15 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "usage: qr_host [--source desktop|synthetic] [--port N | --relay H:P --token HEX] [--fps 60]\n"
                              "               [--bitrate 6000000] [--fixed-bitrate] [--size 1920x1080] [--no-stamp] [--steady-caret] [--once]\n"
                              "               [--seconds N] [--bbr] [--log-adapt] [--max-bitrate 20000000]\n"
-                             "               [--vbv-frames 1] [--capture-min-ms MS] [--source-fps N]\n"
+                             "               [--vbv-frames 1] [--capture-min-ms MS] [--source-fps N] [--synthetic-gpu nvidia|amd|intel]\n"
                              "               [--gpu-priority normal|high|realtime] [--control | --secret HEX] [--log-input]\n"
                              "               [--copy-files PATH;PATH] [--device-id N --grant-key HEX [--grant-key HEX]]\n"
                              "               [--platform-file PATH] [--control-pipe NAME] [--no-notice] [--no-direct]\n"
                              "               [--no-firewall] [--no-scenario] [--quality-vs-speed N] [--no-direct-input]\n"
                              "               [--encoder-wait-ms N] [--hw-boost] [--still-refines N] [--refine-done-bytes N] [--no-encoder-probe]\n"
                              "               [--h264-profile high|main|baseline] [--key-budget N] [--max-qp N]\n"
-                             "               [--ladder full|fps|off] [--bpp-target X] [--dump-y N DIR] [--codec h264|hevc]\n");
+                             "               [--ladder full|fps|off] [--bpp-target X] [--dump-y N DIR] [--codec h264|hevc]\n"
+                             "               [--ffmpeg-encoders off|nvidia|all] [--ffmpeg-opts NAME=VALUE,...]\n");
         return 2;
     }
     if (!a.log.empty()) LogTo(a.log);
@@ -1988,11 +2006,16 @@ int main(int argc, char **argv) {
         t.maxQp = a.maxQp;
         ParseH264Profile(a.h264Profile, t.h264Profile); // checked by parse
         tv::setEncoderTuning(t);
+        FfEncoders ff = FfEncoders::Nvidia;
+        ParseFfEncoders(a.ffmpegEncoders, ff); // checked by parse
+        SetFfEncoders(ff);
+        SetFfExtraOptions(a.ffmpegOpts);
         // Encoder picks in a child process (qr_encoder_probe.h), cached beside the log: the
         // service's ProgramData\QuicRemote, else this user's LocalAppData\QuicRemote.
         std::vector<std::wstring> childArgs = {L"--quality-vs-speed", std::to_wstring(a.qualityVsSpeed), L"--encoder-wait-ms",
                                                std::to_wstring(a.encoderWaitMs), L"--h264-profile",
-                                               std::wstring(a.h264Profile.begin(), a.h264Profile.end())};
+                                               std::wstring(a.h264Profile.begin(), a.h264Profile.end()), L"--ffmpeg-encoders",
+                                               std::wstring(a.ffmpegEncoders.begin(), a.ffmpegEncoders.end())};
         if (!a.scenario) childArgs.push_back(L"--no-scenario");
         if (!a.directInput) childArgs.push_back(L"--no-direct-input");
         std::wstring dir;

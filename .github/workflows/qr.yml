@@ -93,5 +93,6 @@ jobs:
             build/Release/msquic.dll
             build/Release/avcodec-*.dll
             build/Release/avutil-*.dll
+            build/Release/licenses/
           if-no-files-found: error
           retention-days: 30
