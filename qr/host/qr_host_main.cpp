@@ -57,7 +57,8 @@
 // driver that crashes opening one doesn't take the host with it; the verdicts are kept in
 // encoders.txt beside the log. --no-encoder-probe picks in this process, as upstream.
 // A keyframe asked for (or an encoder's first) may use --key-budget frames' worth of bits
-// (default 4; 1 = one frame's, as before), so it isn't squeezed into one frame's budget, which
+// (default 4, twice that for NVENC, which holds a keyframe to its buffer; 1 = one frame's, as
+// before), so it isn't squeezed into one frame's budget, which
 // made it blocky until refinements caught up; the frame after it gets the normal rate back. A frame is flagged as a keyframe only when it holds an IDR,
 // and a keyframe asked for that doesn't come out as one reopens the encoder (RustDesk always
 // starts again with a new encoder). Each viewer connection numbers a display's frames on one
@@ -78,7 +79,8 @@
 // ahead of Media Foundation's: nvidia (the default: NVENC, where NVIDIA's Media Foundation
 // encoder won't start under the service on some drivers), all (AMD's AMF too) or off. Intel's
 // always use Media Foundation. FFmpeg's DLLs sit next to the host; without them, Media Foundation.
-// --ffmpeg-opts: tests only, more of FFmpeg's encoder options over ours (e.g. rc=vbr_latency).
+// --ffmpeg-opts: tests only, more of FFmpeg's encoder options over ours (e.g. qmin=16, rc=cbr); a name
+//   the encoder lacks is tried as a codec option (g, bf).
 // After a change, a still picture is resent 6 times quickly, then up to --still-refines times
 // every 250 ms (default 30; -1 = for as long as nothing changes, as upstream), then every 2 s.
 // The 250 ms resends stop sooner once one comes out under --refine-done-bytes (default: 1 byte

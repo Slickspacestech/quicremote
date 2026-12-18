@@ -522,8 +522,49 @@ H264F is H.264 decoded by the viewer's FFmpeg decoder instead of Media Foundatio
 - AMF opens in ~30 ms; Media Foundation's pick took 0.5–3.5 s here. Both encode at about the
   same speed.
 - So on AMD, FFmpeg brings no better picture. It stays opt-in (`--ffmpeg-encoders all`), and the
-  default drives only NVIDIA's encoder through FFmpeg (NVENC: numbers to follow from a laptop
-  with an RTX 3060).
+  default drives only NVIDIA's encoder through FFmpeg (NVENC below).
+
+**NVIDIA's encoder through FFmpeg (`h264_nvenc`), against NVIDIA's Media Foundation encoder.**
+A laptop with an RTX 3060 (the synthetic scene drawn on it, `--synthetic-gpu nvidia`), 2 runs
+of 15 s per row, 2026-12-17. Media Foundation runs NVIDIA's encoder as upstream does: VBR with a
+minimum QP of 20.
+
+| Encoder | direct Mbit/s | direct p5 / p50 / min dB | cap2 fps | cap2 drawn p95 | cap2 p5 / p50 dB |
+|---|---|---|---|---|---|
+| Media Foundation | 0.64 | 48.1 / 49.4 / 34.0 | 36 | 83 ms | 41.8 / 48.2 |
+| NVENC `rc=cbr`, the hwcodec setting | 3.8 | 50.9 / 56.0 / 27.8 | 19 | 577 ms | 32.6 / 54.4 |
+| **NVENC `rc=vbr`, `qmin=20`** | 0.59 | 48.2 / 49.8 / 27.8 | 38–55 | 134 ms | 40.7 / 48.2 |
+| NVENC `rc=vbr`, `qmin=16` | 0.83 | 50.9 / 52.8 / 27.8 | 38 | 133–326 ms | 40.6 / 51.2 |
+| NVENC HEVC, `rc=vbr`, `qmin=20` | 0.67 | 50.3 / 51.9 / 27.2 | 45–56 | 69–102 ms | 40.1 / 50.4 |
+
+- CBR spends the whole budget on a still screen (QP 2, six times Media Foundation's bits), and
+  on a 2 Mbit/s link its frames queue: 19 fps, over half a second to the screen at p95. FFmpeg
+  applies NVENC's `qmin` only in VBR, so VBR with a floor of 20 is the NVENC default; it matches
+  Media Foundation's bits and picture.
+- A floor of 16 gives 3 dB more for 40% more bits on a clean link. NVIDIA's HEVC is 2 dB better
+  than its H.264 at the same floor (unlike AMD's), for 15% more bits.
+- The 27.8 dB minimum is the first keyframe. NVENC holds a keyframe to its buffer; NVIDIA's
+  Media Foundation encoder runs over. With `--key-budget` 4 / 8 / 16 the first keyframe was
+  27.8 / 34.5 / 44.2 dB on the clean link. On `cap2` (3 runs each):
+
+| | first picture on screen | drawn p95 | p5 / min dB |
+|---|---|---|---|
+| Media Foundation, budget 4 | 903–915 ms | 79–145 ms | 41.6 / 34.0 |
+| NVENC, budget 4 | 321–338 ms | 119–261 ms | 37.4 / 27.8 |
+| **NVENC, budget 8** | 546–554 ms | 74–269 ms | 42.6 / 34.5 |
+
+- So NVENC gets twice `--key-budget`: Media Foundation's first keyframe quality, still on screen
+  ~350 ms sooner, because NVENC opens in ~40 ms where Media Foundation's pick takes ~270 ms.
+- The encoder's own periodic keyframe got no budget at all: with `--ffmpeg-opts g=600` (one every
+  10 s) it came out at 25.2 dB. The host now asks for it on the frame the encoder would make it,
+  with the budget: 34.5 dB on the clean link. On `cap2` it stays ~25 dB, since 8 frames at that
+  link's ~1 Mbit/s is only ~17 KB for a 1080p keyframe; the still refinements sharpen it.
+- With the new defaults (2 runs each): direct 0.56 Mbit/s, p5 / min 48.6 / 34.5 dB, first picture
+  on screen in 68 ms (Media Foundation 302 ms); `cap2` p5 42.6–44.6 dB, first picture 555–585 ms
+  (Media Foundation 908–941 ms).
+- AMD, later the same day: `rc=hqcbr` makes AMD's runtime turn on its pre-analysis, which then
+  stopped returning frames on the test laptop (plain CBR still worked, same driver). The host's
+  self-test caught it and used Media Foundation. AMF stays opt-in.
 
 ## Open items
 

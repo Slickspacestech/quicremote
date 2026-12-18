@@ -70,8 +70,11 @@ void EndLease(void *opaque, uint8_t *) {
     delete l;
 }
 
+// The encoder's own option first (NVENC's qmin is its own, not the codec context's), else the
+// codec context's (g, bf...).
 bool SetOpt(AVCodecContext *ctx, const char *name, const char *value, std::string &err) {
-    const int r = av_opt_set(ctx->priv_data, name, value, 0);
+    int r = av_opt_set(ctx->priv_data, name, value, 0);
+    if (r == AVERROR_OPTION_NOT_FOUND) r = av_opt_set(ctx, name, value, 0);
     if (r < 0) {
         err = FfError((std::string("Set ") + name + "=" + value).c_str(), r);
         return false;
@@ -111,7 +114,12 @@ bool FfEncoder::Open(ID3D11Device *device, const std::string &label, int width, 
     fps_ = std::max(1, fps);
     bitrate_ = std::max(100000, bitrate);
     vbvFrames_ = std::max(1, vbvFrames);
-    keyBudget_ = std::max(1, tv::encoderTuning().keyBudgetFrames);
+    // NVENC holds a keyframe to its buffer, where NVIDIA's Media Foundation encoder lets one run
+    // over: at the same --key-budget its first keyframe was 27.8 dB to Media Foundation's 34.0.
+    // Twice the budget gave 34.5, still on screen ~350 ms sooner on a 2 Mbit/s link, since NVENC
+    // opens in 40 ms to Media Foundation's 270 (docs/quicremote/measurements.md).
+    const int budget = std::max(1, tv::encoderTuning().keyBudgetFrames);
+    keyBudget_ = nvenc_ && budget > 1 ? budget * 2 : budget;
 
     // The capture's own device, through FFmpeg's D3D11 contexts: a frames context with no pool
     // of its own (initial_pool_size 0), since every frame wraps one of our textures.
@@ -175,9 +183,16 @@ bool FfEncoder::Open(ID3D11Device *device, const std::string &label, int width, 
     profile_ = hevc ? "main" : h264Profile;
     bool ok;
     if (nvenc_) {
-        // hwcodec's NVENC settings: a fast preset, ultra-low-latency tuning, CBR, nothing that
-        // holds a frame back (lookahead, B-frames, output delay), and every forced key an IDR.
-        ok = SetOpt(ctx_, "preset", "p3", err) && SetOpt(ctx_, "tune", "ull", err) && SetOpt(ctx_, "rc", "cbr", err) &&
+        // hwcodec's NVENC settings: a fast preset, ultra-low-latency tuning, nothing that holds a
+        // frame back (lookahead, B-frames, output delay), and every forced key an IDR. But VBR
+        // with a QP floor of 20 instead of its CBR, as upstream's Media Foundation encoder runs
+        // NVIDIA's: CBR spent the whole budget on a still screen (QP 2, 6x Media Foundation's
+        // bits), and on a 2 Mbit/s link its frames queued (19 fps, p95 on screen 0.58 s), where
+        // the floor matched Media Foundation (docs/quicremote/measurements.md, "HEVC and FFmpeg's
+        // encoders").
+        // FFmpeg applies qmin only in VBR.
+        ok = SetOpt(ctx_, "preset", "p3", err) && SetOpt(ctx_, "tune", "ull", err) && SetOpt(ctx_, "rc", "vbr", err) &&
+             SetOpt(ctx_, "qmin", "20", err) &&
              SetOpt(ctx_, "zerolatency", "1", err) && SetOpt(ctx_, "delay", "0", err) && SetOpt(ctx_, "rc-lookahead", "0", err) &&
              SetOpt(ctx_, "no-scenecut", "1", err) && SetOpt(ctx_, "forced-idr", "1", err) && SetOpt(ctx_, "profile", profile_, err);
     } else {
@@ -185,7 +200,7 @@ bool FfEncoder::Open(ID3D11Device *device, const std::string &label, int width, 
         // (we'd strip it), no skipped frames, every forced key an IDR. Plain CBR (hwcodec's) kept
         // every picture inside the one-frame buffer at the cost of the picture: half the bitrate
         // used and 20-30 dB keyframes on the loopback bench, where hqcbr matched AMD's Media
-        // Foundation encoder (docs/quicremote/measurements.md, "FFmpeg encoders").
+        // Foundation encoder (docs/quicremote/measurements.md, "HEVC and FFmpeg's encoders").
         ok = SetOpt(ctx_, "usage", "lowlatency_high_quality", err) && SetOpt(ctx_, "quality", "balanced", err) &&
              SetOpt(ctx_, "rc", "hqcbr", err) && SetOpt(ctx_, "enforce_hrd", "1", err) && SetOpt(ctx_, "filler_data", "0", err) &&
              SetOpt(ctx_, "forced_idr", "1", err) && SetOpt(ctx_, "latency", "1", err) &&
@@ -207,6 +222,7 @@ bool FfEncoder::Open(ID3D11Device *device, const std::string &label, int width, 
         at = end + 1;
     }
     if (!ok) return false;
+    gop_ = std::max(0, ctx_->gop_size); // as the encoder will use it (--ffmpeg-opts g=N included)
     if ((r = avcodec_open2(ctx_, codec, nullptr)) < 0) {
         err = FfError(("Open " + label).c_str(), r);
         return false;
@@ -216,8 +232,8 @@ bool FfEncoder::Open(ID3D11Device *device, const std::string &label, int width, 
     return true;
 }
 
-// CBR at bitrate, with a buffer of vbvFrames frames at that rate (as upstream's Media
-// Foundation encoder sets them). The encoder takes a change before its next frame: our FFmpeg
+// The bitrate as mean and ceiling, with a buffer of vbvFrames frames at that rate (as
+// upstream's Media Foundation encoder sets them). The encoder takes a change before its next frame: our FFmpeg
 // is patched so neither NVENC nor AMF makes an IDR of it.
 void FfEncoder::applyRate(int bitrate) {
     ctx_->bit_rate = bitrate;
@@ -324,6 +340,9 @@ bool FfEncoder::submit(int slot, int64_t pts, bool key, bool still, const Packet
         }
     }
     lastPts_ = pts;
+    // The encoder's own periodic keyframe gets no budget (25 dB in a test with g=600, where an
+    // asked-for one gets 34.5), so ask for it ourselves on the frame it would come on.
+    if (!key && gop_ > 0 && sinceKey_ + 1 >= gop_) key = true;
     if (key && keyBudget_ > 1) rate = std::min<int64_t>(rate * keyBudget_, 100000000);
     applyRate((int)rate);
 
@@ -401,6 +420,7 @@ bool FfEncoder::drain(const Packet &cb, std::string *err, bool wait) {
         p.size = (size_t)pkt_->size;
         p.pts = pkt_->pts;
         p.key = (pkt_->flags & AV_PKT_FLAG_KEY) != 0;
+        sinceKey_ = p.key ? 0 : sinceKey_ + 1;
         // NVENC reports each frame's average QP (minus one), scaled by FF_QP2LAMBDA.
         size_t sdSize = 0;
         const uint8_t *sd = av_packet_get_side_data(pkt_, AV_PKT_DATA_QUALITY_STATS, &sdSize);

@@ -3,9 +3,10 @@
 //
 // Why: NVIDIA's Media Foundation encoder won't start under the service on some drivers
 // (0x8000FFFF), which left such PCs encoding on another GPU or in software. FFmpeg drives the
-// vendor's own API, as RustDesk's hwcodec does, with the same low-latency settings: NVENC p3 +
-// ultra-low-latency tuning, CBR, no lookahead, no B-frames, zero delay; AMF low-latency high
-// quality, CBR with HRD, no filler, no frame skipping. Our FFmpeg build is patched so both take a
+// vendor's own API, as RustDesk's hwcodec does, with its low-latency settings: NVENC p3 +
+// ultra-low-latency tuning, no lookahead, no B-frames, zero delay (but VBR with a QP floor of 20,
+// as Media Foundation runs NVIDIA's, not hwcodec's CBR); AMF low-latency high quality, CBR with
+// HRD, no filler, no frame skipping. Our FFmpeg build is patched so both take a
 // new bitrate in place, without an IDR (qr/deps/ffmpeg/patches).
 //
 // Input is ours: up to 16 NV12 textures, the capture's colour pass drawing straight into the
@@ -76,6 +77,7 @@ private:
     int width_ = 0, height_ = 0, fps_ = 60, bitrate_ = 0, vbvFrames_ = 1, keyBudget_ = 1;
     int64_t lastPts_ = -1;                    // the last frame's pts (90 kHz), for a still's budget
     int pending_ = 0;                         // frames sent whose packet hasn't come out yet
+    int gop_ = 0, sinceKey_ = 0;              // the encoder's keyframe interval; frames since its last keyframe
     bool nvenc_ = false;
     const char *profile_ = "";
 };
