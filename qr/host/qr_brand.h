@@ -44,6 +44,10 @@ std::wstring OwnUserText(const std::string &name);
 // "Jordan Lee is using this PC remotely".
 std::wstring PrivacyTitle(const std::wstring &mspName, bool technician, const std::string &ownUser);
 
+// The privacy screen's last line, for the person at the PC: Ctrl+Alt+Delete ends it (qr_escape.h),
+// and when the PC's own user's session ends the PC locks.
+std::wstring PrivacyEscapeHint(bool technician);
+
 // The name for title bars: the brand's, else QuicRemote.
 std::wstring BrandTitle(const Brand &b);
 

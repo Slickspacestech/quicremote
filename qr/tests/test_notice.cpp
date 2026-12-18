@@ -43,6 +43,8 @@ int main() {
     CHECK(qr::PrivacyTitle(L"", true, "Jordan Lee") == L"Your technician is working on this PC");
     CHECK(qr::PrivacyTitle(L"Example IT", false, "Jordan Lee") == L"Jordan Lee is using this PC remotely");
     CHECK(qr::PrivacyTitle(L"Example IT", false, "\xE2\x80\xAE") == L"Someone is using this PC remotely");
+    CHECK(qr::PrivacyEscapeHint(true) == L"To end it now, press Ctrl+Alt+Delete.");
+    CHECK(qr::PrivacyEscapeHint(false) == L"To end it now and lock this PC, press Ctrl+Alt+Delete.");
     // Nothing to show: no window, no thread.
     {
         SessionNotice n(nullptr);

@@ -13,7 +13,7 @@
 //           [--encoder-wait-ms N] [--hw-boost] [--still-refines N] [--refine-done-bytes N] [--no-encoder-probe]
 //           [--h264-profile high|main|baseline] [--key-budget N] [--max-qp N]
 //           [--ladder full|fps|off] [--bpp-target X] [--dump-y N DIR] [--codec h264|hevc]
-//           [--ffmpeg-encoders off|nvidia|all] [--ffmpeg-opts NAME=VALUE,...]
+//           [--ffmpeg-encoders off|nvidia|all] [--ffmpeg-opts NAME=VALUE,...] [--no-lock-after]
 //   qr_host --install-service ARGS | --uninstall-service      (see qr_service.h)
 //
 // --control: let a viewer drive the mouse and keyboard, paste keystrokes, share the clipboard
@@ -21,7 +21,10 @@
 // as its --secret; --secret HEX sets that secret instead of making one. Without either, every
 // viewer only watches. This stands in for the platform's signed grants until phase 4.
 // While a technician is connected the PC shows who, with an "End session" button (qr_notice.h);
-// --no-notice leaves it out (the synthetic source never shows it). --log-input prints each input event, clipboard change and file. Files from the viewer go to
+// --no-notice leaves it out (the synthetic source never shows it). Under privacy mode, which
+// covers that button, Ctrl+Alt+Delete at the PC does the same (qr_escape.h). When the PC's own
+// user's session (QR_PERM_OWN_USER) is over, the PC locks, privacy mode staying on until it has
+// (desktop source; --no-lock-after: not). --log-input prints each input event, clipboard change and file. Files from the viewer go to
 // the signed-in user's Downloads folder (as the service: read and written as that user, and
 // refused at the sign-in screen, where nobody is). --log appends everything printed to PATH. --copy-files puts those files on this PC's clipboard
 // as File Explorer's Copy does, for testing the viewer's "get the copied files". --files-to saves
@@ -228,6 +231,7 @@ struct Args {
     int askSeconds = 45;       // Ask first: how long the PC's user has to answer
     bool noListen = false;     // no listener of its own: sessions only through op=listen (managed)
     bool noNotice = false;     // --no-notice: no "connected" notice on the PC
+    bool noLockAfter = false;  // --no-lock-after: the PC doesn't lock after its own user's session
     bool noDirect = false;     // --no-direct: platform sessions stay relayed (no PATHS)
     bool noFirewall = false;   // --no-firewall: leave the direct rule alone (tests on one PC)
     bool scenario = true, directInput = true, hwBoost = false; // encoder tuning (see the header)
@@ -268,6 +272,7 @@ bool parse(int argc, char **argv, Args &a) {
         else if (k == "--no-encoder-warmup") a.encoderWarmup = false;
         else if (k == "--no-listen") a.noListen = true;
         else if (k == "--no-notice") a.noNotice = true;
+        else if (k == "--no-lock-after") a.noLockAfter = true;
         else if (k == "--no-direct") a.noDirect = true;
         else if (k == "--no-firewall") a.noFirewall = true;
         else if (k == "--no-scenario") a.scenario = false;
@@ -446,6 +451,10 @@ struct Host : SessionHandler {
         bool hasAdmitted = false;
         std::array<uint8_t, 32> admitted{}; // SHA-256 of the viewer token let in (granted)
         bool rejoin = false;                // made again after the host restarted
+        bool ownUser = false;               // its viewer is the PC's own user: the PC locks when it ends
+        // Its viewer's privacy hold, a copy of the session's: kept while the viewer is away (a lost
+        // connection may come back), until privacy goes off or the listener ends. Released outside mu.
+        std::shared_ptr<void> heldPrivacy;
         std::chrono::steady_clock::time_point lostAt{}; // its viewer's connection was lost (not closed by it)
         // A direct path (PATHS): where the relay is and the host's token, for PROBE (expired is
         // fine); the listener on a fresh port while one is offered, and what it lets in.
@@ -507,36 +516,98 @@ struct Host : SessionHandler {
     std::vector<Entry> sessions; // each held (Retain) until main drops it
     std::atomic<int> connections{0}, closedCount{0};
     std::unique_ptr<SessionNotice> sessionNotice; // the PC's "connected" notice (desktop source)
-    std::atomic<bool> endAtPc{false};             // its End was clicked
+    std::atomic<bool> endAtPc{false};             // its End was clicked, or Ctrl+Alt+Delete under privacy mode
+    // The PC's own user's session is over: the PC locks (lockTick), privacy mode staying on (the
+    // session's holds) until it has. Under mu.
+    struct PendingLock {
+        bool on = false;
+        std::chrono::steady_clock::time_point since{}, lastTry{};
+        int tries = 0;
+        bool disconnected = false;
+        std::vector<std::shared_ptr<void>> holds;
+    };
+    PendingLock lockAfter;
+    bool locksAfter() const { return a.source == "desktop" && !a.noLockAfter; }
 
-    // Main thread: the notice shows who is connected now (granted, not being closed). Its End
-    // ends every session the way the platform's end does: the viewer is told why, then closed.
+    // Main thread: the person at the PC ended the sessions (endAtPc), the way the platform's end
+    // does: each viewer is told why, then closed, and one whose connection was lost isn't let back.
+    void endSessionsAtPc() {
+        if (!endAtPc.exchange(false)) return;
+        std::lock_guard lock(mu);
+        const std::string why = "the person at the PC ended the session";
+        qr_msg x{};
+        x.type = QR_MSG_ERROR;
+        x.u.error.code = QR_ERR_ENDED;
+        x.u.error.message = {(const uint8_t *)why.data(), why.size()};
+        for (auto &e : sessions)
+            if (e.perms && e.closeAt == std::chrono::steady_clock::time_point{}) {
+                e.s->SendControl(x);
+                e.refused = true;
+                e.closeCode = QR_ERR_ENDED;
+                e.closeAt = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+                if (e.via) {
+                    e.via->ending = true;
+                    if (e.via->endReason.empty()) e.via->endReason = "ended_at_pc";
+                }
+            }
+        for (auto &l : listeners) // a viewer away after a lost connection, which may come back
+            if (l->hasAdmitted && !l->ending) {
+                l->ending = true;
+                if (l->endReason.empty()) l->endReason = "ended_at_pc";
+            }
+        std::printf("the person at the PC ended the session\n");
+        std::fflush(stdout);
+    }
+
+    // Main thread: locking the PC after its own user's session (lockAfter). LockWorkStation every
+    // second; if Windows hasn't locked it after 10 tries, the session is disconnected instead (the
+    // sign-in screen). The held privacy goes once the PC is locked, or after a minute regardless
+    // (a PC that can't be locked mustn't stay black with its keyboard blocked).
+    void lockTick() {
+        {
+            std::lock_guard lock(mu);
+            if (!lockAfter.on) return;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        const bool locked = PcLocked();
+        bool tryLock = false, tryDisconnect = false, gaveUp = false;
+        int tries = 0;
+        double took = 0;
+        std::vector<std::shared_ptr<void>> release;
+        {
+            std::lock_guard lock(mu);
+            if (!lockAfter.on) return;
+            took = std::chrono::duration<double>(now - lockAfter.since).count();
+            if (!locked && now - lockAfter.since > std::chrono::seconds(60)) gaveUp = true;
+            else if (!locked && now - lockAfter.lastTry >= std::chrono::seconds(1)) {
+                lockAfter.lastTry = now;
+                if (lockAfter.tries < 10) tryLock = true;
+                else if (!lockAfter.disconnected) tryDisconnect = lockAfter.disconnected = true;
+                tries = ++lockAfter.tries;
+            }
+            if (locked || gaveUp) {
+                release.swap(lockAfter.holds);
+                lockAfter = PendingLock{};
+            }
+        }
+        std::string why;
+        if (tryLock && !LockPc(why) && tries == 1) std::printf("lock after the session: %s\n", why.c_str());
+        if (tryDisconnect) {
+            if (DisconnectPcSession(why)) std::printf("lock after the session: Windows didn't lock the PC; its session is disconnected\n");
+            else std::printf("lock after the session: Windows didn't lock the PC, and %s\n", why.c_str());
+        }
+        if (locked) std::printf("lock after the session: the PC is locked (%.1f s)\n", took);
+        if (gaveUp) std::printf("lock after the session: the PC didn't lock within a minute; privacy mode goes\n");
+        std::fflush(stdout);
+        release.clear(); // privacy mode off, if this was its last hold (outside mu: joins its thread)
+    }
+
+    // Main thread: the notice shows who is connected now (granted, not being closed).
     void updateNotice() {
         if (!sessionNotice) return;
         std::vector<NoticeEntry> now;
-        const bool end = endAtPc.exchange(false);
         {
             std::lock_guard lock(mu);
-            if (end) {
-                const std::string why = "the person at the PC ended the session";
-                qr_msg x{};
-                x.type = QR_MSG_ERROR;
-                x.u.error.code = QR_ERR_ENDED;
-                x.u.error.message = {(const uint8_t *)why.data(), why.size()};
-                for (auto &e : sessions)
-                    if (e.perms && e.closeAt == std::chrono::steady_clock::time_point{}) {
-                        e.s->SendControl(x);
-                        e.refused = true;
-                        e.closeCode = QR_ERR_ENDED;
-                        e.closeAt = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-                        if (e.via) {
-                            e.via->ending = true;
-                            if (e.via->endReason.empty()) e.via->endReason = "ended_at_pc";
-                        }
-                    }
-                std::printf("the person at the PC ended the session\n");
-                std::fflush(stdout);
-            }
             for (size_t i = 0; i < sessions.size(); i++) {
                 const Entry &e = sessions[i];
                 if (!e.perms || e.refused) continue;
@@ -742,7 +813,7 @@ struct Host : SessionHandler {
         };
         uint64_t perms = 0;
         std::string who;
-        std::shared_ptr<void> hold, siblingHold;
+        std::shared_ptr<void> hold, siblingHold, viaHold;
         {
             std::lock_guard lock(mu);
             for (auto &e : sessions)
@@ -751,14 +822,18 @@ struct Host : SessionHandler {
                     who = e.tech;
                     if (!on) hold.swap(e.privacy);
                     else hold = e.privacy;
-                    // Off is off for the viewer: the hold its other connection took goes too.
-                    if (!on)
+                    // Off is off for the viewer: the hold its other connection took goes too, and
+                    // the one its listener keeps.
+                    if (!on) {
                         for (auto &o : sessions)
                             if (siblings(o, e) && o.privacy) siblingHold.swap(o.privacy);
+                        if (e.via) viaHold.swap(e.via->heldPrivacy);
+                    }
                 }
         }
         if (!on) {
             siblingHold.reset();
+            viaHold.reset();
             hold.reset(); // the last hold ends it (joins the privacy thread: never under mu)
             state(QR_PRIVACY_OFF, PrivacyOn() ? "another technician still has privacy mode on" : "");
             return;
@@ -778,15 +853,21 @@ struct Host : SessionHandler {
             return;
         }
         bool kept = false;
+        std::shared_ptr<void> replaced; // a hold the listener kept for this viewer before (outside mu)
         {
             std::lock_guard lock(mu);
             for (auto &e : sessions)
                 if (e.s == &s && !s.closed()) {
                     e.privacy = hold;
+                    if (e.via) {
+                        replaced.swap(e.via->heldPrivacy);
+                        e.via->heldPrivacy = hold; // kept if the connection is lost (reap)
+                    }
                     kept = true;
                 }
         }
         if (kept) state(QR_PRIVACY_ON, "");
+        replaced.reset();
         hold.reset(); // gone meanwhile: this releases it again
     }
 
@@ -816,6 +897,7 @@ struct Host : SessionHandler {
                     e.via->rejoin = false; // let in (and asked, if Ask first) by this host
                 }
                 if (e.direct && e.via) e.via->directUsed = true;
+                if (e.via && (perms & QR_PERM_OWN_USER)) e.via->ownUser = true;
                 Session *sp = &s;
                 if (perms & QR_PERM_CONTROL) {
                     std::map<uint64_t, RECT> rects;
@@ -1880,6 +1962,18 @@ struct Host : SessionHandler {
                             reason.c_str());
                 std::fflush(stdout);
                 ended.Add(HexOf(l->session.data(), 16), reason, now);
+                // The PC's own user's session is over: their desktop mustn't stay open to whoever
+                // sits down at the PC. It locks (lockTick), and privacy mode stays on until then.
+                if (l->ownUser && l->hasAdmitted && locksAfter()) {
+                    if (!lockAfter.on) {
+                        lockAfter = PendingLock{};
+                        lockAfter.on = true;
+                        lockAfter.since = now;
+                        std::printf("lock after the session: the PC's own user's session is over; locking the PC\n");
+                        std::fflush(stdout);
+                    }
+                    if (l->heldPrivacy) lockAfter.holds.push_back(std::move(l->heldPrivacy));
+                }
                 l->ending = true; // its thread making a direct listener gives it up
                 if (l->direct) {
                     stopDirect.push_back(std::move(l->direct));
@@ -1890,6 +1984,7 @@ struct Host : SessionHandler {
             }
         }
         for (auto &l : stopping) {
+            l->heldPrivacy.reset(); // outside mu (the last hold joins the privacy thread)
             l->server->Stop(); // outside mu: it waits for msquic
             if (l->prep.joinable()) l->prep.join(); // before the listener can go
         }
@@ -2199,10 +2294,13 @@ int main(int argc, char **argv) {
     auto lastStats = start;
     int rc = 0;
     if (a.source == "desktop" && !a.noNotice) host.sessionNotice = std::make_unique<SessionNotice>([&host] { host.endAtPc = true; });
+    SetPrivacyEscape([&host] { host.endAtPc = true; }); // Ctrl+Alt+Delete at the PC under privacy mode
     for (;;) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        host.endSessionsAtPc();
         host.reap();
         host.updateNotice();
+        host.lockTick();
         auto now = std::chrono::steady_clock::now();
         if (now - lastStats >= std::chrono::seconds(2)) {
             host.printStats(cpu);
@@ -2223,6 +2321,7 @@ int main(int argc, char **argv) {
             break;
         }
     }
+    SetPrivacyEscape(nullptr); // it points at host
     {
         std::lock_guard lock(host.mu);
         for (auto &e : host.sessions) e.s->Close(0);
@@ -2256,6 +2355,25 @@ int main(int argc, char **argv) {
         }
         for (auto &l : listeners)
             if (l->prep.joinable()) l->prep.join();
+        // The host stops before the lock after the PC's own user's session was done: lock the PC
+        // once before privacy mode goes. Not for a session still on: the service also stops the
+        // host when the console user changes (qr_carry.h), and the PC's own user signing in from
+        // home at the sign-in screen is such a change, in the same Windows session.
+        bool lockNow = false;
+        std::vector<std::shared_ptr<void>> lockHolds;
+        {
+            std::lock_guard lock(host.mu);
+            lockNow = host.lockAfter.on;
+            lockHolds.swap(host.lockAfter.holds);
+            host.lockAfter = Host::PendingLock{};
+        }
+        if (lockNow && !PcLocked()) {
+            std::string why;
+            std::printf("lock after the session: the host is stopping; %s\n", LockPc(why) ? "locking the PC" : why.c_str());
+            std::fflush(stdout);
+        }
+        for (auto &l : listeners) l->heldPrivacy.reset();
+        lockHolds.clear();
         for (auto &e : left) {
             e.ask.reset(); // before the release: the prompt's thread may still use the session
             e.input.reset();

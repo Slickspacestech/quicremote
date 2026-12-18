@@ -85,6 +85,10 @@ std::wstring PrivacyTitle(const std::wstring &mspName, bool technician, const st
     return mspName.empty() ? L"Your technician is working on this PC" : L"Your " + mspName + L" technician is working on this PC";
 }
 
+std::wstring PrivacyEscapeHint(bool technician) {
+    return technician ? L"To end it now, press Ctrl+Alt+Delete." : L"To end it now and lock this PC, press Ctrl+Alt+Delete.";
+}
+
 std::wstring BrandTitle(const Brand &b) { return b.name.empty() ? L"QuicRemote" : b.name; }
 
 void SetBrand(const Brand &b) {

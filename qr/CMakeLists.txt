@@ -12,7 +12,7 @@ project(QuicRemoteCore LANGUAGES C CXX)
 
 # The test kit's build number is the minor version: bump it with each kit (status reports it,
 # so the platform knows what a PC's host can do).
-set(QR_VERSION "0.32.0")
+set(QR_VERSION "0.33.0")
 
 option(QR_BUILD_TESTS "Build QuicRemote core tests" ON)
 option(QR_ASAN "Build with AddressSanitizer" OFF)
@@ -396,6 +396,10 @@ if(QR_BUILD_TESTS)
   target_include_directories(test_ladder PRIVATE host)
   qr_strict(test_ladder)
   add_test(NAME test_ladder COMMAND test_ladder)
+  add_executable(test_escape tests/test_escape.cpp)
+  target_include_directories(test_escape PRIVATE host)
+  qr_strict(test_escape)
+  add_test(NAME test_escape COMMAND test_escape)
 
   add_executable(fuzz_protocol_smoke tests/fuzz_protocol.c)
   target_compile_definitions(fuzz_protocol_smoke PRIVATE QR_FUZZ_STANDALONE)

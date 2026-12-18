@@ -2,6 +2,9 @@
 #include "qr_privacy.h"
 
 #include "qr_brand.h"
+#include "qr_escape.h"
+
+#include <wtsapi32.h>
 
 #include <algorithm>
 #include <atomic>
@@ -29,6 +32,10 @@ std::thread g_thread;
 DWORD g_threadId = 0;
 std::atomic<bool> g_on{false};
 std::atomic<uint64_t> g_blockedKeys{0}, g_blockedMouse{0};
+// Ctrl+Alt+Delete at the PC (qr_escape.h): the watch is the privacy thread's (its hook and timer).
+EscapeWatch g_escapeWatch;
+std::mutex g_escapeMu;
+std::function<void()> g_escape; // under g_escapeMu
 // The privacy thread's: the PC's MSP's brand while the notice is up (read when it starts).
 std::shared_ptr<const Brand> g_brand;
 std::unique_ptr<BrandLogo> g_logo;
@@ -39,15 +46,42 @@ std::vector<std::string> g_users; // under g_whoMu: the PC's own users' holds, t
 
 bool OurInput(DWORD flags, DWORD injectedFlag, ULONG_PTR extra) { return (flags & injectedFlag) && extra == kInjectedTag; }
 
+uint64_t NowMs() { return GetTickCount64(); }
+
+// The person at the PC pressed Ctrl+Alt+Delete: every session ends (the host's escape).
+void Escape(const char *how) {
+    std::printf("privacy: Ctrl+Alt+Delete at the PC (%s): ending the sessions\n", how);
+    std::fflush(stdout);
+    std::function<void()> fn;
+    {
+        std::lock_guard lock(g_escapeMu);
+        fn = g_escape;
+    }
+    if (fn) fn();
+}
+
 LRESULT CALLBACK KeyboardHook(int code, WPARAM w, LPARAM l) {
     if (code == HC_ACTION) {
         const auto *k = reinterpret_cast<const KBDLLHOOKSTRUCT *>(l);
         if (!OurInput(k->flags, LLKHF_INJECTED, k->dwExtraInfo)) {
             g_blockedKeys++;
+            if (g_escapeWatch.Key(k->vkCode, !(k->flags & LLKHF_UP), NowMs())) Escape("the hook saw it");
             return 1;
         }
     }
     return CallNextHookEx(nullptr, code, w, l);
+}
+
+// Is the input desktop a secure one (Ctrl+Alt+Delete's, UAC's, the lock screen's), not the
+// user's own? A host that isn't SYSTEM can't open the secure desktop: that counts as secure.
+bool SecureDesktopUp() {
+    HDESK d = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+    if (!d) return true;
+    wchar_t name[64]{};
+    DWORD n = 0;
+    const bool ok = GetUserObjectInformationW(d, UOI_NAME, name, sizeof name - sizeof name[0], &n) != FALSE;
+    CloseDesktop(d);
+    return ok && _wcsicmp(name, L"Default") != 0;
 }
 
 LRESULT CALLBACK MouseHook(int code, WPARAM w, LPARAM l) {
@@ -102,10 +136,16 @@ BOOL CALLBACK PaintMonitor(HMONITOR, HDC, LPRECT screen, LPARAM p) {
                              g_users.empty() ? std::string() : g_users.front());
     }
     static const wchar_t body[] = L"The screen, keyboard and mouse come back when they finish.";
+    std::wstring hint;
+    {
+        std::lock_guard lock(g_whoMu);
+        hint = PrivacyEscapeHint(g_techHolds > 0 || g_users.empty());
+    }
     SetBkMode(c->dc, TRANSPARENT);
     RECT top = r, bottom = r;
     top.bottom = r.top + h / 2;
     bottom.top = r.top + h / 2 + h / 60;
+    RECT last = bottom; // the hint, a line under the body
     HGDIOBJ old = SelectObject(c->dc, big);
     SetTextColor(c->dc, RGB(220, 220, 220));
     RECT measure = top;
@@ -134,6 +174,10 @@ BOOL CALLBACK PaintMonitor(HMONITOR, HDC, LPRECT screen, LPARAM p) {
     SelectObject(c->dc, small);
     SetTextColor(c->dc, RGB(150, 150, 150));
     DrawTextW(c->dc, body, -1, &bottom, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
+    RECT line = bottom;
+    DrawTextW(c->dc, body, -1, &line, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+    last.top = bottom.top + (line.bottom - line.top) * 3 / 2;
+    DrawTextW(c->dc, hint.c_str(), -1, &last, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
     SelectObject(c->dc, old);
     DeleteObject(big);
     DeleteObject(small);
@@ -158,6 +202,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
     case WM_ERASEBKGND: return 1;
     case WM_TIMER:
         Place(hwnd);
+        // Ctrl+Alt+Delete whose Delete the hook didn't see: the secure desktop came up after the
+        // PC's own Ctrl+Alt.
+        if (g_escapeWatch.Desktop(SecureDesktopUp(), NowMs())) Escape("the secure desktop came up");
         return 0;
     case WM_DISPLAYCHANGE:
         Place(hwnd);
@@ -213,6 +260,8 @@ void Run(std::promise<std::string> *ready) {
         return;
     }
     Place(hwnd);
+    g_escapeWatch = EscapeWatch();
+    g_escapeWatch.Desktop(SecureDesktopUp(), NowMs()); // where it starts, so only a change counts
     SetTimer(hwnd, kTimer, 250, nullptr);
     g_on = true;
     ready->set_value(std::string());
@@ -301,5 +350,42 @@ std::shared_ptr<void> HoldPrivacy(std::string &why, bool ownUser, const std::str
 }
 
 bool PrivacyOn() { return g_on; }
+
+void SetPrivacyEscape(std::function<void()> escape) {
+    std::lock_guard lock(g_escapeMu);
+    g_escape = std::move(escape);
+}
+
+bool PcLocked() {
+    DWORD sid = 0;
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &sid)) return false;
+    WTS_CONNECTSTATE_CLASS *state = nullptr;
+    DWORD bytes = 0;
+    if (WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, sid, WTSConnectState, reinterpret_cast<LPWSTR *>(&state), &bytes) &&
+        state) {
+        const bool gone = *state != WTSActive;
+        WTSFreeMemory(state);
+        if (gone) return true; // disconnected: the sign-in screen
+    }
+    LPWSTR buf = nullptr;
+    if (!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, sid, WTSSessionInfoEx, &buf, &bytes) || !buf) return false;
+    const auto *info = reinterpret_cast<const WTSINFOEXW *>(buf);
+    const bool locked = info->Level == 1 && (!info->Data.WTSInfoExLevel1.UserName[0] ||
+                                             info->Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK);
+    WTSFreeMemory(buf);
+    return locked;
+}
+
+bool LockPc(std::string &why) {
+    if (LockWorkStation()) return true;
+    why = "LockWorkStation failed (error " + std::to_string(GetLastError()) + ")";
+    return false;
+}
+
+bool DisconnectPcSession(std::string &why) {
+    if (WTSDisconnectSession(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, FALSE)) return true;
+    why = "WTSDisconnectSession failed (error " + std::to_string(GetLastError()) + ")";
+    return false;
+}
 
 } // namespace qr

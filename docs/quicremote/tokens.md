@@ -34,6 +34,8 @@ signature = ECDSA P-256 over SHA-256(payload), r || s (32 bytes each, big-endian
   elsewhere, not a technician, and `tech` is their name. The session notice says "*tech* is using
   this PC remotely" and the privacy screen "*tech* is using this PC remotely" (while no technician
   also holds privacy mode). `org` is not shown for them.
+  From build 33 the PC locks when such a session ends, however it ends (privacy mode staying on
+  until it has), and Ctrl+Alt+Delete at the PC under privacy mode ends it (as it ends any session).
 - `QR_PERM_PRIVACY_START` (bit 9, `0x200`): privacy mode goes on as the viewer is let in, as if it
   had asked (with `QR_PERM_PRIVACY` only). The viewer may still turn it off. A viewer back after a
   lost connection or a host restart keeps its own choice, and a second (direct) path takes no hold.
