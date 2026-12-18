@@ -19,14 +19,17 @@ constexpr UINT kRefresh = WM_APP + 1;
 // Layout at 96 DPI: the brand's strip, its header (logo or name), then what the notice says.
 constexpr int kStrip = 5, kLeft = 18, kWidth = 372, kHeaderTop = 10, kHeaderH = 32, kHeight = 150;
 
-std::wstring Name(const NoticeEntry &e) { return WhoText(e.tech, e.org); }
+std::wstring Name(const NoticeEntry &e) { return e.ownUser ? OwnUserText(e.tech) : WhoText(e.tech, e.org); }
 
 } // namespace
 
 std::wstring SessionNotice::Title(const std::vector<NoticeEntry> &entries) {
     if (entries.empty()) return L"";
-    if (entries.size() == 1) return Name(entries[0]) + L" is connected to this PC";
-    return std::to_wstring(entries.size()) + L" technicians are connected to this PC";
+    if (entries.size() == 1)
+        return Name(entries[0]) + (entries[0].ownUser ? L" is using this PC remotely" : L" is connected to this PC");
+    bool users = false;
+    for (const auto &e : entries) users = users || e.ownUser;
+    return std::to_wstring(entries.size()) + (users ? L" people are connected to this PC" : L" technicians are connected to this PC");
 }
 
 std::wstring SessionNotice::Detail(const std::vector<NoticeEntry> &entries) {

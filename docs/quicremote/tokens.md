@@ -22,11 +22,22 @@ signature = ECDSA P-256 over SHA-256(payload), r || s (32 bytes each, big-endian
 | `kind` | 1 = viewer token (the viewer sends it in HELLO's `grant`). 2 = host token (for starting a listener for one session; not used yet). |
 | `session` | The platform's id for the session, 16 random bytes. |
 | `device_id` | The platform's id for the PC. It must equal the host's `--device-id`. |
-| `permissions` | `QR_PERM_*` bits. The host grants what it can offer, masked by these bits. A token without `QR_PERM_VIEW` is refused. |
+| `permissions` | `QR_PERM_*` bits. The host grants what it can offer, masked by these bits. A token without `QR_PERM_VIEW` is refused. Two bits are session flags rather than permissions (build 32, see below). |
 | `approval` | 0 = unattended. 1 = ask the person at the PC first (see Ask first below). |
 | `not_before`, `expires` | Unix seconds. 60 s of clock difference is allowed either way. |
 | `tech` | The technician's name, UTF-8, at most 128 bytes. It is logged and shown on the PC. |
 | `org` | Optional (build 23): the technician's own MSP, UTF-8, at most 128 bytes. The PC says "*tech* from *org*". On a client shared between MSPs it isn't the PC's MSP, which is why it travels in the token and not in the PC's brand. A token without it is still good. |
+
+**Session flags** (build 32), in `permissions`; a host before build 32 ignores them:
+
+- `QR_PERM_OWN_USER` (bit 8, `0x100`): the person connecting is the PC's own user working from
+  elsewhere, not a technician, and `tech` is their name. The session notice says "*tech* is using
+  this PC remotely" and the privacy screen "*tech* is using this PC remotely" (while no technician
+  also holds privacy mode). `org` is not shown for them.
+- `QR_PERM_PRIVACY_START` (bit 9, `0x200`): privacy mode goes on as the viewer is let in, as if it
+  had asked (with `QR_PERM_PRIVACY` only). The viewer may still turn it off. A viewer back after a
+  lost connection or a host restart keeps its own choice, and a second (direct) path takes no hold.
+- Like the permissions, the host and viewer tokens of one session must both carry a flag.
 
 All numbers are QUIC varints, as on the wire, and each text field is a varint length then the
 bytes. Fields after `org` are covered by the signature and ignored, which leaves room for a later

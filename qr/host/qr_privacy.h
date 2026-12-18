@@ -18,6 +18,8 @@
 //   notifications) can show above the notice.
 // - Each session that turns it on holds it, and it ends when the last hold goes (PRIVACY off,
 //   the viewer leaving, the host stopping).
+// - The notice says a technician is working on the PC while any technician holds it, else that
+//   the PC's own user is using it remotely (QR_PERM_OWN_USER), by name.
 #pragma once
 #include <windows.h>
 
@@ -30,8 +32,9 @@ namespace qr {
 constexpr ULONG_PTR kInjectedTag = 0x5152494Eu;
 
 // Turns privacy mode on, or keeps it on, until the returned hold is released. nullptr and why
-// when it can't be turned on.
-std::shared_ptr<void> HoldPrivacy(std::string &why);
+// when it can't be turned on. ownUser: the hold is the PC's own user's (their name, UTF-8), not a
+// technician's.
+std::shared_ptr<void> HoldPrivacy(std::string &why, bool ownUser = false, const std::string &name = std::string());
 
 // Is privacy mode on now (for the stats line)?
 bool PrivacyOn();

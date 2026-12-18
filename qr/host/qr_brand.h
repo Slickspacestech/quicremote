@@ -36,6 +36,14 @@ bool ParseColor(const std::string &s, COLORREF &out);
 // "A technician from Example IT", "A technician".
 std::wstring WhoText(const std::string &tech, const std::string &org);
 
+// The PC's own user, connecting from elsewhere (QR_PERM_OWN_USER): "Jordan Lee", or "Someone".
+std::wstring OwnUserText(const std::string &name);
+
+// What the privacy screen says: while a technician has it on, "Your Example IT technician is
+// working on this PC" (mspName is the PC's MSP, may be empty); else the PC's own user's
+// "Jordan Lee is using this PC remotely".
+std::wstring PrivacyTitle(const std::wstring &mspName, bool technician, const std::string &ownUser);
+
 // The name for title bars: the brand's, else QuicRemote.
 std::wstring BrandTitle(const Brand &b);
 

@@ -93,8 +93,13 @@ enum {
     QR_PERM_FILES = 1u << 3,
     QR_PERM_KEYPASTE = 1u << 4, /* paste clipboard as keystrokes */
     QR_PERM_AUDIO = 1u << 5,    /* hear the PC's sound (still off until the viewer asks) */
-    QR_PERM_PRIVACY = 1u << 6,  /* privacy mode (still off until the viewer asks) */
-    QR_PERM_DIRECT = 1u << 7    /* a relayed session may also try a direct connection (PATHS) */
+    QR_PERM_PRIVACY = 1u << 6,  /* privacy mode (off until the viewer asks, or PRIVACY_START) */
+    QR_PERM_DIRECT = 1u << 7,   /* a relayed session may also try a direct connection (PATHS) */
+    /* Session flags: the platform's token carries them with the permissions. */
+    QR_PERM_OWN_USER = 1u << 8, /* the person connecting is the PC's own user, working remotely,
+                                   not a technician: the PC's notices name them as its user */
+    QR_PERM_PRIVACY_START = 1u << 9 /* privacy mode goes on when the viewer is let in (needs
+                                       PRIVACY; the viewer may still turn it off) */
 };
 
 /* HELLO caps. */

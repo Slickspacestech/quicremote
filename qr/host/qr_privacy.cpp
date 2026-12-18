@@ -10,6 +10,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #ifndef WDA_EXCLUDEFROMCAPTURE
 #define WDA_EXCLUDEFROMCAPTURE 0x00000011
@@ -20,6 +21,7 @@ namespace {
 
 constexpr wchar_t kClass[] = L"QuicRemotePrivacy";
 constexpr UINT_PTR kTimer = 1;
+constexpr UINT kRedraw = WM_APP + 1; // to the privacy thread: who holds it changed
 
 std::mutex g_mu;
 int g_holds = 0;
@@ -30,6 +32,10 @@ std::atomic<uint64_t> g_blockedKeys{0}, g_blockedMouse{0};
 // The privacy thread's: the PC's MSP's brand while the notice is up (read when it starts).
 std::shared_ptr<const Brand> g_brand;
 std::unique_ptr<BrandLogo> g_logo;
+// Who holds it, for what the notice says.
+std::mutex g_whoMu;
+int g_techHolds = 0;              // under g_whoMu
+std::vector<std::string> g_users; // under g_whoMu: the PC's own users' holds, their names
 
 bool OurInput(DWORD flags, DWORD injectedFlag, ULONG_PTR extra) { return (flags & injectedFlag) && extra == kInjectedTag; }
 
@@ -89,8 +95,12 @@ BOOL CALLBACK PaintMonitor(HMONITOR, HDC, LPRECT screen, LPARAM p) {
                             CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
     HFONT small = CreateFontW(-std::max(14, h / 48), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                               CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
-    const std::wstring name = g_brand ? g_brand->name : std::wstring();
-    const std::wstring title = name.empty() ? L"Your technician is working on this PC" : L"Your " + name + L" technician is working on this PC";
+    std::wstring title;
+    {
+        std::lock_guard lock(g_whoMu);
+        title = PrivacyTitle(g_brand ? g_brand->name : std::wstring(), g_techHolds > 0 || g_users.empty(),
+                             g_users.empty() ? std::string() : g_users.front());
+    }
     static const wchar_t body[] = L"The screen, keyboard and mouse come back when they finish.";
     SetBkMode(c->dc, TRANSPARENT);
     RECT top = r, bottom = r;
@@ -208,6 +218,10 @@ void Run(std::promise<std::string> *ready) {
     ready->set_value(std::string());
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (!msg.hwnd && msg.message == kRedraw) {
+            InvalidateRect(hwnd, nullptr, FALSE);
+            continue;
+        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
@@ -233,9 +247,23 @@ void Release() {
     std::fflush(stdout);
 }
 
-} // namespace
+// Who holds it changed: the notice says so (when it is up).
+void Redraw() {
+    std::lock_guard lock(g_mu);
+    if (g_holds > 0 && g_threadId) PostThreadMessageW(g_threadId, kRedraw, 0, 0);
+}
 
-std::shared_ptr<void> HoldPrivacy(std::string &why) {
+void Who(bool ownUser, const std::string &name, bool add) {
+    {
+        std::lock_guard lock(g_whoMu);
+        if (!ownUser) g_techHolds += add ? 1 : -1;
+        else if (add) g_users.push_back(name);
+        else if (auto it = std::find(g_users.begin(), g_users.end(), name); it != g_users.end()) g_users.erase(it);
+    }
+    Redraw();
+}
+
+std::shared_ptr<void> Hold(std::string &why) {
     std::lock_guard lock(g_mu);
     if (g_holds == 0) {
         std::promise<std::string> ready;
@@ -255,6 +283,21 @@ std::shared_ptr<void> HoldPrivacy(std::string &why) {
     g_holds++;
     static int token;
     return std::shared_ptr<void>(&token, [](void *) { Release(); });
+}
+
+} // namespace
+
+std::shared_ptr<void> HoldPrivacy(std::string &why, bool ownUser, const std::string &name) {
+    Who(ownUser, name, true); // before the window draws for the first time
+    auto hold = Hold(why);
+    if (!hold) {
+        Who(ownUser, name, false);
+        return nullptr;
+    }
+    return std::shared_ptr<void>(hold.get(), [hold, ownUser, name](void *) mutable {
+        Who(ownUser, name, false);
+        hold.reset();
+    });
 }
 
 bool PrivacyOn() { return g_on; }

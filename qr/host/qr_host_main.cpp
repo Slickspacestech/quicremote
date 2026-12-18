@@ -543,7 +543,7 @@ struct Host : SessionHandler {
                 bool shown = false; // one viewer on two connections is one line
                 for (size_t j = 0; j < i; j++)
                     if (sessions[j].perms && !sessions[j].refused && siblings(sessions[j], e)) shown = true;
-                if (!shown) now.push_back({e.tech, (e.perms & QR_PERM_CONTROL) != 0, e.org});
+                if (!shown) now.push_back({e.tech, (e.perms & QR_PERM_CONTROL) != 0, e.org, (e.perms & QR_PERM_OWN_USER) != 0});
             }
         }
         sessionNotice->Update(now, PrivacyOn());
@@ -731,12 +731,73 @@ struct Host : SessionHandler {
     // Accepts a HELLO: the session gets its permissions and what goes with them, then WELCOME.
     // From a callback, or from the Ask-first prompt's thread (the session is alive: reap joins
     // that thread before releasing it). Nothing if the session is gone or was refused meanwhile.
+    // Privacy mode on or off for a session (its PRIVACY, or PRIVACY_START when it is let in).
+    void privacy(Session &s, bool on) {
+        auto state = [&](uint64_t st, const std::string &why) {
+            qr_msg x{};
+            x.type = QR_MSG_PRIVACY_STATE;
+            x.u.privacy_state.state = st;
+            x.u.privacy_state.message = {(const uint8_t *)why.data(), why.size()};
+            s.SendControl(x);
+        };
+        uint64_t perms = 0;
+        std::string who;
+        std::shared_ptr<void> hold, siblingHold;
+        {
+            std::lock_guard lock(mu);
+            for (auto &e : sessions)
+                if (e.s == &s) {
+                    perms = e.perms;
+                    who = e.tech;
+                    if (!on) hold.swap(e.privacy);
+                    else hold = e.privacy;
+                    // Off is off for the viewer: the hold its other connection took goes too.
+                    if (!on)
+                        for (auto &o : sessions)
+                            if (siblings(o, e) && o.privacy) siblingHold.swap(o.privacy);
+                }
+        }
+        if (!on) {
+            siblingHold.reset();
+            hold.reset(); // the last hold ends it (joins the privacy thread: never under mu)
+            state(QR_PRIVACY_OFF, PrivacyOn() ? "another technician still has privacy mode on" : "");
+            return;
+        }
+        if (!(perms & QR_PERM_PRIVACY)) {
+            state(QR_PRIVACY_REFUSED, "this session may not use privacy mode");
+            return;
+        }
+        if (hold) { // on already
+            state(QR_PRIVACY_ON, "");
+            return;
+        }
+        std::string why;
+        hold = HoldPrivacy(why, (perms & QR_PERM_OWN_USER) != 0, who);
+        if (!hold) {
+            state(QR_PRIVACY_FAILED, why);
+            return;
+        }
+        bool kept = false;
+        {
+            std::lock_guard lock(mu);
+            for (auto &e : sessions)
+                if (e.s == &s && !s.closed()) {
+                    e.privacy = hold;
+                    kept = true;
+                }
+        }
+        if (kept) state(QR_PRIVACY_ON, "");
+        hold.reset(); // gone meanwhile: this releases it again
+    }
+
+    // first: the token's first viewer here (not one back after a lost connection or a host
+    // restart, which keeps its own choice, nor a second path), for PRIVACY_START.
     void grant(Session &s, uint64_t perms, const std::string &tech, const std::string &org, const std::string &viewer,
-               std::shared_ptr<void> user, const std::wstring &folder) {
+               std::shared_ptr<void> user, const std::wstring &folder, bool first) {
         qr_msg r;
         memset(&r, 0, sizeof r);
         std::printf("HELLO from %s%s%s: %s (permissions 0x%llx)\n", viewer.c_str(),
-                    tech.empty() ? "" : ", technician ", tech.c_str(),
+                    tech.empty() ? "" : (perms & QR_PERM_OWN_USER) ? ", the PC's own user " : ", technician ", tech.c_str(),
                     (perms & QR_PERM_CONTROL) ? "view and control" : "view only", (unsigned long long)perms);
         std::fflush(stdout);
         bool found = false;
@@ -800,6 +861,7 @@ struct Host : SessionHandler {
             r.u.welcome.display_count = fillDisplays(r.u.welcome.displays);
         }
         s.SendControl(r);
+        if (first && (perms & QR_PERM_PRIVACY_START)) privacy(s, true);
     }
 
     // Before a HELLO the host accepted, a session gets nothing (not even the picture: with the
@@ -1270,6 +1332,7 @@ struct Host : SessionHandler {
             qr_token tok{};
             std::string tech, org;
             bool ask = false;
+            bool first = true; // the token's first viewer here, not one back or a second path
             std::shared_ptr<Listener> helloVia; // the platform session's listener, if it came through one
             if (grants.HasKeys()) {
                 std::string why;
@@ -1288,6 +1351,7 @@ struct Host : SessionHandler {
                 uint8_t sha[32] = {};
                 const bool hashed = Sha256(m.u.hello.grant.p, m.u.hello.grant.n, sha);
                 bool back = false, approvedHere = false;
+                first = !path;
                 if (via) {
                     std::lock_guard lock(mu);
                     back = hashed && via->hasAdmitted && !memcmp(sha, via->admitted.data(), 32);
@@ -1340,6 +1404,7 @@ struct Host : SessionHandler {
                         break;
                     }
                     if (back && !joined) std::printf("the viewer of session %s is back\n", HexOf(via->session.data(), 16).c_str());
+                    if (back) first = false;
                     tok.permissions &= via->perms;
                     if (via->approval == QR_APPROVAL_ASK) tok.approval = QR_APPROVAL_ASK;
                 }
@@ -1377,9 +1442,13 @@ struct Host : SessionHandler {
             if (perms & QR_PERM_CONTROL) perms |= QR_PERM_PRIVACY; // whoever may drive the PC may blank it
             // A session through the relay may look for a direct path too (PATHS), if its tokens say so.
             if (helloVia && !a.noDirect && helloVia->relayToken.size() == QR_RELAY_TOKEN_LEN) perms |= QR_PERM_DIRECT;
-            if (grants.HasKeys()) perms &= tok.permissions;    // never more than the platform allowed
+            if (grants.HasKeys()) {
+                perms &= tok.permissions; // never more than the platform allowed
+                // The session's flags: who is connecting, and privacy mode from the start.
+                perms |= tok.permissions & (QR_PERM_OWN_USER | ((perms & QR_PERM_PRIVACY) ? QR_PERM_PRIVACY_START : 0));
+            }
             if (!ask) {
-                grant(s, perms, tech, org, viewer, user, folder);
+                grant(s, perms, tech, org, viewer, user, folder, first);
                 break;
             }
             // Ask first: nothing for the viewer (not even the picture) until a click on Allow.
@@ -1391,13 +1460,13 @@ struct Host : SessionHandler {
             // Both run on the prompt's thread, which reap joins before releasing the session.
             auto prompt = AskUser(
                 tech, org, perms, a.askSeconds,
-                [this, sp, perms, tech, org, viewer, user, folder](AskAnswer answer, const std::string &why) {
+                [this, sp, perms, tech, org, viewer, user, folder, first](AskAnswer answer, const std::string &why) {
                     if (answer != AskAnswer::Allowed) {
                         refuse(*sp, QR_ERR_DENIED, why, viewer);
                         return;
                     }
                     std::printf("the person at the PC allowed the session\n");
-                    grant(*sp, perms, tech, org, viewer, user, folder);
+                    grant(*sp, perms, tech, org, viewer, user, folder, first);
                 },
                 [sp](int left) {
                     if (left % 10 == 0)
@@ -1607,62 +1676,9 @@ struct Host : SessionHandler {
             }
             break;
         }
-        case QR_MSG_PRIVACY: {
-            auto state = [&](uint64_t st, const std::string &why) {
-                qr_msg x{};
-                x.type = QR_MSG_PRIVACY_STATE;
-                x.u.privacy_state.state = st;
-                x.u.privacy_state.message = {(const uint8_t *)why.data(), why.size()};
-                s.SendControl(x);
-            };
-            uint64_t perms = 0;
-            std::shared_ptr<void> hold, siblingHold;
-            {
-                std::lock_guard lock(mu);
-                for (auto &e : sessions)
-                    if (e.s == &s) {
-                        perms = e.perms;
-                        if (!m.u.privacy.on) hold.swap(e.privacy);
-                        else hold = e.privacy;
-                        // Off is off for the viewer: the hold its other connection took goes too.
-                        if (!m.u.privacy.on)
-                            for (auto &o : sessions)
-                                if (siblings(o, e) && o.privacy) siblingHold.swap(o.privacy);
-                    }
-            }
-            if (!m.u.privacy.on) {
-                siblingHold.reset();
-                hold.reset(); // the last hold ends it (joins the privacy thread: never under mu)
-                state(QR_PRIVACY_OFF, PrivacyOn() ? "another technician still has privacy mode on" : "");
-                break;
-            }
-            if (!(perms & QR_PERM_PRIVACY)) {
-                state(QR_PRIVACY_REFUSED, "this session may not use privacy mode");
-                break;
-            }
-            if (hold) { // on already
-                state(QR_PRIVACY_ON, "");
-                break;
-            }
-            std::string why;
-            hold = HoldPrivacy(why);
-            if (!hold) {
-                state(QR_PRIVACY_FAILED, why);
-                break;
-            }
-            bool kept = false;
-            {
-                std::lock_guard lock(mu);
-                for (auto &e : sessions)
-                    if (e.s == &s && !s.closed()) {
-                        e.privacy = hold;
-                        kept = true;
-                    }
-            }
-            if (kept) state(QR_PRIVACY_ON, "");
-            hold.reset(); // gone meanwhile: this releases it again
+        case QR_MSG_PRIVACY:
+            privacy(s, m.u.privacy.on != 0);
             break;
-        }
         case QR_MSG_FILE_REQUEST: {
             std::shared_ptr<FileSender> out;
             std::shared_ptr<FileReceiver> in;

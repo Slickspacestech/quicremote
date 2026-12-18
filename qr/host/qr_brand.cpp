@@ -75,6 +75,16 @@ std::wstring WhoText(const std::string &tech, const std::string &org) {
     return who;
 }
 
+std::wstring OwnUserText(const std::string &name) {
+    const std::wstring n = CleanText(name);
+    return n.empty() ? L"Someone" : n;
+}
+
+std::wstring PrivacyTitle(const std::wstring &mspName, bool technician, const std::string &ownUser) {
+    if (!technician) return OwnUserText(ownUser) + L" is using this PC remotely";
+    return mspName.empty() ? L"Your technician is working on this PC" : L"Your " + mspName + L" technician is working on this PC";
+}
+
 std::wstring BrandTitle(const Brand &b) { return b.name.empty() ? L"QuicRemote" : b.name; }
 
 void SetBrand(const Brand &b) {
